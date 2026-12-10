@@ -45,6 +45,8 @@ pub enum StoreOperation {
     CreateCollection,
     /// Failure creating a state (snapshot) handle in a backend.
     CreateState,
+    /// Fencing check failed or could not be applied atomically.
+    CheckFence,
 }
 
 impl fmt::Display for StoreOperation {
@@ -86,6 +88,7 @@ impl fmt::Display for StoreOperation {
             Self::RocksdbOperation => "rocksdb_operation",
             Self::CreateCollection => "create_collection",
             Self::CreateState => "create_state",
+            Self::CheckFence => "check_fence",
         };
         f.write_str(value)
     }
@@ -132,6 +135,17 @@ pub enum Error {
         reason: String,
         source: Option<ActorError>,
         code: Option<i32>,
+    },
+
+    /// The store detected an unrecoverable inconsistency while compensating
+    /// a failed write. No further mutation is allowed: recovery must rebuild
+    /// from the durable log.
+    #[error("store is poisoned: {operation} refused: {reason}")]
+    Poisoned {
+        /// Operation that was attempted after poisoning.
+        operation: StoreOperation,
+        /// Original failure plus the failed compensation.
+        reason: String,
     },
 
     /// Invalid store or database configuration supplied by the user.

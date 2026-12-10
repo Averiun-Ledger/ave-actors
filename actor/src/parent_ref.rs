@@ -126,8 +126,9 @@ where
 /// Typed handle that allows a child actor to send messages to its parent and
 /// escalate errors/faults to it.
 ///
-/// Obtain a `ParentRef<P>` via [`ActorContext::get_parent`]. The parent actor
-/// must be of type `P`; otherwise the lookup returns an error.
+/// Obtain a `ParentRef<P>` via
+/// [`ActorContext::get_parent`](crate::ActorContext::get_parent). The
+/// parent actor must be of type `P`; otherwise the lookup returns an error.
 pub struct ParentRef<P: Actor + Handler<P>> {
     actor_ref: ActorRef<P>,
     notifier: Arc<dyn ParentNotifier>,
@@ -181,14 +182,7 @@ impl<P: Actor + Handler<P>> ParentRef<P> {
     pub async fn emit_fail(&self, fault: P::ChildFault) -> Result<(), Error> {
         tracing::error!(error = ?fault, "Escalating fault to parent, stopping actor");
         self.stop
-            .send(crate::runner::StopSignal::Fault(
-                Box::new(fault) as Box<dyn Any + Send + Sync>,
-                None,
-            ))
-            .await
-            .map_err(|e| Error::Send {
-                reason: e.to_string(),
-            })
+            .send_fault(Box::new(fault) as Box<dyn Any + Send + Sync>)
     }
 }
 

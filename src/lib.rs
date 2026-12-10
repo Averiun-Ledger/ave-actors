@@ -7,25 +7,25 @@
 //! | default (`sqlite`) | yes | SQLite | no |
 //! | `rocksdb` | yes | RocksDB | no |
 //! | `sqlite` + `rocksdb` | yes | both | no |
-//! | `prometheus` (alone) | yes | **no**: `Store`, `DbManager` and friends
-//! are unavailable; store metrics exist but nothing emits them | actor only |
-//! | `--no-default-features` | yes | **no** (actors only) | no |
+//! | `prometheus` (alone) | yes | dependency compiled for metrics; persistence
+//! APIs are not re-exported | actor + store metrics |
+//! | `--no-default-features` | yes | **no** (actors only; no store dep) | no |
 //!
 //! In short: persistence APIs require at least one of `sqlite`/`rocksdb`;
-//! `prometheus` alone adds actor metrics but no store. Backend tests are
-//! skipped (0 tests, green) when their feature is off.
+//! `prometheus` alone adds metrics but does not expose persistence. Backend
+//! tests are skipped (0 tests, green) when their feature is off.
 
 pub use ave_actors_actor::{
-    Actor, ActorContext, ActorPath, ActorRef, ActorSelection, ActorSystem,
-    ActorSystemConfig, ActorTreeNode, ChildAction, CustomIntervalStrategy,
-    EncryptedKey, Error as ActorError, Event, ExponentialBackoffStrategy,
-    Handler, Intercept, Interceptor, IntervalStrategy, IntoActor, Message,
-    MessageMetadata, NoIntervalStrategy, NotPersistentActor, OverflowStrategy,
-    ParentRef, ProbeActor, Response, RetryActor, RetryMessage, RetryPolicy,
-    RetryStrategy, Router, RouterMsg, RouterResponse, RoutingStrategy,
-    ShutdownReason, Sink, SinkEntry, Strategy, Subscriber, SupervisionStrategy,
-    SystemEvent, SystemRef, SystemRunner, TestProbe, TestSystem, TimerKey,
-    format_tree, pipe_to,
+    Actor, ActorContext, ActorInstanceId, ActorPath, ActorRef, ActorSelection,
+    ActorSystem, ActorSystemConfig, ActorTreeNode, ChildAction,
+    CustomIntervalStrategy, EncryptedKey, Error as ActorError, Event,
+    ExponentialBackoffStrategy, Handler, Intercept, Interceptor,
+    IntervalStrategy, IntoActor, Message, MessageMetadata, NoIntervalStrategy,
+    NotPersistentActor, OverflowStrategy, ParentRef, ProbeActor, Response,
+    RetryActor, RetryMessage, RetryPolicy, RetryStrategy, Router, RouterMsg,
+    RouterResponse, RoutingStrategy, ShutdownReason, Sink, SinkEntry, Strategy,
+    Subscriber, SupervisionStrategy, SystemEvent, SystemRef, SystemRunner,
+    TestProbe, TestSystem, TimerKey, format_tree, pipe_to,
 };
 
 #[cfg(any(feature = "rocksdb", feature = "sqlite"))]

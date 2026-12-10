@@ -31,6 +31,11 @@ use std::{
 struct RocksBatchWriter {
     db: Arc<DB>,
     durability: Durability,
+    /// Serializes fence verification with the write batch. RocksDB holds an
+    /// exclusive process lock on the database directory, so a second process
+    /// cannot open the same DB; within the process this mutex makes
+    /// check+write one unit.
+    fence_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl BatchWrite for RocksBatchWriter {
@@ -39,9 +44,86 @@ impl BatchWrite for RocksBatchWriter {
         prefix: &str,
         ops: &[BatchOp<'_>],
     ) -> Result<(), Error> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        validate_key_prefix(prefix)?;
+        let _guard = self
+            .fence_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Verify fences before building any mutation.
+        for op in ops {
+            if let BatchOp::CheckFence { store, expected } = *op {
+                let Some(handle) = self.db.cf_handle(store) else {
+                    return Err(Error::Store {
+                        source: None,
+                        code: None,
+                        operation: StoreOperation::CheckFence,
+                        reason: format!(
+                            "fence column family '{store}' does not exist"
+                        ),
+                    });
+                };
+                let current = self.db.get_cf(&handle, prefix).map_err(|e| {
+                    Error::Store {
+                        source: None,
+                        code: None,
+                        operation: StoreOperation::CheckFence,
+                        reason: format!("{e:?}"),
+                    }
+                })?;
+                if current.as_deref() != Some(expected) {
+                    return Err(Error::Store {
+                        source: None,
+                        code: None,
+                        operation: StoreOperation::CheckFence,
+                        reason: "store fenced by a newer generation or \
+                                 missing fence"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
         let mut batch = WriteBatch::default();
         for op in ops {
             match *op {
+                BatchOp::CheckFence { .. } => {}
+                BatchOp::DeleteState { store } => {
+                    let Some(handle) = self.db.cf_handle(store) else {
+                        return Err(Error::Store {
+                            source: None,
+                            code: None,
+                            operation: StoreOperation::ColumnAccess,
+                            reason: "RocksDB column for the store does not \
+                                     exist."
+                                .to_owned(),
+                        });
+                    };
+                    batch.delete_cf(&handle, prefix);
+                }
+                BatchOp::DeleteEventRange {
+                    collection,
+                    start,
+                    end,
+                } => {
+                    let Some(handle) = self.db.cf_handle(collection) else {
+                        return Err(Error::Store {
+                            source: None,
+                            code: None,
+                            operation: StoreOperation::ColumnAccess,
+                            reason: "RocksDB column for the store does not \
+                                     exist."
+                                .to_owned(),
+                        });
+                    };
+                    let start_key = format!("{prefix}.{start}");
+                    let mut end_key = format!("{prefix}.{end}");
+                    // Range-delete end is exclusive; append the smallest
+                    // byte so the inclusive logical end is removed too.
+                    end_key.push('\0');
+                    batch.delete_range_cf(&handle, start_key, end_key);
+                }
                 BatchOp::PutEvent {
                     collection,
                     key,
@@ -103,9 +185,10 @@ impl BatchWrite for RocksBatchWriter {
 ///
 /// - **Collections**: RocksDB column families for event storage
 /// - **State**: RocksDB column families for state snapshots
-/// - **Connection**: Thread-safe shared DB instance using Arc<DB>
+/// - **Connection**: Thread-safe shared DB instance using `Arc<DB>`
 /// - **Column Families**: Separate namespaces for different actors
 ///
+#[derive(Clone)]
 pub struct RocksDbManager {
     /// RocksDB configuration options.
     opts: Options,
@@ -115,6 +198,13 @@ pub struct RocksDbManager {
     db: Arc<DB>,
     /// Per-write durability policy.
     strong_durability: Durability,
+    /// Serializes atomic fence+write batches within the process.
+    fence_lock: Arc<std::sync::Mutex<()>>,
+    /// Test-only ownership of the database directory (dropped with the
+    /// manager/pool; never read directly).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl RocksDbManager {
@@ -177,19 +267,41 @@ impl RocksDbManager {
         apply_common_tuning(&mut options);
         apply_tuning(&mut options, ram_mb, cores);
 
-        let cfs = DB::list_cf(&options, path).map_or_else(
-            |_| {
-                debug!("No existing column families, using default");
-                vec!["default".to_string()]
-            },
-            |cf_names| {
+        let cfs = match DB::list_cf(&options, path) {
+            Ok(cf_names) => {
                 debug!(
                     count = cf_names.len(),
                     "Found existing column families"
                 );
                 cf_names
-            },
-        );
+            }
+            Err(err) => {
+                // Only a genuinely new (absent or empty) directory may fall
+                // back to the default CF. A non-empty directory without a
+                // readable manifest is damaged, not new; surface the error
+                // instead of reopening over it.
+                let non_empty = path.exists()
+                    && std::fs::read_dir(path)
+                        .map(|mut entries| entries.next().is_some())
+                        .unwrap_or(true);
+                if non_empty {
+                    error!(
+                        path = %path.display(),
+                        error = %err,
+                        "Failed to enumerate column families"
+                    );
+                    return Err(Error::CreateStore {
+                        reason: format!(
+                            "cannot list column families for existing \
+                             database '{}': {err:?}",
+                            path.display()
+                        ),
+                    });
+                }
+                debug!("No existing column families, using default");
+                vec!["default".to_string()]
+            }
+        };
 
         // Build descriptors for each existing column family.
         let cf_opts = options.clone();
@@ -212,6 +324,9 @@ impl RocksDbManager {
             path: path.to_path_buf(),
             db: Arc::new(db),
             strong_durability: durability,
+            fence_lock: Arc::new(std::sync::Mutex::new(())),
+            #[cfg(test)]
+            temp_dir: None,
         })
     }
 
@@ -255,7 +370,8 @@ fn apply_tuning(options: &mut Options, ram_mb: u64, cores: usize) {
     options.increase_parallelism(parallelism);
 
     // ── Memory budget: 5 % of total RAM ───────────────────────────────────────
-    let budget = ram_mb * 1024 * 1024 * 5 / 100; // bytes
+    // Saturating arithmetic: `Custom { ram_mb: u64::MAX }` must not wrap.
+    let budget = ram_mb.saturating_mul(1024 * 1024).saturating_mul(5) / 100; // bytes
 
     // Block cache: 40 % of budget, floor 4 MB, cap 512 MB
     let cache_bytes =
@@ -270,7 +386,8 @@ fn apply_tuning(options: &mut Options, ram_mb: u64, cores: usize) {
     };
 
     // Write buffer size: 40 % of budget across all buffers, floor 4 MB, cap 256 MB
-    let wb_size = (budget * 40 / 100 / wb_count)
+    let global_write_buffers = (budget * 40 / 100).max(4 * 1024 * 1024);
+    let wb_size = (global_write_buffers / wb_count)
         .clamp(4 * 1024 * 1024, 256 * 1024 * 1024);
 
     // WAL: 20 % of budget, floor 8 MB, cap 512 MB
@@ -279,7 +396,11 @@ fn apply_tuning(options: &mut Options, ram_mb: u64, cores: usize) {
 
     let merge: i32 = if wb_count <= 2 { 1 } else { 2 };
 
+    // Per-CF size bounds a single hot column family, while the DB-wide
+    // budget bounds the sum across every CF. Without the latter, N column
+    // families multiply the advertised 5 % budget by N.
     options.set_write_buffer_size(wb_size as usize);
+    options.set_db_write_buffer_size(global_write_buffers as usize);
     options.set_max_write_buffer_number(wb_count as i32);
     options.set_min_write_buffer_number_to_merge(merge);
     // SST size follows the write buffer but stays portable: unbounded it
@@ -378,6 +499,7 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
             prefix: prefix.to_owned(),
             store: Arc::clone(&self.db),
             strong_durability: self.strong_durability,
+            write_lock: Arc::clone(&self.fence_lock),
         })
     }
 
@@ -394,6 +516,7 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
             prefix: prefix.to_owned(),
             store: Arc::clone(&self.db),
             strong_durability: self.strong_durability,
+            write_lock: Arc::clone(&self.fence_lock),
         })
     }
 
@@ -401,6 +524,7 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
         Some(Box::new(RocksBatchWriter {
             db: Arc::clone(&self.db),
             durability: self.strong_durability,
+            fence_lock: Arc::clone(&self.fence_lock),
         }))
     }
 
@@ -499,7 +623,7 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
 ///
 /// # Thread Safety
 ///
-/// Uses Arc<DB> for safe concurrent access across multiple stores.
+/// Uses `Arc<DB>` for safe concurrent access across multiple stores.
 ///
 pub struct RocksDbStore {
     /// Column family name.
@@ -510,6 +634,8 @@ pub struct RocksDbStore {
     store: Arc<DB>,
     /// Per-write durability policy.
     strong_durability: Durability,
+    /// Serializes state compare-and-swap with batch fence writes.
+    write_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl RocksDbStore {
@@ -651,6 +777,51 @@ impl State for RocksDbStore {
                     .to_owned(),
             })
         }
+    }
+
+    fn compare_and_swap(
+        &mut self,
+        old: Option<&[u8]>,
+        new: &[u8],
+    ) -> Result<bool, Error> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(handle) = self.cf() else {
+            return Err(Error::Store {
+                source: None,
+                code: None,
+                operation: StoreOperation::ColumnAccess,
+                reason: "RocksDB column for the store does not exist."
+                    .to_owned(),
+            });
+        };
+        let current =
+            self.store.get_cf(&handle, &self.prefix).map_err(|e| {
+                Error::Get {
+                    key: self.prefix.clone(),
+                    reason: format!("{e:?}"),
+                }
+            })?;
+        let matches = match (current.as_deref(), old) {
+            (None, None) => true,
+            (Some(current), Some(expected)) => current == expected,
+            _ => false,
+        };
+        if !matches {
+            return Ok(false);
+        }
+        let wopts = write_options(self.strong_durability.is_sync());
+        self.store
+            .put_cf_opt(&handle, &self.prefix, new, &wopts)
+            .map_err(|e| Error::Store {
+                source: None,
+                code: None,
+                operation: StoreOperation::RocksdbOperation,
+                reason: format!("{e:?}"),
+            })?;
+        Ok(true)
     }
 }
 
@@ -820,17 +991,9 @@ impl Collection for RocksDbStore {
                         reason: format!("{:?}", e),
                     }
                 })?;
-            // Reclaim the range tombstones just written, scoped to this
-            // prefix only: a full-CF compaction would punish neighbors
-            // sharing the column family. Best-effort: the delete above
-            // already succeeded. Synchronous and proportional to the
-            // range size; purge/del_range are explicit maintenance ops,
-            // never hot paths.
-            self.store.compact_range_cf(
-                &handle,
-                Some(&start[..]),
-                Some(&end[..]),
-            );
+            // No inline `compact_range_cf`: reclamation is RocksDB's job.
+            // A synchronous compaction here would block a Tokio worker and
+            // turn pruning into a latency spike on the persist hot path.
             Ok(())
         } else {
             error!(cf = %self.name, "Column family not found for collection purge");
@@ -918,8 +1081,24 @@ impl Collection for RocksDbStore {
                     .to_owned(),
             });
         };
+        // One snapshot pins existence and iteration to the same view: a
+        // concurrent delete must not shift the first row and make us skip a
+        // different key by position.
+        let snapshot = self.store.snapshot();
         if let Some(key) = from {
-            Collection::get(self, key)?;
+            let physical = format!("{}.{}", self.prefix, key);
+            if snapshot
+                .get_cf(&handle, &physical)
+                .map_err(|e| Error::Get {
+                    key: physical.clone(),
+                    reason: format!("{e:?}"),
+                })?
+                .is_none()
+            {
+                return Err(Error::EntryNotFound {
+                    key: format!("{}.{}", self.prefix, key),
+                });
+            }
         }
 
         let prefix_dot = format!("{}.", self.prefix).into_bytes();
@@ -935,6 +1114,7 @@ impl Collection for RocksDbStore {
         let mut upper_bound = prefix_dot.clone();
         upper_bound.push(0xFF);
         let mut read_options = ReadOptions::default();
+        read_options.set_snapshot(&snapshot);
         read_options.set_iterate_lower_bound(prefix_dot.clone());
         read_options.set_iterate_upper_bound(upper_bound);
         let mode = if reverse {
@@ -945,7 +1125,6 @@ impl Collection for RocksDbStore {
         let mut iter = self.store.iterator_cf_opt(&handle, read_options, mode);
 
         let mut values = Vec::new();
-        let mut skipped = from.is_none();
         while values.len() < limit {
             let Some(item) = iter.next() else {
                 break;
@@ -960,10 +1139,10 @@ impl Collection for RocksDbStore {
             let Some(decoded) = decode_entry(&prefix_dot, &key, &value) else {
                 break;
             };
-            let (_, bytes) = decoded?;
-            // Skip the exclusive `from` key itself (verified present above).
-            if !skipped {
-                skipped = true;
+            let (decoded_key, bytes) = decoded?;
+            // Skip only the exact exclusive `from` key, never whatever row
+            // happens to be first in the iterator.
+            if from == Some(decoded_key.as_str()) {
                 continue;
             }
             values.push(bytes);
@@ -972,6 +1151,9 @@ impl Collection for RocksDbStore {
     }
 
     fn del_range(&mut self, start: &str, end: &str) -> Result<(), Error> {
+        if start > end {
+            return Ok(());
+        }
         if let Some(handle) = self.cf() {
             let wopts = write_options(self.strong_durability.is_sync());
             let start_key = format!("{}.{}", self.prefix, start).into_bytes();
@@ -993,15 +1175,7 @@ impl Collection for RocksDbStore {
                         reason: format!("{:?}", e),
                     }
                 })?;
-            // Reclaim just-deleted range tombstones, scoped to the range
-            // (see `purge`): best-effort, the delete already succeeded.
-            // Synchronous and proportional to the range; del_range is an
-            // explicit maintenance op, never a hot path.
-            self.store.compact_range_cf(
-                &handle,
-                Some(&start_key[..]),
-                Some(&end_key[..]),
-            );
+            // Leave compaction to RocksDB; see `purge` above.
             Ok(())
         } else {
             error!(cf = %self.name, "Column family not found for collection del_range");
@@ -1191,20 +1365,16 @@ impl Iterator for RocksDbRangeIterator<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    /// Retains every `TempDir` created during tests so they are cleaned up
-    /// automatically when the test process exits.
-    static TEMP_DIRS: Mutex<Vec<tempfile::TempDir>> = Mutex::new(Vec::new());
-
     impl Default for RocksDbManager {
         fn default() -> Self {
-            let dir = tempfile::tempdir()
-                .expect("Can not create temporal directory.");
-            let path = dir.path().to_path_buf();
-            TEMP_DIRS.lock().unwrap().push(dir);
-            Self::new(&path, Durability::Relaxed, None)
-                .expect("Can not create the database.")
+            let dir = Arc::new(
+                tempfile::tempdir()
+                    .expect("Cannot create temporary directory."),
+            );
+            let mut manager = Self::new(dir.path(), Durability::Relaxed, None)
+                .expect("Can not create the database.");
+            manager.temp_dir = Some(dir);
+            manager
         }
     }
 
@@ -1272,6 +1442,7 @@ mod tests {
             prefix: "pref".to_owned(),
             store: manager.raw_db(),
             strong_durability: Durability::Relaxed,
+            write_lock: Arc::new(std::sync::Mutex::new(())),
         };
 
         assert!(matches!(
@@ -1602,19 +1773,19 @@ mod range_tests {
     use super::*;
     use ave_actors_store::database::{Collection, DbManager};
 
-    fn seeded() -> RocksDbStore {
+    fn seeded() -> (RocksDbStore, RocksDbManager) {
         let manager = RocksDbManager::default();
         let mut events = manager.create_collection("rng", "p").unwrap();
         for i in 0..10u64 {
             Collection::put(&mut events, &format!("{:020}", i), &[i as u8])
                 .unwrap();
         }
-        events
+        (events, manager)
     }
 
     #[test]
     fn test_get_by_range_matches_default_semantics() {
-        let events = seeded();
+        let (events, _manager) = seeded();
 
         // Forward from exclusive key.
         let values =
@@ -1634,5 +1805,59 @@ mod range_tests {
         // Unbounded reverse.
         let values = Collection::get_by_range(&events, None, -2).unwrap();
         assert_eq!(values, vec![vec![9u8], vec![8u8]]);
+    }
+
+    #[test]
+    fn test_batch_rejects_dotted_prefix() {
+        use ave_actors_store::database::BatchOp;
+
+        let temp = tempfile::tempdir().unwrap();
+        let manager =
+            RocksDbManager::new(temp.path(), Durability::Relaxed, None)
+                .unwrap();
+        let writer = manager.batch_writer().expect("batch writer");
+        let result = writer.write_batch(
+            "a.b",
+            &[BatchOp::PutState {
+                store: "batch_states",
+                data: b"x",
+            }],
+        );
+        assert!(result.is_err(), "dotted prefixes must be rejected");
+    }
+
+    #[test]
+    fn test_quiescent_get_by_range_control() {
+        let (events, _manager) = seeded();
+        let values =
+            Collection::get_by_range(&events, Some(&format!("{:020}", 0)), 3)
+                .unwrap();
+        assert_eq!(values, vec![vec![1u8], vec![2u8], vec![3u8]]);
+    }
+    #[test]
+    fn test_state_compare_and_swap_is_atomic() {
+        use ave_actors_store::database::State;
+
+        let manager = RocksDbManager::default();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for value in [b"a".as_slice(), b"b".as_slice()] {
+            let manager = manager.clone();
+            let barrier = Arc::clone(&barrier);
+            let value = value.to_vec();
+            handles.push(std::thread::spawn(move || {
+                let mut state = manager.create_state("cas_state", "p").unwrap();
+                barrier.wait();
+                state.compare_and_swap(None, &value).unwrap()
+            }));
+        }
+        barrier.wait();
+        let mut wins = 0;
+        for handle in handles {
+            if handle.join().expect("thread") {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1, "only one insertion may create the row");
     }
 }

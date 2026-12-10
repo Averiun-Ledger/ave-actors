@@ -78,6 +78,28 @@ pub enum Error {
         operation: String,
         /// The reason why the operation failed.
         reason: String,
+        /// Backend-specific numeric code (for example the SQLite result
+        /// code), preserved so callers can distinguish retryable failures
+        /// from corruption without parsing `reason`.
+        code: Option<i32>,
+    },
+
+    /// A fan-out delivery reached only part of its targets.
+    ///
+    /// `delivered` lists the paths that accepted the message; `failed`
+    /// lists the paths that rejected it together with the reason. Callers
+    /// can retry only the failed subset instead of blindly duplicating the
+    /// whole broadcast.
+    #[error(
+        "partial delivery: {} delivered, {} failed",
+        delivered.len(),
+        failed.len()
+    )]
+    PartialDelivery {
+        /// Paths that accepted the message.
+        delivered: Vec<ActorPath>,
+        /// Paths that rejected it, with the failure reason.
+        failed: Vec<(ActorPath, String)>,
     },
 
     // ===== Helper Errors =====

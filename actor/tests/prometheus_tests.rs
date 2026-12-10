@@ -95,6 +95,10 @@ async fn actor_metrics_are_registered_and_emitted() -> Result<(), Error> {
     let body = encode_registry(&registry);
     assert!(body.contains("ave_actors_actor_messages_processed_total"));
     assert!(body.contains("PingActor"));
+    assert!(
+        body.contains("prometheus_tests::PingActor"),
+        "metrics must use the full type name, not the last segment: {body}"
+    );
     Ok(())
 }
 

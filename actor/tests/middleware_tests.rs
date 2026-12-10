@@ -103,6 +103,31 @@ impl Interceptor for RecordingInterceptor {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PanickingInterceptor {
+    before: bool,
+    after: bool,
+}
+
+impl Interceptor for PanickingInterceptor {
+    fn before_handle(&self, _ctx: Intercept<'_>) {
+        if self.before {
+            panic!("interceptor before_handle panic");
+        }
+    }
+
+    fn after_handle(
+        &self,
+        _ctx: Intercept<'_>,
+        _result: &Result<(), Error>,
+        _elapsed: Duration,
+    ) {
+        if self.after {
+            panic!("interceptor after_handle panic");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -330,6 +355,52 @@ async fn test_interceptor_registered_late_does_not_apply() {
     assert!(
         interceptor.before.lock().unwrap().is_empty(),
         "late interceptors must not observe pre-existing actors"
+    );
+
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn test_panicking_interceptor_does_not_kill_runner() {
+    let harness = TestSystem::start();
+    let recorder = RecordingInterceptor::default();
+    harness.system().add_interceptor(PanickingInterceptor {
+        before: true,
+        after: true,
+    });
+    harness.system().add_interceptor(recorder.clone());
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let actor = harness
+        .system()
+        .create_root_actor(
+            "panic-mw",
+            MetaRecorder {
+                seen: Arc::clone(&seen),
+                downstream: None,
+                propagate: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Both hooks panic, but the message is handled and the next
+    // interceptor still observes it.
+    actor.ask(Work).await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(recorder.before.lock().unwrap().len(), 1);
+    assert_eq!(recorder.after.lock().unwrap().len(), 1);
+
+    actor.ask_stop().await.unwrap();
+    assert!(
+        matches!(
+            harness
+                .system()
+                .get_actor::<MetaRecorder>(&ActorPath::from("/user/panic-mw"))
+                .await,
+            Err(Error::NotFound { .. })
+        ),
+        "runner must clean up after a panicking interceptor"
     );
 
     harness.shutdown().await;

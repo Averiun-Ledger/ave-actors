@@ -170,7 +170,7 @@ async fn test_next_event_number_after_persist() {
         assert_eq!(count, 2);
     }
 
-    drop(store_ref);
+    store_ref.abort().await;
 
     let store2 = store_new!(
         TestActor,

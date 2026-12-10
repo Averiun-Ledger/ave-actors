@@ -3,6 +3,7 @@
 use crate::{
     ActorPath, Error, ParentRef, TimerKey,
     handler::HandleHelper,
+    instance::ActorInstanceId,
     middleware::MessageMetadata,
     parent_ref::boxed_notifier,
     runner::{StopHandle, StopSender},
@@ -14,6 +15,7 @@ use crate::{
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
 
@@ -35,6 +37,8 @@ use std::{
 /// as `&mut ActorContext<A>` to all handler and lifecycle methods.
 pub struct ActorContext<A: Actor + Handler<A>> {
     stop: StopSender,
+    /// Identity of this actor incarnation.
+    instance: ActorInstanceId,
     /// The path of the actor.
     path: ActorPath,
     /// The actor system.
@@ -67,6 +71,7 @@ pub struct ActorContext<A: Actor + Handler<A>> {
 /// the constructor signature readable.
 pub struct ActorContextParams<A: Actor + Handler<A>> {
     pub stop: StopSender,
+    pub instance: ActorInstanceId,
     pub path: ActorPath,
     pub system: SystemRef,
     pub error_sender: ChildErrorSender<A::ChildError, A::ChildFault>,
@@ -85,6 +90,7 @@ where
         Self {
             span: params.span,
             stop: params.stop,
+            instance: params.instance,
             path: params.path,
             system: params.system,
             startup_error: None,
@@ -98,16 +104,9 @@ where
         }
     }
 
-    pub(crate) async fn restart(&mut self, actor: &mut A) -> Result<(), Error>
-    where
-        A: Actor,
-    {
-        tracing::warn!("Actor restarting");
-        let result = actor.pre_restart(self).await;
-        if let Err(ref e) = result {
-            tracing::error!(error = %e, "Actor restart failed");
-        }
-        result
+    /// Returns the identity of this actor incarnation.
+    pub const fn instance_id(&self) -> ActorInstanceId {
+        self.instance
     }
     /// Returns an `ActorRef` to this actor, or an error if it has already been removed from the system.
     pub async fn reference(&self) -> Result<ActorRef<A>, Error> {
@@ -183,7 +182,14 @@ where
                 let actor_ref = watcher_ref.clone();
                 let factory = Arc::clone(&factory);
                 let watcher = watcher_path.clone();
-                tokio::spawn(async move {
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    tracing::debug!(
+                        watcher = %watcher,
+                        "No Tokio runtime; termination notification dropped"
+                    );
+                    return;
+                };
+                handle.spawn(async move {
                     let msg = factory(terminated);
                     if let Err(err) = actor_ref.tell(msg).await {
                         tracing::debug!(
@@ -202,11 +208,23 @@ where
         // still present: deliver a courtesy notification). Taking our entry
         // makes delivery exactly-once in every interleaving.
         let target_path = target.path();
+        let target_instance = target.instance_id();
         self.system
-            .watch(target_path.clone(), self.path.clone(), Arc::clone(&notify))
+            .watch(
+                target_path.clone(),
+                target_instance,
+                self.path.clone(),
+                self.instance,
+                Arc::clone(&notify),
+            )
             .await?;
         if target.is_closed()
-            && self.system.unwatch(target_path.clone(), self.path.clone())
+            && self.system.unwatch(
+                target_path.clone(),
+                target_instance,
+                self.path.clone(),
+                self.instance,
+            )
         {
             notify(target_path);
         }
@@ -220,7 +238,12 @@ where
     where
         B: Actor + Handler<B>,
     {
-        self.system.unwatch(target.path(), self.path.clone());
+        self.system.unwatch(
+            target.path(),
+            target.instance_id(),
+            self.path.clone(),
+            self.instance,
+        );
     }
 
     /// Spawns an asynchronous task whose lifetime is bound to this actor.
@@ -244,6 +267,29 @@ where
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         tasks.push(abort_handle);
         tasks.retain(|t| !t.is_finished());
+        handle
+    }
+
+    /// Like [`pipe_to`](crate::pipe_to), but the delivery task is bound to
+    /// this actor: stopping or restarting the actor aborts a pending pipe.
+    pub fn pipe_to<T, F>(
+        &self,
+        future: F,
+        target: ActorRef<T>,
+    ) -> JoinHandle<()>
+    where
+        T: Actor + Handler<T>,
+        F: std::future::Future<Output = T::Message> + Send + 'static,
+    {
+        let handle = crate::pipe::pipe_to(future, target);
+        let abort = handle.abort_handle();
+        let mut tasks = self
+            .spawned_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.push(abort);
+        tasks.retain(|task| !task.is_finished());
+        drop(tasks);
         handle
     }
 
@@ -292,6 +338,12 @@ where
         self.current_metadata = Some(metadata);
     }
 
+    /// Clears the message metadata before a message-less hook or after a
+    /// handled message, so hooks never observe a stale correlation id.
+    pub(crate) fn clear_current_metadata(&mut self) {
+        self.current_metadata = None;
+    }
+
     /// Returns a typed handle to the parent actor, or an error if this is a root
     /// actor or the parent's type does not match `P`.
     pub async fn get_parent<P: Actor + Handler<P>>(
@@ -318,50 +370,41 @@ where
             tracing::debug!(child_count, "Stopping child actors");
         }
 
-        // Send all stop signals first so all children begin shutdown concurrently.
-        let mut receivers = Vec::with_capacity(child_count);
-        for (path, handle) in std::mem::take(&mut self.child_senders) {
-            let (stop_sender, stop_receiver) = oneshot::channel();
-            if handle
-                .sender()
-                .send(crate::runner::StopSignal::Stop(Some(stop_sender)))
-                .await
-                .is_ok()
-            {
-                receivers.push((path, handle.timeout(), stop_receiver));
-            }
-        }
-
-        // Wait for all confirmations in parallel.
+        // Send all stop signals first so all children begin shutdown
+        // concurrently, then wait for every completion in parallel.
+        let handles: Vec<(ActorPath, StopHandle)> =
+            std::mem::take(&mut self.child_senders)
+                .into_iter()
+                .collect();
         let mut set = tokio::task::JoinSet::new();
-        for (path, timeout, receiver) in receivers {
+        for (path, handle) in handles {
             set.spawn(async move {
-                if let Some(timeout) = timeout {
-                    if tokio::time::timeout(timeout, receiver).await.is_err() {
-                        tracing::warn!(
-                            child = %path,
-                            timeout_ms = timeout.as_millis(),
-                            "Timed out waiting for child actor shutdown acknowledgement"
-                        );
-                    }
-                } else {
-                    let _ = receiver.await;
+                if !handle.stop_and_wait().await {
+                    tracing::warn!(
+                        child = %path,
+                        "Child actor did not stop within its deadline; \
+                         runner aborted"
+                    );
                 }
             });
         }
         while set.join_next().await.is_some() {}
     }
 
-    pub(crate) async fn remove_actor(&self) {
-        self.system.remove_actor(&self.path).await;
-    }
-
-    /// Sends a stop signal to this actor. Pass `Some(sender)` to receive a confirmation when shutdown completes.
+    /// Sends a stop signal to this actor. Pass `Some(sender)` to receive a
+    /// confirmation when shutdown completes.
+    ///
+    /// The call itself never blocks on a full stop channel: the runner owns
+    /// the only receiver and may be executing this very handler.
     pub async fn stop(&self, sender: Option<oneshot::Sender<()>>) {
-        let _ = self
-            .stop
-            .send(crate::runner::StopSignal::Stop(sender))
-            .await;
+        self.stop.request_stop();
+        if let Some(sender) = sender {
+            let stop = self.stop.clone();
+            tokio::spawn(async move {
+                stop.closed().await;
+                let _ = sender.send(());
+            });
+        }
     }
 
     /// Register a named sink for this actor.
@@ -447,22 +490,38 @@ where
     /// Send `event` to every registered sink (fire-and-forget).
     pub fn publish_all(&self, event: A::SinkEvent) {
         let event = Arc::new(event);
-        for entry in self.sinks.iter() {
-            entry.value().send(Arc::clone(&event));
+        // Snapshot the sink handles and release all DashMap shards before
+        // invoking any sink code.
+        let sinks: Vec<Sink<A::SinkEvent>> = self
+            .sinks
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        for sink in sinks {
+            sink.send(Arc::clone(&event));
         }
     }
 
     /// Send `event` to sinks whose name satisfies `predicate`
     /// (fire-and-forget).
+    ///
+    /// The predicate is user code: it runs over a snapshot after every
+    /// registry lock has been released, so it may safely register or remove
+    /// sinks without deadlocking the actor.
     pub fn publish_filtered(
         &self,
         predicate: impl Fn(&str) -> bool,
         event: A::SinkEvent,
     ) {
         let event = Arc::new(event);
-        for entry in self.sinks.iter() {
-            if predicate(entry.key().as_str()) {
-                entry.value().send(Arc::clone(&event));
+        let sinks: Vec<(String, Sink<A::SinkEvent>)> = self
+            .sinks
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        for (name, sink) in sinks {
+            if predicate(&name) {
+                sink.send(Arc::clone(&event));
             }
         }
     }
@@ -500,13 +559,11 @@ where
             .await;
 
         match result {
-            Ok((actor_ref, stop_sender)) => {
+            Ok((actor_ref, stop_handle)) => {
                 let child_path = path.clone();
-                self.child_senders.insert(
-                    path,
-                    StopHandle::new(stop_sender.clone(), C::stop_timeout()),
-                );
+                self.child_senders.insert(path, stop_handle.clone());
                 let error_sender = self.error_sender.clone();
+                let stop_sender = stop_handle.sender();
                 self.spawn(async move {
                     stop_sender.closed().await;
                     let _ = error_sender
@@ -796,9 +853,20 @@ pub trait Actor: Send + Sync + Sized + 'static + Handler<Self> {
         SupervisionStrategy::Stop
     }
 
+    /// Whether exhausting supervision on a root actor should crash the whole
+    /// system (exit code 1).
+    ///
+    /// Default `false`: an unrecoverable root stops, but the operator decides
+    /// whether the process should exit. Set `true` to opt into automatic
+    /// crash escalation; the `SystemRunner` then returns
+    /// [`ShutdownReason::Crash`](crate::ShutdownReason::Crash).
+    fn crash_system_on_failure() -> bool {
+        false
+    }
+
     /// Maximum number of pending timers this actor may have scheduled at once.
     ///
-    /// Must be between [`MIN_MAX_TIMERS`] and [`MAX_MAX_TIMERS`] inclusive.
+    /// Must be between 1 and 100,000 inclusive.
     /// Scheduling beyond this limit fails with
     /// [`Error::InvalidConfiguration`].
     fn max_timers() -> usize {
@@ -807,9 +875,8 @@ pub trait Actor: Send + Sync + Sized + 'static + Handler<Self> {
 
     /// Maximum number of messages that can be queued in this actor's mailbox.
     ///
-    /// Must be between [`MIN_MAILBOX_CAPACITY`] and [`MAX_MAILBOX_CAPACITY`]
-    /// inclusive. Values outside this range cause actor creation to fail with
-    /// [`Error::InvalidConfiguration`].
+    /// Must be between 1 and 1,000,000 inclusive. Values outside this range
+    /// cause actor creation to fail with [`Error::InvalidConfiguration`].
     fn mailbox_capacity() -> usize {
         1024
     }
@@ -934,9 +1001,11 @@ pub trait Handler<A: Actor + Handler<A>>: Send + Sync {
     /// Called when a child actor fails unrecoverably and reports a fault via its
     /// parent's [`ParentRef::emit_fail`].
     ///
-    /// Return [`ChildAction::Stop`] to propagate the failure up to this actor's parent,
-    /// [`ChildAction::Restart`] to restart the child, or [`ChildAction::Delegate`]
-    /// to let the child's own supervision strategy decide. The default returns `Stop`.
+    /// Return [`ChildAction::Stop`] to stop the child that reported the fault
+    /// (it does not escalate to the grandparent), [`ChildAction::Restart`] to
+    /// force a restart even when the child's local strategy is `Stop`, or
+    /// [`ChildAction::Delegate`] to let the child's own supervision strategy
+    /// decide. The default returns `Stop`.
     async fn on_child_fault(
         &mut self,
         error: A::ChildFault,
@@ -950,9 +1019,10 @@ pub trait Handler<A: Actor + Handler<A>>: Send + Sync {
 
 /// Typed, cloneable handle to a running actor.
 ///
-/// Use this to send messages with [`ask`](ActorRef::ask), subscribe to events
-/// with [`subscribe`](ActorRef::subscribe), or stop the actor with
-/// [`ask_stop`](ActorRef::ask_stop) or [`tell_stop`](ActorRef::tell_stop).
+/// Use this to send messages with [`ask`](ActorRef::ask), register event
+/// sinks with [`register_sink`](ActorRef::register_sink), or stop the actor
+/// with [`ask_stop`](ActorRef::ask_stop) or
+/// [`tell_stop`](ActorRef::tell_stop).
 /// Cloning an `ActorRef` is cheap — all clones share the same underlying channels.
 pub struct ActorRef<A>
 where
@@ -960,10 +1030,14 @@ where
 {
     /// The path of the actor.
     path: Arc<ActorPath>,
+    /// Identity of the incarnation this handle points at.
+    instance: ActorInstanceId,
     /// The handle helper.
     sender: HandleHelper<A>,
     /// The actor stop sender.
     stop_sender: StopSender,
+    /// Cancelled only after the incarnation's complete cleanup.
+    completion: CancellationToken,
     /// Named sinks registered for this actor.
     sinks: Arc<DashMap<String, Sink<A::SinkEvent>>>,
     /// Optional Prometheus metrics collection shared by the actor system.
@@ -984,14 +1058,18 @@ where
     #[cfg(not(feature = "prometheus"))]
     pub(crate) const fn new(
         path: Arc<ActorPath>,
+        instance: ActorInstanceId,
         sender: HandleHelper<A>,
         stop_sender: StopSender,
+        completion: CancellationToken,
         sinks: Arc<DashMap<String, Sink<A::SinkEvent>>>,
     ) -> Self {
         Self {
             path,
+            instance,
             sender,
             stop_sender,
+            completion,
             sinks,
         }
     }
@@ -1003,18 +1081,30 @@ where
     #[cfg(feature = "prometheus")]
     pub(crate) const fn new_with_metrics(
         path: Arc<ActorPath>,
+        instance: ActorInstanceId,
         sender: HandleHelper<A>,
         stop_sender: StopSender,
+        completion: CancellationToken,
         sinks: Arc<DashMap<String, Sink<A::SinkEvent>>>,
         metrics: Option<Arc<crate::metrics::ActorMetrics>>,
     ) -> Self {
         Self {
             path,
+            instance,
             sender,
             stop_sender,
+            completion,
             sinks,
             metrics,
         }
+    }
+
+    /// Returns the identity of the incarnation this handle points at.
+    ///
+    /// The identifier is stable across supervised restarts of the same
+    /// runner and changes when the path is reused for a new actor.
+    pub const fn instance_id(&self) -> ActorInstanceId {
+        self.instance
     }
 
     /// Sends a message to the actor without waiting for a response (fire-and-forget).
@@ -1059,6 +1149,17 @@ where
             .await
     }
 
+    /// Enqueues an `ask` and returns the response receiver without waiting.
+    ///
+    /// Broadcast callers use this to complete every enqueue before racing
+    /// the responses; dropping a receiver never cancels the enqueued work.
+    pub(crate) async fn enqueue_ask(
+        &self,
+        message: A::Message,
+    ) -> Result<oneshot::Receiver<Result<A::Response, Error>>, Error> {
+        self.sender.enqueue_ask(self.path(), message, None).await
+    }
+
     /// Sends `message` and waits up to `timeout` for a response, returning
     /// `Error::Timeout` if the deadline is exceeded.
     ///
@@ -1075,44 +1176,42 @@ where
             .map_err(|_| Error::Timeout { duration: timeout })?
     }
 
-    /// Requests the actor to stop gracefully and waits for it to confirm shutdown.
+    /// Requests the actor to stop gracefully and waits for its cleanup.
     ///
-    /// The actor will finish its current message, run `pre_stop` and `post_stop`,
-    /// and stop its children before terminating. Returns `Ok(())` also when
-    /// the actor already stopped (there is nothing to wait for).
+    /// On the graceful path all concurrent callers share the incarnation's
+    /// completion token: the actor runs `pre_stop`, drains the mailbox,
+    /// stops children, drains sinks, runs `post_stop`, unregisters and
+    /// notifies watchers exactly once, and only then does every waiter
+    /// return `Ok(())`. If an external abort or stop timeout interrupts the
+    /// runner, the cleanup guard still unregisters and fires completion, but
+    /// the graceful hooks may be skipped; waiters still return `Ok(())`.
+    /// The call also succeeds when the actor already stopped.
     pub async fn ask_stop(&self) -> Result<(), Error> {
         tracing::debug!("Stopping actor");
-        let (response_sender, response_receiver) = oneshot::channel();
-
-        if self
-            .stop_sender
-            .send(crate::runner::StopSignal::Stop(Some(response_sender)))
-            .await
-            .is_err()
-        {
-            Ok(())
-        } else {
-            response_receiver.await.map_err(|error| {
-                // The actor stopped before confirming: a natural race
-                // when stopping an already-finished child, not an
-                // error — keep it out of error logs.
-                tracing::debug!(
-                    error = %error,
-                    "Actor stopped before confirming stop"
-                );
-                Error::Send {
-                    reason: error.to_string(),
-                }
-            })
+        if self.is_closed() {
+            return Ok(());
         }
+        self.stop_sender.request_stop();
+        self.completion.cancelled().await;
+        Ok(())
     }
 
     /// Sends a stop signal without waiting for the actor to confirm shutdown (fire-and-forget).
     pub async fn tell_stop(&self) {
-        let _ = self
-            .stop_sender
-            .send(crate::runner::StopSignal::Stop(None))
-            .await;
+        if !self.is_closed() {
+            self.stop_sender.request_stop();
+        }
+    }
+
+    /// Forcibly aborts the runner task (controlled crash).
+    ///
+    /// The cleanup guard still unregisters the actor, shuts down timers and
+    /// spawned tasks, notifies watchers and cancels completion. Prefer
+    /// [`ask_stop`](Self::ask_stop) for graceful shutdown; this is intended
+    /// for crash-recovery tests and emergency teardown.
+    pub async fn abort(&self) {
+        self.stop_sender.abort();
+        self.completion.cancelled().await;
     }
 
     /// Register a sink from external code.
@@ -1187,14 +1286,18 @@ where
         (*self.path).clone()
     }
 
-    /// Returns `true` if the actor's mailbox is closed, meaning the actor has stopped.
+    /// Returns `true` after the runner's cleanup completes: registry entries
+    /// removed, timers and spawned tasks stopped, watchers notified and the
+    /// completion token fired. A graceful stop also drains children and
+    /// sinks and runs `post_stop`; a forced abort uses the cleanup guard and
+    /// may skip those hooks.
     pub fn is_closed(&self) -> bool {
-        self.sender.is_closed()
+        self.completion.is_cancelled()
     }
 
     /// Waits until the actor has fully terminated.
     pub async fn closed(&self) {
-        self.sender.close().await;
+        self.completion.cancelled().await;
     }
 }
 
@@ -1205,8 +1308,10 @@ where
     fn clone(&self) -> Self {
         Self {
             path: self.path.clone(),
+            instance: self.instance,
             sender: self.sender.clone(),
             stop_sender: self.stop_sender.clone(),
+            completion: self.completion.clone(),
             sinks: self.sinks.clone(),
             #[cfg(feature = "prometheus")]
             metrics: self.metrics.clone(),
@@ -1321,7 +1426,7 @@ mod test {
 
     #[test(tokio::test)]
     async fn test_actor() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1333,7 +1438,8 @@ mod test {
         let sink = actor_ref
             .register_sink("test_sink", None)
             .expect("valid sink");
-        sink.add("sub1", subscriber.clone());
+        sink.add("sub1", subscriber.clone())
+            .expect("subscriber registration must succeed");
 
         actor_ref.tell(TestMessage(10)).await.unwrap();
         let response = actor_ref.ask(TestMessage(10)).await.unwrap();

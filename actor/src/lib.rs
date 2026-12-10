@@ -4,6 +4,7 @@ mod actor;
 mod error;
 mod handler;
 mod helpers;
+mod instance;
 mod into_actor;
 mod middleware;
 mod parent_ref;
@@ -25,6 +26,7 @@ pub use actor::{
     OverflowStrategy, Response,
 };
 pub use error::Error;
+pub use instance::ActorInstanceId;
 pub use into_actor::{IntoActor, NotPersistentActor};
 pub use middleware::{Intercept, Interceptor, MessageMetadata};
 pub use parent_ref::ParentRef;

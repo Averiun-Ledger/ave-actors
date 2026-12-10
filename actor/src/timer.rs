@@ -11,10 +11,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, error};
 
-use crate::{Actor, ActorPath, Error, Handler, SystemRef};
+use crate::{
+    Actor, ActorPath, Error, Handler, SystemRef, instance::ActorInstanceId,
+};
 
 /// Maximum delay/period allowed for actor timers (365 days).
 const MAX_TIMER_DELAY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -99,6 +102,7 @@ impl<A: Actor + Handler<A>> Ord for TimerEntry<A> {
 pub struct TimerScheduler<A: Actor + Handler<A>> {
     system: SystemRef,
     path: ActorPath,
+    instance: ActorInstanceId,
     running: Arc<AtomicBool>,
     accepting: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
@@ -107,7 +111,12 @@ pub struct TimerScheduler<A: Actor + Handler<A>> {
     has_task: Arc<AtomicBool>,
     heap: Arc<Mutex<BinaryHeap<TimerEntry<A>>>>,
     cancelled: Arc<Mutex<HashSet<TimerKey>>>,
+    /// Keys that still own a slot. Cancelled entries stop counting
+    /// immediately even though their heap node is removed lazily.
+    active: Arc<Mutex<HashSet<TimerKey>>>,
     notify: Arc<Notify>,
+    stopped: Arc<Notify>,
+    task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl<A: Actor + Handler<A>> Clone for TimerScheduler<A> {
@@ -115,6 +124,7 @@ impl<A: Actor + Handler<A>> Clone for TimerScheduler<A> {
         Self {
             system: self.system.clone(),
             path: self.path.clone(),
+            instance: self.instance,
             running: Arc::clone(&self.running),
             accepting: Arc::clone(&self.accepting),
             epoch: Arc::clone(&self.epoch),
@@ -123,7 +133,10 @@ impl<A: Actor + Handler<A>> Clone for TimerScheduler<A> {
             has_task: Arc::clone(&self.has_task),
             heap: Arc::clone(&self.heap),
             cancelled: Arc::clone(&self.cancelled),
+            active: Arc::clone(&self.active),
             notify: Arc::clone(&self.notify),
+            stopped: Arc::clone(&self.stopped),
+            task: Arc::clone(&self.task),
         }
     }
 }
@@ -132,7 +145,12 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
     /// Creates a new scheduler. The background task is started lazily on the
     /// first scheduled timer, so actors that never use timers do not pay the
     /// cost of an extra Tokio task.
-    pub fn new(system: SystemRef, path: ActorPath, max_timers: usize) -> Self {
+    pub fn new(
+        system: SystemRef,
+        path: ActorPath,
+        instance: ActorInstanceId,
+        max_timers: usize,
+    ) -> Self {
         // Internal invariant: the runner validates `Actor::max_timers`
         // before constructing; this type is not nameable outside the crate.
         debug_assert!(
@@ -146,11 +164,15 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
         let has_task = Arc::new(AtomicBool::new(false));
         let heap = Arc::new(Mutex::new(BinaryHeap::new()));
         let cancelled = Arc::new(Mutex::new(HashSet::new()));
+        let active = Arc::new(Mutex::new(HashSet::new()));
         let notify = Arc::new(Notify::new());
+        let stopped = Arc::new(Notify::new());
+        let task = Arc::new(Mutex::new(None));
 
         Self {
             system,
             path,
+            instance,
             running,
             accepting,
             epoch,
@@ -159,7 +181,10 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
             has_task,
             heap,
             cancelled,
+            active,
             notify,
+            stopped,
+            task,
         }
     }
 
@@ -181,6 +206,13 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
         })
     }
 
+    fn lock_active(&self) -> MutexGuard<'_, HashSet<TimerKey>> {
+        self.active.lock().unwrap_or_else(|poisoned| {
+            tracing::error!("Timer active-set lock poisoned; recovering");
+            poisoned.into_inner()
+        })
+    }
+
     /// Starts the background timer task if it has not been started yet and the
     /// scheduler has not been shut down.
     fn ensure_task_running(&self) {
@@ -197,15 +229,23 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
             )
             .is_ok()
         {
-            tokio::spawn(timer_loop(TimerLoopState {
+            let handle = tokio::spawn(timer_loop(TimerLoopState {
                 system: self.system.clone(),
                 path: self.path.clone(),
+                instance: self.instance,
                 running: self.running.clone(),
                 epoch: self.epoch.clone(),
                 heap: self.heap.clone(),
                 cancelled: self.cancelled.clone(),
+                active: self.active.clone(),
                 notify: self.notify.clone(),
+                stopped: self.stopped.clone(),
             }));
+            *self
+                .task
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(handle);
         }
     }
 
@@ -239,7 +279,8 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
         }
 
         let mut heap = self.lock_heap();
-        if heap.len() >= self.max_timers {
+        let mut active = self.lock_active();
+        if active.len() >= self.max_timers {
             return Err(Error::InvalidConfiguration {
                 component: "TimerScheduler".to_owned(),
                 reason: format!(
@@ -259,6 +300,8 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
             epoch,
         };
         heap.push(entry);
+        active.insert(key);
+        drop(active);
         drop(heap);
         self.ensure_task_running();
         self.notify.notify_one();
@@ -289,7 +332,8 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
         }
 
         let mut heap = self.lock_heap();
-        if heap.len() >= self.max_timers {
+        let mut active = self.lock_active();
+        if active.len() >= self.max_timers {
             return Err(Error::InvalidConfiguration {
                 component: "TimerScheduler".to_owned(),
                 reason: format!(
@@ -309,19 +353,27 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
             epoch,
         };
         heap.push(entry);
+        active.insert(key);
+        drop(active);
         drop(heap);
         self.ensure_task_running();
         self.notify.notify_one();
         Ok(key)
     }
 
-    /// Marks a timer as cancelled. The entry will be discarded when it reaches
-    /// the top of the heap.
+    /// Marks a timer as cancelled and frees its slot immediately.
+    ///
+    /// The heap node is discarded lazily when it reaches the top, but the
+    /// `max_timers` accounting no longer counts it, so churn cannot exhaust
+    /// the limit until an old deadline expires.
     pub(crate) fn cancel(&self, key: TimerKey) {
-        // Heap before cancelled: every other site takes them in this order.
+        // Heap -> cancelled -> active: every site takes them in this order.
         let heap = self.lock_heap();
         let mut cancelled = self.lock_cancelled();
-        cancelled.insert(key);
+        let mut active = self.lock_active();
+        if active.remove(&key) {
+            cancelled.insert(key);
+        }
         // Keys for already-fired timers never reach the top again, so
         // without this the set would grow without bound on churn.
         if cancelled.len() > 1024 && cancelled.len() > heap.len() * 2 {
@@ -329,8 +381,9 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
                 heap.iter().map(|entry| entry.key).collect();
             cancelled.retain(|key| live.contains(key));
         }
-        drop(heap);
+        drop(active);
         drop(cancelled);
+        drop(heap);
         self.notify.notify_one();
     }
 
@@ -340,16 +393,34 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
     pub(crate) fn cancel_all(&self) {
         self.accepting.store(false, AtomicOrdering::SeqCst);
         self.epoch.fetch_add(1, AtomicOrdering::SeqCst);
-        self.lock_heap().clear();
-        self.lock_cancelled().clear();
+        {
+            let mut heap = self.lock_heap();
+            let mut cancelled = self.lock_cancelled();
+            let mut active = self.lock_active();
+            heap.clear();
+            cancelled.clear();
+            active.clear();
+        }
         self.notify.notify_one();
     }
 
-    /// Stops the background task permanently.
+    /// Stops the background task permanently (without waiting).
     pub(crate) fn shutdown(&self) {
         self.running.store(false, AtomicOrdering::SeqCst);
         self.accepting.store(false, AtomicOrdering::SeqCst);
         self.notify.notify_one();
+    }
+
+    /// Signals the background task to stop and waits up to one second for
+    /// it to exit. Delivery revalidates the scheduler state and the actor
+    /// incarnation, so a late task cannot target a stopped incarnation.
+    pub(crate) async fn shutdown_and_wait(&self) {
+        let notified = self.stopped.notified();
+        self.shutdown();
+        if self.has_task.load(AtomicOrdering::SeqCst) {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(1), notified).await;
+        }
     }
 }
 
@@ -357,11 +428,14 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
 struct TimerLoopState<A: Actor + Handler<A>> {
     system: SystemRef,
     path: ActorPath,
+    instance: ActorInstanceId,
     running: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     heap: Arc<Mutex<BinaryHeap<TimerEntry<A>>>>,
     cancelled: Arc<Mutex<HashSet<TimerKey>>>,
+    active: Arc<Mutex<HashSet<TimerKey>>>,
     notify: Arc<Notify>,
+    stopped: Arc<Notify>,
 }
 
 async fn timer_loop<A: Actor + Handler<A>>(state: TimerLoopState<A>) {
@@ -393,6 +467,7 @@ async fn timer_loop<A: Actor + Handler<A>>(state: TimerLoopState<A>) {
             }
         }
     }
+    state.stopped.notify_one();
 }
 
 async fn fire_expired_timers<A: Actor + Handler<A>>(
@@ -407,6 +482,14 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
             error!("Timer heap lock poisoned; recovering state");
             poisoned.into_inner()
         });
+        let mut cancelled = state.cancelled.lock().unwrap_or_else(|poisoned| {
+            error!("Timer cancelled-set lock poisoned; recovering");
+            poisoned.into_inner()
+        });
+        let mut active = state.active.lock().unwrap_or_else(|poisoned| {
+            error!("Timer active-set lock poisoned; recovering");
+            poisoned.into_inner()
+        });
 
         while let Some(entry) = heap.pop() {
             if entry.deadline > now {
@@ -416,16 +499,10 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
                 break;
             }
 
-            let was_cancelled = state
-                .cancelled
-                .lock()
-                .unwrap_or_else(|poisoned| {
-                    error!("Timer cancelled-set lock poisoned; recovering");
-                    poisoned.into_inner()
-                })
-                .remove(&entry.key);
+            let was_cancelled = cancelled.remove(&entry.key);
+            active.remove(&entry.key);
 
-            let active = !was_cancelled && entry.epoch == current_epoch;
+            let is_active = !was_cancelled && entry.epoch == current_epoch;
 
             // Re-insert periodic timers with their next deadline. Periodic
             // timers created in an older epoch are discarded on this firing.
@@ -433,11 +510,12 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
             // schedule from now instead of chaining missed deadlines
             // (which would busy-loop firing expired timers back-to-back).
             if let Some(period) = entry.period
-                && active
+                && is_active
             {
                 let now = tokio::time::Instant::now();
                 let next = entry.deadline + period;
                 let deadline = if next <= now { now + period } else { next };
+                active.insert(entry.key);
                 heap.push(TimerEntry {
                     deadline,
                     key: entry.key,
@@ -447,16 +525,30 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
                 });
             }
 
-            if active {
+            if is_active {
                 to_fire.push(entry);
             }
         }
-
-        drop(heap);
     }
 
     for entry in to_fire {
-        match state.system.get_actor::<A>(&state.path).await {
+        // Revalidate immediately before each delivery: `cancel_all`,
+        // restart or termination may have happened after the extraction.
+        if !state.running.load(AtomicOrdering::SeqCst)
+            || state.epoch.load(AtomicOrdering::SeqCst) != current_epoch
+            || entry.epoch != current_epoch
+        {
+            debug!(
+                path = %state.path,
+                "Timer epoch changed before delivery; discarding message"
+            );
+            continue;
+        }
+        match state
+            .system
+            .get_actor_checked::<A>(&state.path, state.instance)
+            .await
+        {
             Ok(actor_ref) => {
                 if actor_ref.tell(entry.msg).await.is_err() {
                     debug!(
@@ -468,7 +560,7 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
             Err(_) => {
                 debug!(
                     path = %state.path,
-                    "Timer target actor not found; discarding timer message"
+                    "Timer target actor incarnation is gone; discarding timer message"
                 );
             }
         }
@@ -517,13 +609,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_cancelled_set_stays_bounded_without_heap_entries() {
-        let (system, _runner) = ActorSystem::create(
+        let (system, _) = ActorSystem::create(
             CancellationToken::new(),
             CancellationToken::new(),
         );
         let path = crate::ActorPath::from("/user/timers");
-        let scheduler =
-            TimerScheduler::<TimerTestActor>::new(system, path, 100000);
+        let scheduler = TimerScheduler::<TimerTestActor>::new(
+            system,
+            path,
+            ActorInstanceId::next(),
+            100000,
+        );
 
         // Cancel keys that were never scheduled: without sweeping, all
         // 5000 would accumulate forever; the sweep bounds the set.
@@ -535,5 +631,142 @@ mod tests {
             scheduler.lock_cancelled().len() <= 1024,
             "stale cancelled keys must be swept"
         );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_frees_timer_slot_immediately() {
+        let (system, _) = ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        let path = crate::ActorPath::from("/user/timers");
+        let scheduler = TimerScheduler::<TimerTestActor>::new(
+            system,
+            path,
+            ActorInstanceId::next(),
+            1,
+        );
+        scheduler.set_accepting(true);
+
+        let key = scheduler
+            .schedule_once(Duration::from_secs(3600), ())
+            .expect("first timer fits");
+        // Limit is one: a second timer is rejected while the first is live.
+        assert!(
+            scheduler
+                .schedule_once(Duration::from_secs(3600), ())
+                .is_err()
+        );
+        scheduler.cancel(key);
+        // Cancelling frees the slot immediately, long before the deadline.
+        let key2 = scheduler
+            .schedule_once(Duration::from_secs(3600), ())
+            .expect("cancelled timer must release its slot");
+        // Double cancel must not underflow or free someone else's slot.
+        scheduler.cancel(key);
+        scheduler.cancel(key2);
+        assert!(
+            scheduler
+                .schedule_once(Duration::from_secs(3600), ())
+                .is_ok()
+        );
+    }
+
+    #[derive(Clone)]
+    struct CountingTimerActor {
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::NotPersistentActor for CountingTimerActor {}
+
+    #[async_trait::async_trait]
+    impl crate::actor::Actor for CountingTimerActor {
+        type Message = ();
+        type Response = ();
+        type Event = ();
+        type SinkEvent = ();
+        type ChildError = crate::Error;
+        type ChildFault = crate::Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            tracing::info_span!("CountingTimerActor", id = %id)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::actor::Handler<Self> for CountingTimerActor {
+        async fn handle_message(
+            &mut self,
+            _sender: crate::ActorPath,
+            _msg: (),
+            _ctx: &mut crate::ActorContext<Self>,
+        ) -> Result<(), crate::Error> {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_timer_is_not_delivered_to_another_incarnation() {
+        use std::sync::atomic::Ordering;
+
+        let (system, mut runner) = ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        tokio::spawn(async move {
+            runner.run().await;
+        });
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let actor = system
+            .create_root_actor(
+                "timer_target",
+                CountingTimerActor {
+                    hits: Arc::clone(&hits),
+                },
+            )
+            .await
+            .unwrap();
+        let path = actor.path();
+
+        // Wrong incarnation: the timer loop must resolve the path with the
+        // generation check and discard the message.
+        let stale = TimerScheduler::<CountingTimerActor>::new(
+            system.clone(),
+            path.clone(),
+            ActorInstanceId::next(),
+            10,
+        );
+        stale.set_accepting(true);
+        stale
+            .schedule_once(Duration::from_millis(10), ())
+            .expect("timer scheduled");
+        tokio::time::advance(Duration::from_millis(20)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Correct incarnation: delivery succeeds.
+        let current = TimerScheduler::<CountingTimerActor>::new(
+            system.clone(),
+            path,
+            actor.instance_id(),
+            10,
+        );
+        current.set_accepting(true);
+        current
+            .schedule_once(Duration::from_millis(10), ())
+            .expect("timer scheduled");
+        tokio::time::advance(Duration::from_millis(20)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        system.stop_system();
     }
 }

@@ -20,7 +20,7 @@ use tracing::{debug, error, info, warn};
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use std::{fs, path::Path};
@@ -71,6 +71,10 @@ pub struct SqliteManager {
     admin_conn: Arc<Mutex<Connection>>,
     /// Shared connection pool for all actor handles.
     pool: Arc<SqlitePool>,
+    /// Test-only ownership of the database directory, so a fixture is
+    /// removed when the manager (and its clones) drop.
+    #[cfg(test)]
+    temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 /// Internal connection pool.
@@ -103,6 +107,13 @@ struct SqlitePool {
     /// decremented) instead of accumulating page cache.
     idle_keep: usize,
     checkout_timeout: Duration,
+    /// Rejects new checkouts once shutdown begins.
+    closing: AtomicBool,
+    /// Test-only ownership of the database directory (dropped with the
+    /// manager/pool; never read directly).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    temp_dir: Option<Arc<tempfile::TempDir>>,
     state: Mutex<PoolState>,
     condvar: Condvar,
 }
@@ -119,6 +130,8 @@ struct PoolState {
 struct PooledConnection {
     conn: std::mem::ManuallyDrop<Connection>,
     pool: Arc<SqlitePool>,
+    /// Set when the connection may still be inside a failed transaction.
+    discard: bool,
 }
 
 impl std::ops::Deref for PooledConnection {
@@ -138,13 +151,21 @@ impl std::ops::DerefMut for PooledConnection {
     }
 }
 
+impl PooledConnection {
+    /// Marks the connection unsafe to reuse (for example after a failed
+    /// ROLLBACK left it inside a transaction).
+    fn discard_on_drop(&mut self) {
+        self.discard = true;
+    }
+}
+
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         // SAFETY: `conn` is only accessed through Deref/DerefMut while `self`
         // is alive, and this is the only place that moves it out. After this
         // call the value is no longer used, satisfying ManuallyDrop's contract.
         let conn = unsafe { std::mem::ManuallyDrop::take(&mut self.conn) };
-        if let Err(err) = self.pool.checkin(conn) {
+        if let Err(err) = self.pool.checkin(conn, self.discard) {
             error!(
                 error = %err,
                 "Failed to return SQLite connection to pool on drop"
@@ -154,6 +175,16 @@ impl Drop for PooledConnection {
 }
 
 impl SqlitePool {
+    fn closing_error() -> Error {
+        Error::Store {
+            source: None,
+            code: None,
+            operation: StoreOperation::OpenConnection,
+            reason: "SQLite manager is shutting down; checkout refused"
+                .to_owned(),
+        }
+    }
+
     /// Obtains a connection from the pool, creating a new one only if the
     /// total number of connections (idle + checked-out) is below `max_size`.
     ///
@@ -161,6 +192,9 @@ impl SqlitePool {
     /// forever; on timeout returns an error carrying pool stats so the
     /// caller can back off or escalate through supervision.
     fn checkout(self: &Arc<Self>) -> Result<PooledConnection, Error> {
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Self::closing_error());
+        }
         let deadline = Instant::now() + self.checkout_timeout;
         let mut state = self.state.lock().map_err(|e| Error::Store {
             source: None,
@@ -171,6 +205,10 @@ impl SqlitePool {
 
         // Wait until an idle connection is available or we have a free slot.
         while state.available.is_empty() && state.total >= self.max_size {
+            if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                drop(state);
+                return Err(Self::closing_error());
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let (total, idle) = (state.total, state.available.len());
@@ -205,10 +243,16 @@ impl SqlitePool {
             state = guard;
         }
 
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(state);
+            return Err(Self::closing_error());
+        }
+
         if let Some(conn) = state.available.pop() {
             return Ok(PooledConnection {
                 conn: std::mem::ManuallyDrop::new(conn),
                 pool: self.clone(),
+                discard: false,
             });
         }
 
@@ -218,30 +262,71 @@ impl SqlitePool {
         state.total += 1;
         drop(state);
 
-        let conn =
-            match open_with_tuning(&self.path, self.durability, self.tuning) {
-                Ok(conn) => conn,
-                Err(e) => {
-                    let mut state =
-                        self.state.lock().map_err(|poison| Error::Store {
-                            source: None,
-                            code: None,
-                            operation: StoreOperation::LockManagerData,
-                            reason: format!(
-                                "connection pool mutex poisoned: {}",
-                                poison
-                            ),
-                        })?;
-                    state.total -= 1;
-                    drop(state);
-                    self.condvar.notify_one();
-                    return Err(e);
-                }
-            };
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut state =
+                self.state.lock().map_err(|poison| Error::Store {
+                    source: None,
+                    code: None,
+                    operation: StoreOperation::LockManagerData,
+                    reason: format!(
+                        "connection pool mutex poisoned: {}",
+                        poison
+                    ),
+                })?;
+            state.total = state.total.saturating_sub(1);
+            drop(state);
+            self.condvar.notify_all();
+            return Err(Self::closing_error());
+        }
+
+        let conn = match open_with_tuning(
+            &self.path,
+            self.durability,
+            self.tuning,
+            deadline,
+            false,
+        ) {
+            Ok(conn) => conn,
+            Err(e) => {
+                let mut state =
+                    self.state.lock().map_err(|poison| Error::Store {
+                        source: None,
+                        code: None,
+                        operation: StoreOperation::LockManagerData,
+                        reason: format!(
+                            "connection pool mutex poisoned: {}",
+                            poison
+                        ),
+                    })?;
+                state.total -= 1;
+                drop(state);
+                self.condvar.notify_one();
+                return Err(e);
+            }
+        };
+
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(conn);
+            let mut state =
+                self.state.lock().map_err(|poison| Error::Store {
+                    source: None,
+                    code: None,
+                    operation: StoreOperation::LockManagerData,
+                    reason: format!(
+                        "connection pool mutex poisoned: {}",
+                        poison
+                    ),
+                })?;
+            state.total = state.total.saturating_sub(1);
+            drop(state);
+            self.condvar.notify_all();
+            return Err(Self::closing_error());
+        }
 
         Ok(PooledConnection {
             conn: std::mem::ManuallyDrop::new(conn),
             pool: self.clone(),
+            discard: false,
         })
     }
 
@@ -251,25 +336,34 @@ impl SqlitePool {
     /// (`total` decremented) so load bursts do not pin a full pool of page
     /// caches afterwards. The `total` discard also covers any future
     /// invariant break; this `Drop` path never panics.
-    fn checkin(&self, conn: Connection) -> Result<(), Error> {
+    fn checkin(&self, conn: Connection, discard: bool) -> Result<(), Error> {
         let mut state = self.state.lock().map_err(|poison| Error::Store {
             source: None,
             code: None,
             operation: StoreOperation::LockManagerData,
             reason: format!("connection pool mutex poisoned: {}", poison),
         })?;
-        if state.available.len() < self.idle_keep.min(self.max_size) {
+        let closing = self.closing.load(std::sync::atomic::Ordering::SeqCst);
+        if !discard
+            && !closing
+            && state.available.len() < self.idle_keep.min(self.max_size)
+        {
             state.available.push(conn);
         } else {
-            // Shrink idle above keep, or cover any accounting break: never
-            // underflow `total` (this runs in `Drop`, which must not panic).
+            // Shrink idle above keep, close everything after shutdown, or
+            // cover any accounting break: never underflow `total` (this runs
+            // in `Drop`, which must not panic).
             state.total = state.total.checked_sub(1).unwrap_or_else(|| {
                 error!("SQLite pool accounting underflow on checkin");
                 0
             });
         }
         drop(state);
-        self.condvar.notify_one();
+        if closing {
+            self.condvar.notify_all();
+        } else {
+            self.condvar.notify_one();
+        }
         Ok(())
     }
 
@@ -303,7 +397,7 @@ impl SqlitePool {
                         "SQLite pool drain timed out after {:?} with {} of \
                          {} connections still checked out",
                         timeout,
-                        total - idle,
+                        total.saturating_sub(idle),
                         total
                     ),
                 });
@@ -346,6 +440,65 @@ impl SqliteManager {
                 "invalid SQLite identifier '{identifier}': allowed pattern is [A-Za-z_][A-Za-z0-9_]*"
             ),
         })
+    }
+
+    /// Verifies the physical schema of an existing table.
+    ///
+    /// `CREATE TABLE IF NOT EXISTS` silently accepts a table created with a
+    /// different shape; the first write then fails deep in the backend. Check
+    /// columns and primary-key order up front instead.
+    fn validate_table_schema(
+        conn: &Connection,
+        table: &str,
+        expected: &[(&str, &str, i64)],
+    ) -> Result<(), Error> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn
+            .prepare(&pragma)
+            .map_err(|e| sqlite_store_error(StoreOperation::CreateState, e))?;
+        let rows = stmt
+            .query_map((), |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|e| sqlite_store_error(StoreOperation::CreateState, e))?;
+        let mut actual = Vec::new();
+        for row in rows {
+            actual.push(row.map_err(|e| {
+                sqlite_store_error(StoreOperation::CreateState, e)
+            })?);
+        }
+        if actual.len() != expected.len() {
+            return Err(Error::CreateStore {
+                reason: format!(
+                    "table '{table}' has {} columns, expected {}",
+                    actual.len(),
+                    expected.len()
+                ),
+            });
+        }
+        for (
+            (name, expected_type, pk),
+            (actual_name, actual_type, actual_pk),
+        ) in expected.iter().zip(actual.iter())
+        {
+            if name != actual_name
+                || !expected_type.eq_ignore_ascii_case(actual_type)
+                || pk != actual_pk
+            {
+                return Err(Error::CreateStore {
+                    reason: format!(
+                        "table '{table}' schema mismatch: expected \
+                         ({name}, {expected_type}, pk {pk}), found \
+                         ({actual_name}, {actual_type}, pk {actual_pk})"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Creates a new SQLite database manager.
@@ -404,7 +557,14 @@ impl SqliteManager {
         );
 
         debug!("Opening SQLite connection");
-        let conn = open_with_tuning(&db_path, durability, tuning).map_err(|e| {
+        let conn = open_with_tuning(
+            &db_path,
+            durability,
+            tuning,
+            Instant::now() + DEFAULT_CHECKOUT_TIMEOUT,
+            true,
+        )
+        .map_err(|e| {
             error!(path = %db_path.display(), error = %e, "Failed to open SQLite connection");
             Error::CreateStore { reason: format!("fail SQLite open connection: {}", e) }
         })?;
@@ -436,6 +596,9 @@ impl SqliteManager {
             max_size,
             idle_keep: max_size.div_ceil(2).max(1),
             checkout_timeout: DEFAULT_CHECKOUT_TIMEOUT,
+            closing: AtomicBool::new(false),
+            #[cfg(test)]
+            temp_dir: None,
             state: Mutex::new(PoolState {
                 available: Vec::new(),
                 total: 0,
@@ -447,6 +610,8 @@ impl SqliteManager {
         Ok(Self {
             admin_conn: Arc::new(Mutex::new(conn)),
             pool,
+            #[cfg(test)]
+            temp_dir: None,
         })
     }
 }
@@ -459,6 +624,13 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
     ) -> Result<SqliteCollection, Error> {
         Self::validate_identifier(identifier)?;
         validate_key_prefix(prefix)?;
+        if self.pool.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::CreateStore {
+                reason: "SQLite manager is shutting down; state creation \
+                         refused"
+                    .to_owned(),
+            });
+        }
         let stmt = format!(
             "CREATE TABLE IF NOT EXISTS {} (prefix TEXT NOT NULL, value \
             BLOB NOT NULL, PRIMARY KEY (prefix))",
@@ -480,6 +652,11 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                 error!(table = identifier, error = %e, "Failed to create state table");
                 Error::CreateStore { reason: format!("fail SQLite create table: {}", e) }
             })?;
+            Self::validate_table_schema(
+                &conn,
+                identifier,
+                &[("prefix", "TEXT", 1), ("value", "BLOB", 0)],
+            )?;
         }
 
         debug!(table = identifier, prefix = prefix, "State table created");
@@ -493,6 +670,13 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
     ) -> Result<SqliteCollection, Error> {
         Self::validate_identifier(identifier)?;
         validate_key_prefix(prefix)?;
+        if self.pool.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::CreateStore {
+                reason: "SQLite manager is shutting down; collection creation \
+                         refused"
+                    .to_owned(),
+            });
+        }
         let stmt = format!(
             "CREATE TABLE IF NOT EXISTS {} (prefix TEXT NOT NULL, sn TEXT NOT NULL, value \
             BLOB NOT NULL, PRIMARY KEY (prefix, sn))",
@@ -514,6 +698,15 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                 error!(table = identifier, error = %e, "Failed to create collection table");
                 Error::CreateStore { reason: format!("fail SQLite create table: {}", e) }
             })?;
+            Self::validate_table_schema(
+                &conn,
+                identifier,
+                &[
+                    ("prefix", "TEXT", 1),
+                    ("sn", "TEXT", 2),
+                    ("value", "BLOB", 0),
+                ],
+            )?;
         }
 
         debug!(
@@ -537,7 +730,7 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
             Self::validate_identifier(scope.store)?;
             validate_key_prefix(scope.prefix)?;
         }
-        let conn = self.pool.checkout().map_err(|e| {
+        let mut conn = self.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for purge");
             Error::Store {
                 source: None,
@@ -599,10 +792,20 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
             Ok(())
         })();
         if result.is_err() {
-            let _ = conn.execute_batch("ROLLBACK");
-        } else if let Err(e) = conn.execute_batch("COMMIT") {
+            if rollback_transaction(&conn).is_err() {
+                error!(
+                    "Failed to roll back purge transaction; discarding connection"
+                );
+                conn.discard_on_drop();
+            }
+        } else if let Err(e) = commit_transaction(&conn) {
             error!(error = %e, "Failed to commit purge transaction");
-            let _ = conn.execute_batch("ROLLBACK");
+            if rollback_transaction(&conn).is_err() {
+                error!(
+                    "Failed to roll back failed purge commit; discarding connection"
+                );
+                conn.discard_on_drop();
+            }
             return Err(sqlite_store_error(StoreOperation::Purge, e));
         }
         result
@@ -610,6 +813,10 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
 
     fn stop(self) -> Result<(), Error> {
         debug!("Stopping SQLite manager, draining pool and flushing WAL");
+        self.pool
+            .closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.pool.condvar.notify_all();
         self.pool.drain(POOL_STOP_TIMEOUT).map_err(|e| {
             error!(error = %e, "Failed to drain connection pool on stop");
             e
@@ -654,23 +861,53 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
     }
 }
 
-/// Test-only switch forcing the next batch `COMMIT` to fail.
-///
-/// Compiled out of production builds (`#[cfg(test)]`): exercises the
-/// commit-failure rollback path deterministically.
+// Test-only switches forcing the next COMMIT/ROLLBACK to fail. Thread-local
+// so parallel tests cannot consume each other's failpoint. The production
+// build has no branch: the wrappers call `execute_batch` directly.
 #[cfg(test)]
-static FAIL_COMMIT_FOR_TESTS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static FAIL_COMMIT_FOR_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static FAIL_ROLLBACK_FOR_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 fn fail_commit_for_tests() -> bool {
-    FAIL_COMMIT_FOR_TESTS.swap(false, std::sync::atomic::Ordering::SeqCst)
+    FAIL_COMMIT_FOR_TESTS.with(|flag| flag.replace(false))
 }
 
-/// Arms the one-shot commit failure above.
 #[cfg(test)]
 fn arm_fail_commit_for_tests() {
-    FAIL_COMMIT_FOR_TESTS.store(true, std::sync::atomic::Ordering::SeqCst);
+    FAIL_COMMIT_FOR_TESTS.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn fail_rollback_for_tests() -> bool {
+    FAIL_ROLLBACK_FOR_TESTS.with(|flag| flag.replace(false))
+}
+
+#[cfg(test)]
+fn arm_fail_rollback_for_tests() {
+    FAIL_ROLLBACK_FOR_TESTS.with(|flag| flag.set(true));
+}
+
+/// Runs COMMIT, optionally failing once for a test.
+fn commit_transaction(conn: &Connection) -> Result<(), SqliteError> {
+    #[cfg(test)]
+    if fail_commit_for_tests() {
+        return Err(SqliteError::ExecuteReturnedResults);
+    }
+    conn.execute_batch("COMMIT")
+}
+
+/// Runs ROLLBACK, optionally failing once for a test.
+fn rollback_transaction(conn: &Connection) -> Result<(), SqliteError> {
+    #[cfg(test)]
+    if fail_rollback_for_tests() {
+        return Err(SqliteError::ExecuteReturnedResults);
+    }
+    conn.execute_batch("ROLLBACK")
 }
 
 /// Atomic multi-write handle over [`SqliteManager`]'s connection pool.
@@ -690,18 +927,25 @@ impl BatchWrite for SqliteBatchWriter {
         prefix: &str,
         ops: &[BatchOp<'_>],
     ) -> Result<(), Error> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        validate_key_prefix(prefix)?;
         for op in ops {
             match *op {
-                BatchOp::PutEvent { collection, .. } => {
+                BatchOp::PutEvent { collection, .. }
+                | BatchOp::DeleteEventRange { collection, .. } => {
                     SqliteManager::validate_identifier(collection)?;
                 }
-                BatchOp::PutState { store, .. } => {
+                BatchOp::PutState { store, .. }
+                | BatchOp::DeleteState { store }
+                | BatchOp::CheckFence { store, .. } => {
                     SqliteManager::validate_identifier(store)?;
                 }
             }
         }
 
-        let conn = self.manager.pool.checkout().map_err(|e| {
+        let mut conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for batch");
             Error::Store {
                 source: None,
@@ -721,8 +965,60 @@ impl BatchWrite for SqliteBatchWriter {
         })?;
 
         let result = (|| -> Result<(), Error> {
+            // Fence checks first: no mutation may happen before every
+            // expected fence has been verified inside this transaction.
+            for op in ops {
+                if let BatchOp::CheckFence { store, expected } = *op {
+                    let query = format!(
+                        "SELECT value FROM {} WHERE prefix = ?1",
+                        store
+                    );
+                    let current: Option<Vec<u8>> = conn
+                        .query_row(&query, params![prefix], |row| row.get(0))
+                        .optional()
+                        .map_err(|e| {
+                            error!(table = store, error = %e, "Failed to read fence in batch");
+                            sqlite_store_error(StoreOperation::CheckFence, e)
+                        })?;
+                    if current.as_deref() != Some(expected) {
+                        return Err(Error::Store {
+                            source: None,
+                            code: None,
+                            operation: StoreOperation::CheckFence,
+                            reason: "store fenced by a newer generation or \
+                                     missing fence"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
             for op in ops {
                 match *op {
+                    BatchOp::CheckFence { .. } => {}
+                    BatchOp::DeleteState { store } => {
+                        let stmt =
+                            format!("DELETE FROM {} WHERE prefix = ?1", store);
+                        conn.execute(&stmt, params![prefix]).map_err(|e| {
+                            error!(table = store, error = %e, "Failed to delete state in batch");
+                            sqlite_store_error(StoreOperation::Delete, e)
+                        })?;
+                    }
+                    BatchOp::DeleteEventRange {
+                        collection,
+                        start,
+                        end,
+                    } => {
+                        let stmt = format!(
+                            "DELETE FROM {} WHERE prefix = ?1 AND sn >= ?2 \
+                             AND sn <= ?3",
+                            collection
+                        );
+                        conn.execute(&stmt, params![prefix, start, end])
+                            .map_err(|e| {
+                                error!(table = collection, error = %e, "Failed to delete event range in batch");
+                                sqlite_store_error(StoreOperation::Delete, e)
+                            })?;
+                    }
                     BatchOp::PutEvent {
                         collection,
                         key,
@@ -767,48 +1063,33 @@ impl BatchWrite for SqliteBatchWriter {
 
         match result {
             Ok(()) => {
-                #[cfg(test)]
-                if fail_commit_for_tests() {
-                    // Deterministic COMMIT failure: roll back like a real
-                    // commit error would, then surface a genuine engine
-                    // error so the mapping below is also exercised.
-                    // Test-only; absent from production builds.
-                    let _ = conn.execute_batch("ROLLBACK");
-                    let engine_err: rusqlite::Error = conn
-                        .query_row(
-                            "SELECT * FROM __ave_missing_table__",
-                            (),
-                            |_| Ok(()),
-                        )
-                        .unwrap_err();
-                    return Err(sqlite_store_error(
-                        StoreOperation::ExecuteBatch,
-                        engine_err,
-                    ));
-                }
-                conn.execute_batch("COMMIT").map_err(|e| {
+                commit_transaction(&conn).map_err(|e| {
                     error!(error = %e, "Failed to commit batch transaction");
                     // A failed COMMIT may leave the transaction open: roll
                     // back so the connection never returns to the pool dirty
                     // (the next checkout would otherwise inherit uncommitted
                     // writes or hit "cannot start a transaction within a
                     // transaction").
-                    if let Err(rollback_err) = conn.execute_batch("ROLLBACK") {
+                    if let Err(rollback_err) = rollback_transaction(&conn) {
                         error!(
                             error = %rollback_err,
-                            "Failed to roll back after commit failure"
+                            "Failed to roll back after commit failure; \
+                             discarding connection"
                         );
+                        conn.discard_on_drop();
                     }
                     sqlite_store_error(StoreOperation::ExecuteBatch, e)
                 })?;
                 Ok(())
             }
             Err(batch_err) => {
-                if let Err(rollback_err) = conn.execute_batch("ROLLBACK") {
+                if let Err(rollback_err) = rollback_transaction(&conn) {
                     error!(
                         error = %rollback_err,
-                        "Failed to roll back batch transaction"
+                        "Failed to roll back batch transaction; \
+                         discarding connection"
                     );
+                    conn.discard_on_drop();
                 }
                 Err(batch_err)
             }
@@ -1240,6 +1521,45 @@ sqlite_store_error(StoreOperation::Delete, e)
     fn name(&self) -> &str {
         self.table.as_str()
     }
+
+    fn compare_and_swap(
+        &mut self,
+        old: Option<&[u8]>,
+        new: &[u8],
+    ) -> Result<bool, Error> {
+        let conn = self.manager.pool.checkout().map_err(|e| {
+            error!(error = %e, "Failed to check out connection for state CAS");
+            Error::Store {
+                source: None,
+                code: None,
+                operation: StoreOperation::OpenConnection,
+                reason: format!("{}", e),
+            }
+        })?;
+        let affected = match old {
+            Some(expected) => {
+                let stmt = format!(
+                    "UPDATE {} SET value = ?1 WHERE prefix = ?2 AND \
+                     value = ?3",
+                    self.table
+                );
+                conn.execute(&stmt, params![new, self.prefix, expected])
+            }
+            None => {
+                let stmt = format!(
+                    "INSERT INTO {} (prefix, value) VALUES (?1, ?2) \
+                     ON CONFLICT(prefix) DO NOTHING",
+                    self.table
+                );
+                conn.execute(&stmt, params![self.prefix, new])
+            }
+        }
+        .map_err(|e| {
+            error!(table = %self.table, error = %e, "State compare-and-swap failed");
+            sqlite_store_error(StoreOperation::Insert, e)
+        })?;
+        Ok(affected == 1)
+    }
 }
 
 impl Collection for SqliteCollection {
@@ -1530,9 +1850,21 @@ fn open_with_tuning<P: AsRef<Path>>(
     path: P,
     durability: Durability,
     tuning: SqliteTuning,
+    deadline: Instant,
+    full_setup: bool,
 ) -> Result<Connection, Error> {
     let path = path.as_ref();
     debug!(path = %path.display(), "Opening SQLite database");
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Error::Store {
+            source: None,
+            code: None,
+            operation: StoreOperation::OpenConnection,
+            reason: "opening connection exceeded its absolute deadline"
+                .to_owned(),
+        });
+    }
     let flags =
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
     let conn = Connection::open_with_flags(path, flags).map_err(|e| {
@@ -1549,7 +1881,7 @@ fn open_with_tuning<P: AsRef<Path>>(
     // (`journal_mode=WAL`) already takes file locks, and concurrent pool
     // growth opens several connections at once. Without this, losers fail
     // with "database is locked" instead of waiting.
-    conn.busy_timeout(std::time::Duration::from_millis(5000))
+    conn.busy_timeout(remaining.min(Duration::from_millis(5000)))
         .map_err(|e| {
             error!(error = %e, "Failed to set SQLite busy timeout");
             Error::Store {
@@ -1564,19 +1896,33 @@ fn open_with_tuning<P: AsRef<Path>>(
     // escaping the busy handler (WAL creation, ANALYZE) is retried.
     let mut attempt = 0u32;
     loop {
-        match apply_pragmas(&conn, durability, tuning) {
+        match apply_pragmas(&conn, durability, tuning, full_setup) {
             Ok(()) => {
                 debug!("SQLite database opened and configured successfully");
                 return Ok(conn);
             }
             Err(e) if is_transient_lock(&e) && attempt < 10 => {
+                let remaining =
+                    deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::Store {
+                        source: None,
+                        code: None,
+                        operation: StoreOperation::OpenConnection,
+                        reason: format!(
+                            "SQLite setup exceeded its absolute deadline: {e}"
+                        ),
+                    });
+                }
                 attempt += 1;
                 warn!(
                     attempt = attempt,
                     error = %e,
                     "Retrying SQLite setup after lock contention"
                 );
-                std::thread::sleep(Duration::from_millis(50 * attempt as u64));
+                std::thread::sleep(
+                    remaining.min(Duration::from_millis(50 * attempt as u64)),
+                );
             }
             Err(e) => {
                 error!(error = %e, "Failed to execute SQLite PRAGMA statements");
@@ -1615,6 +1961,7 @@ fn apply_pragmas(
     conn: &Connection,
     durability: Durability,
     tuning: SqliteTuning,
+    full_setup: bool,
 ) -> Result<(), SqliteError> {
     let sync_mode = if durability.is_sync() {
         "FULL"
@@ -1622,18 +1969,23 @@ fn apply_pragmas(
         "NORMAL"
     };
 
+    // WAL mode and `optimize` are database-wide maintenance: run them once on
+    // the administrative connection. Pool connections only apply their local
+    // tuning, avoiding repeated locking/ANALYZE work on every checkout open.
+    let global = if full_setup {
+        "PRAGMA journal_mode=WAL;\nPRAGMA optimize=0x10002;\n"
+    } else {
+        ""
+    };
     conn.execute_batch(
         format!(
-            "
-            PRAGMA journal_mode=WAL;
-            PRAGMA busy_timeout=5000;
+            "{global}
             PRAGMA synchronous={};
             PRAGMA wal_autocheckpoint={};       -- pages
             PRAGMA journal_size_limit={};       -- bytes
             PRAGMA temp_store=MEMORY;
             PRAGMA cache_size={};               -- negative = KB
             PRAGMA mmap_size={};                -- bytes
-            PRAGMA optimize=0x10002;            -- analyze + run on open (cheap)
             ",
             sync_mode,
             tuning.wal_autocheckpoint_pages,
@@ -1693,25 +2045,29 @@ struct SqliteTuning {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    /// Retains every `TempDir` created during tests so they are cleaned up
-    /// automatically when the test process exits.
-    static TEMP_DIRS: Mutex<Vec<tempfile::TempDir>> = Mutex::new(Vec::new());
-
-    pub fn create_temp_dir() -> String {
-        let dir =
-            tempfile::tempdir().expect("Can not create temporal directory.");
-        let path = dir.path().to_str().unwrap().to_owned();
-        TEMP_DIRS.lock().unwrap().push(dir);
-        path
+    fn running_as_root() -> bool {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("Uid:"))
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .map(|uid| uid == "0")
+            })
+            .unwrap_or(false)
     }
 
     impl Default for SqliteManager {
         fn default() -> Self {
-            let path = PathBuf::from(create_temp_dir());
-            Self::new(&path, Durability::Relaxed, None)
-                .expect("Cannot create the database")
+            let dir = Arc::new(
+                tempfile::tempdir()
+                    .expect("Cannot create temporary directory."),
+            );
+            let mut manager = Self::new(dir.path(), Durability::Relaxed, None)
+                .expect("Cannot create the database");
+            manager.temp_dir = Some(dir);
+            manager
         }
     }
 
@@ -1781,6 +2137,8 @@ mod tests {
             "/dev/null/invalid_sqlite_path",
             Durability::Relaxed,
             tuning_for_ram(1024),
+            Instant::now() + Duration::from_secs(5),
+            true,
         );
         assert!(result.is_err());
     }
@@ -1794,6 +2152,9 @@ mod tests {
             max_size: 1,
             idle_keep: 1,
             checkout_timeout: Duration::from_secs(5),
+            closing: AtomicBool::new(false),
+            #[cfg(test)]
+            temp_dir: None,
             state: Mutex::new(PoolState {
                 available: Vec::new(),
                 total: 0,
@@ -1807,11 +2168,14 @@ mod tests {
 
     #[test]
     fn test_operations_with_broken_pool() {
-        let valid_path = PathBuf::from(create_temp_dir()).join("database.db");
+        let valid_dir = tempfile::tempdir().unwrap();
+        let valid_path = valid_dir.path().join("database.db");
         let admin_conn = open_with_tuning(
             &valid_path,
             Durability::Relaxed,
             tuning_for_ram(1024),
+            Instant::now() + Duration::from_secs(5),
+            true,
         )
         .unwrap();
 
@@ -1822,6 +2186,9 @@ mod tests {
             max_size: 1,
             idle_keep: 1,
             checkout_timeout: Duration::from_secs(5),
+            closing: AtomicBool::new(false),
+            #[cfg(test)]
+            temp_dir: None,
             state: Mutex::new(PoolState {
                 available: Vec::new(),
                 total: 0,
@@ -1832,6 +2199,8 @@ mod tests {
         let manager = SqliteManager {
             admin_conn: Arc::new(Mutex::new(admin_conn)),
             pool,
+            #[cfg(test)]
+            temp_dir: None,
         };
 
         let mut collection =
@@ -1890,6 +2259,9 @@ mod tests {
 
     #[test]
     fn test_open_with_tuning_readonly_file() {
+        if running_as_root() {
+            return;
+        }
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("readonly.db");
         fs::write(&db_path, b"").unwrap();
@@ -1902,6 +2274,8 @@ mod tests {
             &db_path,
             Durability::Relaxed,
             tuning_for_ram(1024),
+            Instant::now() + Duration::from_secs(5),
+            true,
         );
         assert!(result.is_err());
     }
@@ -1927,6 +2301,9 @@ mod tests {
             max_size: 1,
             idle_keep: 1,
             checkout_timeout: Duration::from_secs(5),
+            closing: AtomicBool::new(false),
+            #[cfg(test)]
+            temp_dir: None,
             state: Mutex::new(PoolState {
                 available: Vec::new(),
                 total: 0,
@@ -1937,6 +2314,8 @@ mod tests {
         let manager = SqliteManager {
             admin_conn: Arc::new(Mutex::new(admin_conn)),
             pool,
+            #[cfg(test)]
+            temp_dir: None,
         };
 
         assert!(manager.create_state("test", "test").is_err());
@@ -1956,6 +2335,8 @@ mod tests {
             &db_path,
             Durability::Relaxed,
             tuning_for_ram(1024),
+            Instant::now() + Duration::from_secs(5),
+            true,
         );
         assert!(result.is_err());
     }
@@ -1966,14 +2347,16 @@ mod tests {
         use std::time::Duration;
 
         fn test_pool(timeout: Duration) -> Arc<SqlitePool> {
-            let db_path = PathBuf::from(create_temp_dir()).join("database.db");
+            let dir = Arc::new(tempfile::tempdir().unwrap());
             Arc::new(SqlitePool {
-                path: db_path,
+                path: dir.path().join("database.db"),
+                temp_dir: Some(Arc::clone(&dir)),
                 durability: Durability::Relaxed,
                 tuning: tuning_for_ram(1024),
                 max_size: 1,
                 idle_keep: 1,
                 checkout_timeout: timeout,
+                closing: AtomicBool::new(false),
                 state: Mutex::new(PoolState {
                     available: Vec::new(),
                     total: 0,
@@ -2026,14 +2409,16 @@ mod tests {
     fn test_pool_drain_times_out_with_checked_out_connection() {
         use std::time::Duration;
 
-        let db_path = PathBuf::from(create_temp_dir()).join("database.db");
+        let dir = Arc::new(tempfile::tempdir().unwrap());
         let pool = Arc::new(SqlitePool {
-            path: db_path,
+            path: dir.path().join("database.db"),
+            temp_dir: Some(dir),
             durability: Durability::Relaxed,
             tuning: tuning_for_ram(1024),
             max_size: 1,
             idle_keep: 1,
             checkout_timeout: Duration::from_secs(5),
+            closing: AtomicBool::new(false),
             state: Mutex::new(PoolState {
                 available: Vec::new(),
                 total: 0,
@@ -2060,14 +2445,16 @@ mod tests {
 
         // max_size 4, idle_keep 1: burst to 4 concurrent checkouts, then
         // return all; only 1 idle connection may be retained.
-        let db_path = PathBuf::from(create_temp_dir()).join("database.db");
+        let dir = Arc::new(tempfile::tempdir().unwrap());
         let pool = Arc::new(SqlitePool {
-            path: db_path,
+            path: dir.path().join("database.db"),
+            temp_dir: Some(dir),
             durability: Durability::Relaxed,
             tuning: tuning_for_ram(1024),
             max_size: 4,
             idle_keep: 1,
             checkout_timeout: Duration::from_secs(5),
+            closing: AtomicBool::new(false),
             state: Mutex::new(PoolState {
                 available: Vec::new(),
                 total: 0,
@@ -2091,13 +2478,10 @@ mod tests {
             ram_mb: 128,
             cpu_cores: 8,
         };
-        let temp = create_temp_dir();
-        let manager = SqliteManager::new(
-            &PathBuf::from(temp),
-            Durability::Relaxed,
-            Some(spec),
-        )
-        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let manager =
+            SqliteManager::new(temp.path(), Durability::Relaxed, Some(spec))
+                .unwrap();
         let state = manager.pool.state.lock().unwrap();
         assert_eq!(state.total, 0);
         drop(state);
@@ -2371,6 +2755,8 @@ mod durability_tests {
                 dir.path().join("database.db"),
                 durability,
                 tuning_for_ram(1024),
+                Instant::now() + Duration::from_secs(5),
+                true,
             )
             .unwrap();
             // PRAGMA synchronous reports 2=FULL, 1=NORMAL.
@@ -2429,5 +2815,212 @@ mod commit_failure_tests {
             .expect("pool connection must be clean after rollback");
         let states = manager.create_state("cb_states", "p").unwrap();
         assert_eq!(State::get(&states).unwrap(), b"snapshot".to_vec());
+    }
+    #[test]
+    fn test_schema_conflict_between_state_and_collection() {
+        let manager = SqliteManager::default();
+        manager.create_state("shared", "p").unwrap();
+        assert!(
+            manager.create_collection("shared", "p").is_err(),
+            "a state table must not be silently accepted as a collection"
+        );
+        // The original state table remains usable.
+        let mut state = manager.create_state("shared", "p").unwrap();
+        ave_actors_store::database::State::put(&mut state, b"v").unwrap();
+        assert_eq!(
+            ave_actors_store::database::State::get(&state).unwrap(),
+            b"v"
+        );
+    }
+
+    #[test]
+    fn test_schema_conflict_between_collection_and_state() {
+        let manager = SqliteManager::default();
+        manager.create_collection("shared2", "p").unwrap();
+        assert!(
+            manager.create_state("shared2", "p").is_err(),
+            "a collection table must not be silently accepted as a state"
+        );
+    }
+
+    #[test]
+    fn test_batch_rejects_invalid_prefix() {
+        use ave_actors_store::database::BatchOp;
+
+        let manager = SqliteManager::default();
+        let writer = manager.batch_writer().expect("batch writer");
+        let result = writer.write_batch(
+            "a.b",
+            &[BatchOp::PutState {
+                store: "batch_states",
+                data: b"x",
+            }],
+        );
+        assert!(result.is_err(), "dotted prefixes must be rejected");
+    }
+
+    #[test]
+    fn test_closing_pool_refuses_new_checkouts() {
+        let manager = SqliteManager::default();
+        manager
+            .pool
+            .closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            manager.pool.checkout().is_err(),
+            "shutdown must reject new checkouts"
+        );
+    }
+
+    #[test]
+    fn test_discarded_connection_is_not_returned_to_pool() {
+        let manager = SqliteManager::default();
+        let mut conn = manager.pool.checkout().expect("checkout");
+        conn.discard_on_drop();
+        drop(conn);
+        let state = manager.pool.state.lock().unwrap();
+        assert_eq!(state.total, 0, "discarded connection must be closed");
+        assert!(state.available.is_empty());
+    }
+
+    #[test]
+    fn test_commit_failure_failpoint_is_thread_local() {
+        use ave_actors_store::database::BatchOp;
+
+        let manager = SqliteManager::default();
+        manager.create_collection("thread_events", "p").unwrap();
+        let writer = manager.batch_writer().expect("batch writer");
+
+        arm_fail_commit_for_tests();
+        let failed = writer.write_batch(
+            "p",
+            &[BatchOp::PutEvent {
+                collection: "thread_events",
+                key: "a",
+                data: b"1",
+            }],
+        );
+        assert!(failed.is_err(), "armed commit must fail");
+
+        // Another thread has its own failpoint flag and must commit.
+        let control_manager = manager.clone();
+        let handle = std::thread::spawn(move || {
+            let writer = control_manager.batch_writer().expect("batch writer");
+            writer.write_batch(
+                "p",
+                &[BatchOp::PutEvent {
+                    collection: "thread_events",
+                    key: "b",
+                    data: b"2",
+                }],
+            )
+        });
+        assert!(
+            handle.join().expect("thread").is_ok(),
+            "control batch in another thread must commit"
+        );
+    }
+
+    #[test]
+    fn test_rollback_failure_discards_connection() {
+        use ave_actors_store::database::BatchOp;
+
+        let manager = SqliteManager::default();
+        manager.create_collection("rb_events", "p").unwrap();
+        let writer = manager.batch_writer().expect("batch writer");
+
+        // Force a statement error, then make the compensating ROLLBACK fail.
+        arm_fail_rollback_for_tests();
+        let result = writer.write_batch(
+            "p",
+            &[BatchOp::PutEvent {
+                collection: "missing_table",
+                key: "a",
+                data: b"1",
+            }],
+        );
+        assert!(result.is_err());
+        let state = manager.pool.state.lock().unwrap();
+        assert_eq!(
+            state.total, 0,
+            "a connection with a failed rollback must not return to the pool"
+        );
+    }
+
+    #[test]
+    fn test_batch_fence_mismatch_writes_nothing() {
+        use ave_actors_store::database::{BatchOp, State};
+
+        let manager = SqliteManager::default();
+        let mut fence = manager.create_state("fence_state", "p").unwrap();
+        State::put(&mut fence, b"current").unwrap();
+        let writer = manager.batch_writer().expect("batch writer");
+        let result = writer.write_batch(
+            "p",
+            &[
+                BatchOp::CheckFence {
+                    store: "fence_state",
+                    expected: b"stale",
+                },
+                BatchOp::PutState {
+                    store: "fence_state",
+                    data: b"new",
+                },
+            ],
+        );
+        assert!(result.is_err(), "stale fence must reject the batch");
+        assert_eq!(State::get(&fence).unwrap(), b"current");
+    }
+
+    #[test]
+    fn test_batch_fence_match_applies_atomically() {
+        use ave_actors_store::database::{BatchOp, State};
+
+        let manager = SqliteManager::default();
+        let mut fence = manager.create_state("fence_ok", "p").unwrap();
+        State::put(&mut fence, b"current").unwrap();
+        let writer = manager.batch_writer().expect("batch writer");
+        writer
+            .write_batch(
+                "p",
+                &[
+                    BatchOp::CheckFence {
+                        store: "fence_ok",
+                        expected: b"current",
+                    },
+                    BatchOp::PutState {
+                        store: "fence_ok",
+                        data: b"new",
+                    },
+                ],
+            )
+            .expect("matching fence");
+        assert_eq!(State::get(&fence).unwrap(), b"new");
+    }
+    #[test]
+    fn test_state_compare_and_swap_is_atomic() {
+        use ave_actors_store::database::State;
+
+        let manager = SqliteManager::default();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for value in [b"a".as_slice(), b"b".as_slice()] {
+            let manager = manager.clone();
+            let barrier = Arc::clone(&barrier);
+            let value = value.to_vec();
+            handles.push(std::thread::spawn(move || {
+                let mut state = manager.create_state("cas_state", "p").unwrap();
+                barrier.wait();
+                state.compare_and_swap(None, &value).unwrap()
+            }));
+        }
+        barrier.wait();
+        let mut wins = 0;
+        for handle in handles {
+            if handle.join().expect("thread") {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1, "only one insertion may create the row");
     }
 }

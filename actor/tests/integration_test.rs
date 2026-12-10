@@ -264,7 +264,8 @@ async fn test_actor() {
     let sink = child_actor
         .register_sink("child_events", None)
         .expect("valid sink");
-    sink.add("sub1", child_probe.clone());
+    sink.add("sub1", child_probe.clone())
+        .expect("subscriber registration must succeed");
 
     parent_ref.tell(TestCommand::Increment(10)).await.unwrap();
     let response = parent_ref.ask(TestCommand::GetState).await.unwrap();
@@ -305,7 +306,8 @@ async fn test_actor_error() {
     let sink = parent_ref
         .register_sink("parent_events", None)
         .expect("valid sink");
-    sink.add("sub1", parent_probe.clone());
+    sink.add("sub1", parent_probe.clone())
+        .expect("subscriber registration must succeed");
 
     parent_ref.tell(TestCommand::Increment(50)).await.unwrap();
     let response = parent_ref.ask(TestCommand::GetState).await.unwrap();
@@ -346,7 +348,8 @@ async fn test_actor_fault() {
     let sink = parent_ref
         .register_sink("parent_events", None)
         .expect("valid sink");
-    sink.add("sub1", parent_probe.clone());
+    sink.add("sub1", parent_probe.clone())
+        .expect("subscriber registration must succeed");
 
     parent_ref.tell(TestCommand::Increment(110)).await.unwrap();
     let response = parent_ref.ask(TestCommand::GetState).await.unwrap();

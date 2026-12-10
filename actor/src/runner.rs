@@ -1,43 +1,51 @@
 //! # Actor runner
 //!
+//! Drives one actor incarnation: lifecycle hooks, message loop, supervision,
+//! shutdown pipeline and guaranteed cleanup. A runner keeps its
+//! [`ActorInstanceId`] across supervised restarts; a new actor created at the
+//! same path gets a new identifier, so late cleanup from an old runner can
+//! never touch its successor.
 
 use crate::{
     ActorPath, Error,
     actor::{
         Actor, ActorContext, ActorLifecycle, ActorRef, ChildAction, ChildError,
-        ChildErrorReceiver, ChildErrorSender, Handler,
+        ChildErrorReceiver, ChildErrorSender, Handler, OverflowStrategy,
         validate_mailbox_capacity, validate_max_timers,
         validate_optional_timeout, validate_timeout,
     },
     handler::{Envelope, HandleHelper, MailboxReceiver, catch_panic, mailbox},
+    instance::ActorInstanceId,
     sink::Sink,
     supervision::{RetryStrategy, SupervisionStrategy},
     system::SystemRef,
+    timer::TimerScheduler,
 };
 
 use dashmap::DashMap;
 use std::{
     any::Any,
+    panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     select,
     sync::{mpsc, oneshot},
+    task::AbortHandle,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
+/// Full type name used as the metrics label.
+///
+/// The full `std::any::type_name` keeps homonymous types from different
+/// modules (and different generic instantiations) in separate series. The
+/// number of distinct types is static, so this does not create per-instance
+/// cardinality.
 #[cfg(feature = "prometheus")]
 pub fn actor_type_name<A: Actor>() -> Arc<str> {
-    let full = std::any::type_name::<A>();
-    let short = full
-        .rsplit("::")
-        .next()
-        .unwrap_or(full)
-        .split('<')
-        .next()
-        .unwrap_or(full);
-    Arc::from(short)
+    Arc::from(std::any::type_name::<A>())
 }
 
 #[cfg(feature = "prometheus")]
@@ -55,14 +63,85 @@ const fn strategy_label(strategy: &SupervisionStrategy) -> &'static str {
 
 /// Signal received through the actor's stop channel.
 pub enum StopSignal {
-    /// Normal stop request with optional acknowledgement sender.
-    Stop(Option<oneshot::Sender<()>>),
+    /// Normal stop request.
+    Stop,
     /// Stop caused by a fatal fault reported to the parent.
-    Fault(Box<dyn Any + Send + Sync>, Option<oneshot::Sender<()>>),
+    Fault(Box<dyn Any + Send + Sync>),
 }
 
-pub type StopReceiver = mpsc::Receiver<StopSignal>;
-pub type StopSender = mpsc::Sender<StopSignal>;
+pub type StopReceiver = mpsc::UnboundedReceiver<StopSignal>;
+
+/// Cloneable stop channel handle plus the incarnation completion token.
+///
+/// The completion token is cancelled only after the runner has removed the
+/// actor from the registry, shut down timers and spawned tasks, notified
+/// watchers and finished `post_stop`. `closed()` and every `ask_stop` wait on
+/// it, so they cannot observe a half-terminated actor.
+#[derive(Clone)]
+pub struct StopSender {
+    sender: mpsc::UnboundedSender<StopSignal>,
+    completion: CancellationToken,
+    abort: Arc<Mutex<Option<AbortHandle>>>,
+}
+
+impl StopSender {
+    fn new(
+        sender: mpsc::UnboundedSender<StopSignal>,
+        completion: CancellationToken,
+    ) -> Self {
+        Self {
+            sender,
+            completion,
+            abort: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn set_abort(&self, handle: AbortHandle) {
+        *self
+            .abort
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    /// Forcibly cancels the runner task. The cleanup guard still removes the
+    /// actor, stops timers/tasks, notifies watchers and cancels completion.
+    pub(crate) fn abort(&self) {
+        if let Some(handle) = self
+            .abort
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            handle.abort();
+        }
+    }
+
+    /// Requests a stop without blocking. Returns `false` when the runner is
+    /// already gone.
+    pub(crate) fn request_stop(&self) -> bool {
+        self.sender.send(StopSignal::Stop).is_ok()
+    }
+
+    /// Reports a fatal fault. Faults are never coalesced or dropped.
+    pub(crate) fn send_fault(
+        &self,
+        fault: Box<dyn Any + Send + Sync>,
+    ) -> Result<(), Error> {
+        self.sender
+            .send(StopSignal::Fault(fault))
+            .map_err(|_| Error::ActorStopped)
+    }
+
+    /// Waits for the incarnation's complete cleanup.
+    pub async fn closed(&self) {
+        self.completion.cancelled().await;
+    }
+
+    /// Returns `true` only after the incarnation's complete cleanup.
+    pub fn is_closed(&self) -> bool {
+        self.completion.is_cancelled()
+    }
+}
 
 /// Stop channel plus optional acknowledgement timeout for this actor.
 #[derive(Clone)]
@@ -72,7 +151,7 @@ pub struct StopHandle {
 }
 
 impl StopHandle {
-    pub const fn new(sender: StopSender, timeout: Option<Duration>) -> Self {
+    pub fn new(sender: StopSender, timeout: Option<Duration>) -> Self {
         Self { sender, timeout }
     }
 
@@ -80,21 +159,88 @@ impl StopHandle {
         self.sender.clone()
     }
 
-    pub const fn timeout(&self) -> Option<Duration> {
-        self.timeout
-    }
-
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
     }
+
+    /// Installs the runner's abort handle. Shared by every clone of this
+    /// handle, including the copies held by the system registries.
+    pub(crate) fn set_abort(&self, handle: AbortHandle) {
+        self.sender.set_abort(handle);
+    }
+
+    /// Forcibly aborts the runner task, if it is still running.
+    pub(crate) fn abort(&self) {
+        self.sender.abort();
+    }
+
+    /// Requests a stop and waits for the full cleanup, aborting the runner
+    /// when the configured timeout expires.
+    ///
+    /// Returns `true` when cleanup completed within the deadline.
+    pub(crate) async fn stop_and_wait(&self) -> bool {
+        let _ = self.sender.request_stop();
+        let clean = match self.timeout {
+            Some(timeout) => {
+                match tokio::time::timeout(timeout, self.sender.closed()).await
+                {
+                    Ok(()) => true,
+                    Err(_) => false,
+                }
+            }
+            None => {
+                self.sender.closed().await;
+                true
+            }
+        };
+        if clean {
+            return true;
+        }
+
+        warn!(
+            timeout_ms = self.timeout.map(|t| t.as_millis()).unwrap_or(0),
+            "Actor did not stop within its deadline; forcing cancellation"
+        );
+        self.abort();
+        // The cleanup guard runs when the aborted future is dropped and
+        // cancels the completion token. Bound the wait so a task stuck in
+        // synchronous user code cannot hang shutdown forever.
+        let _ =
+            tokio::time::timeout(Duration::from_secs(1), self.sender.closed())
+                .await;
+        false
+    }
+}
+
+/// Snapshot of the actor configuration used by one runner.
+///
+/// Associated functions may read atomics and return different values on each
+/// call. Reading and validating them exactly once guarantees that the values
+/// used for the mailbox, timers, stop handles and timeouts are the validated
+/// ones.
+#[derive(Clone, Debug)]
+pub(crate) struct ActorRuntimeConfig {
+    pub(crate) mailbox_capacity: usize,
+    pub(crate) overflow_strategy: OverflowStrategy,
+    pub(crate) startup_timeout: Option<Duration>,
+    pub(crate) stop_timeout: Option<Duration>,
+    pub(crate) mailbox_drain_timeout: Duration,
+    pub(crate) event_drain_timeout: Duration,
+    pub(crate) max_timers: usize,
+    pub(crate) supervision_strategy: SupervisionStrategy,
 }
 
 /// Actor runner.
 pub struct ActorRunner<A: Actor> {
     path: ActorPath,
+    instance: ActorInstanceId,
     actor: A,
     lifecycle: ActorLifecycle,
     supervision_strategy: SupervisionStrategy,
+    config: ActorRuntimeConfig,
+    completion: CancellationToken,
+    ever_started: bool,
+    restart_mode: RestartMode,
     receiver: MailboxReceiver<A>,
 
     // Root actors are stopped by operators/system shutdown; children by their parent.
@@ -117,7 +263,7 @@ pub struct ActorRunner<A: Actor> {
     /// Optional Prometheus metrics collection shared by the actor system.
     #[cfg(feature = "prometheus")]
     metrics: Option<Arc<crate::metrics::ActorMetrics>>,
-    /// Cached short actor type name used as a Prometheus label.
+    /// Full actor type name used as a Prometheus label.
     #[cfg(feature = "prometheus")]
     actor_type: Arc<str>,
     /// Cached root scope used as a Prometheus label.
@@ -126,6 +272,77 @@ pub struct ActorRunner<A: Actor> {
     /// Pre-created per-message metric handles (hot path without lookups).
     #[cfg(feature = "prometheus")]
     message_metrics: Option<crate::metrics::MessageMetricHandles>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartMode {
+    /// Use the actor's local supervision strategy.
+    Normal,
+    /// The parent explicitly asked for a restart: bypass a local `Stop`.
+    Forced,
+}
+
+enum SupervisionOutcome {
+    Restarted,
+    Stop,
+    Interrupted(StopSignal),
+}
+
+/// Guarantees cleanup when `init` returns, panics or is aborted.
+///
+/// Aborting a Tokio task drops its future without running the `Terminated`
+/// branch. Without this guard, timers, spawned tasks, registry entries and
+/// watchers would leak and the completion token would never fire.
+struct RunnerCleanup<A: Actor + Handler<A>> {
+    path: ActorPath,
+    instance: ActorInstanceId,
+    system: SystemRef,
+    timers: TimerScheduler<A>,
+    spawned: Arc<Mutex<Vec<AbortHandle>>>,
+    completion: CancellationToken,
+}
+
+impl<A: Actor + Handler<A>> Drop for RunnerCleanup<A> {
+    fn drop(&mut self) {
+        self.timers.shutdown();
+        let tasks: Vec<AbortHandle> = {
+            let mut tasks = self
+                .spawned
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks.drain(..).collect()
+        };
+        for task in tasks {
+            task.abort();
+        }
+        // An aborted runner never reaches the cooperative child-stop
+        // pipeline. Signal the descendants so responsive children can shut
+        // down through their own pipeline; a child stuck in synchronous code
+        // is force-aborted after a short grace period.
+        let descendants = self
+            .system
+            .request_descendant_stop(&self.path, self.instance);
+        if !descendants.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // Spawning from a Drop guard must not panic if the runtime is
+            // already shutting down.
+            let _ =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        for child in descendants {
+                            if !child.is_closed() {
+                                child.abort();
+                            }
+                        }
+                    });
+                }));
+        }
+        self.system.remove_actor(&self.path, self.instance);
+        self.system.notify_watchers(&self.path, self.instance);
+        self.completion.cancel();
+    }
 }
 
 impl<A> ActorRunner<A>
@@ -145,36 +362,49 @@ where
             Arc<crate::metrics::ActorMetrics>,
         >,
     ) -> Result<(Self, ActorRef<A>, StopSender), Error> {
-        let mailbox_capacity = A::mailbox_capacity();
-        validate_mailbox_capacity(mailbox_capacity)?;
+        let config = ActorRuntimeConfig {
+            mailbox_capacity: A::mailbox_capacity(),
+            overflow_strategy: A::mailbox_overflow_strategy(),
+            startup_timeout: A::startup_timeout(),
+            stop_timeout: A::stop_timeout(),
+            mailbox_drain_timeout: A::mailbox_drain_timeout(),
+            event_drain_timeout: A::event_drain_timeout(),
+            max_timers: A::max_timers(),
+            supervision_strategy: A::supervision_strategy(),
+        };
+        validate_mailbox_capacity(config.mailbox_capacity)?;
         validate_optional_timeout(
             "actor startup_timeout",
-            A::startup_timeout(),
+            config.startup_timeout,
         )?;
-        validate_optional_timeout("actor stop_timeout", A::stop_timeout())?;
+        validate_optional_timeout("actor stop_timeout", config.stop_timeout)?;
         validate_timeout(
             "actor mailbox_drain_timeout",
-            A::mailbox_drain_timeout(),
+            config.mailbox_drain_timeout,
         )?;
         validate_timeout(
             "actor event_drain_timeout",
-            A::event_drain_timeout(),
+            config.event_drain_timeout,
         )?;
-        validate_max_timers(A::max_timers())?;
-        A::supervision_strategy().validate()?;
+        validate_max_timers(config.max_timers)?;
+        config.supervision_strategy.validate()?;
+
+        let instance = ActorInstanceId::next();
+        let completion = CancellationToken::new();
 
         #[cfg(feature = "prometheus")]
         let actor_type = actor_type_name::<A>();
         #[cfg(feature = "prometheus")]
         let scope = Arc::from(path.scope_key());
 
-        let (sender, receiver) = mailbox(mailbox_capacity);
-        let (stop_sender, stop_receiver) = mpsc::channel(stop_channel_size);
+        let (sender, receiver) = mailbox(config.mailbox_capacity);
+        let (stop_sender_raw, stop_receiver) = mpsc::unbounded_channel();
+        let stop_sender = StopSender::new(stop_sender_raw, completion.clone());
         let (error_sender, error_receiver) =
             crate::parent_ref::child_error_channel(stop_channel_size);
         let helper = HandleHelper::new(
             sender,
-            A::mailbox_overflow_strategy(),
+            config.overflow_strategy,
             #[cfg(feature = "prometheus")]
             path.clone(),
             #[cfg(feature = "prometheus")]
@@ -189,23 +419,32 @@ where
         #[cfg(feature = "prometheus")]
         let actor_ref = ActorRef::new_with_metrics(
             Arc::new(path.clone()),
+            instance,
             helper,
             stop_sender.clone(),
+            completion.clone(),
             sinks.clone(),
             metrics.clone(),
         );
         #[cfg(not(feature = "prometheus"))]
         let actor_ref = ActorRef::new(
             Arc::new(path.clone()),
+            instance,
             helper,
             stop_sender.clone(),
+            completion.clone(),
             sinks.clone(),
         );
         let runner: Self = Self {
             path,
+            instance,
             actor,
             lifecycle: ActorLifecycle::Created,
-            supervision_strategy: A::supervision_strategy(),
+            supervision_strategy: config.supervision_strategy.clone(),
+            config,
+            completion,
+            ever_started: false,
+            restart_mode: RestartMode::Normal,
             receiver,
             stop_receiver,
             error_sender,
@@ -234,6 +473,11 @@ where
         Ok((runner, actor_ref, stop_sender))
     }
 
+    /// Returns the validated configuration snapshot used by this runner.
+    pub(crate) const fn config(&self) -> &ActorRuntimeConfig {
+        &self.config
+    }
+
     /// Init the actor runner.
     pub(crate) async fn init(
         &mut self,
@@ -242,10 +486,11 @@ where
         mut sender: Option<oneshot::Sender<Result<(), Error>>>,
         span: tracing::Span,
     ) {
-        let timer_scheduler = crate::timer::TimerScheduler::<A>::new(
+        let timer_scheduler = TimerScheduler::<A>::new(
             system.clone(),
             self.path.clone(),
-            A::max_timers(),
+            self.instance,
+            self.config.max_timers,
         );
         self.interceptors = system.interceptors_snapshot();
         let spawned_tasks = Arc::new(Mutex::new(Vec::new()));
@@ -255,23 +500,35 @@ where
             ActorContext::new(crate::actor::ActorContextParams {
                 stop: stop_sender,
                 path: self.path.clone(),
-                system,
+                system: system.clone(),
                 error_sender: self.error_sender.clone(),
                 parent_info: self.parent_info.clone(),
-                timer_scheduler,
+                timer_scheduler: timer_scheduler.clone(),
                 sinks: self.sinks.clone(),
                 spawned_tasks: spawned_tasks.clone(),
                 span,
+                instance: self.instance,
             });
+
+        // Declared after `ctx` so it drops first, guaranteeing cleanup before
+        // the context (and its channel handles) disappear.
+        let _cleanup = RunnerCleanup {
+            path: self.path.clone(),
+            instance: self.instance,
+            system,
+            timers: timer_scheduler,
+            spawned: spawned_tasks,
+            completion: self.completion.clone(),
+        };
 
         // Main loop of the actor.
         let mut retries = 0;
-        let mut pending_stop_ack: Option<oneshot::Sender<()>> = None;
         loop {
             match self.lifecycle {
                 // State: CREATED
                 ActorLifecycle::Created => {
                     ctx.timer_scheduler.set_accepting(true);
+                    ctx.clear_current_metadata();
                     // Pre-start hook. A panic is treated like a startup
                     // error so the actor follows the Failed path instead
                     // of killing the init task silently.
@@ -281,61 +538,23 @@ where
                                 path = %self.path,
                                 "Actor panicked in pre_start"
                             );
-                            #[cfg(feature = "prometheus")]
-                            if let Some(m) = &self.metrics {
-                                m.inc_actor_failed(
-                                    Arc::clone(&self.scope),
-                                    Arc::clone(&self.actor_type),
-                                    "pre_start",
-                                );
-                                if A::detailed_metrics() {
-                                    m.inc_actor_failed_detailed(
-                                        &self.path,
-                                        "pre_start",
-                                    );
-                                };
-                            }
+                            self.record_startup_failure("pre_start");
                             self.lifecycle = ActorLifecycle::Failed;
                             ctx.set_startup_error(Error::FunctionalCritical {
                                 description: "pre_start panicked".to_owned(),
                             });
-                            if self.parent_info.is_some() {
-                                self.lifecycle = ActorLifecycle::Terminated;
-                            }
-                            continue;
                         }
-                        Ok(result) => match result {
-                            Ok(_) => {
-                                debug!("Actor started");
-                                self.lifecycle = ActorLifecycle::Started;
-                            }
-                            Err(err) => {
-                                error!(error = %err, "Actor failed to start");
-                                #[cfg(feature = "prometheus")]
-                                if let Some(m) = &self.metrics {
-                                    m.inc_actor_failed(
-                                        Arc::clone(&self.scope),
-                                        Arc::clone(&self.actor_type),
-                                        "pre_start",
-                                    );
-                                    if A::detailed_metrics() {
-                                        m.inc_actor_failed_detailed(
-                                            &self.path,
-                                            "pre_start",
-                                        );
-                                    };
-                                }
-                                ctx.set_startup_error(err);
-                                if self.parent_info.is_some() {
-                                    // Child actor: notify synchronously via the
-                                    // init oneshot only; the parent already sees
-                                    // the failure through create_child Err.
-                                    self.lifecycle = ActorLifecycle::Terminated;
-                                } else {
-                                    self.lifecycle = ActorLifecycle::Failed;
-                                }
-                            }
-                        },
+                        Ok(Ok(())) => {
+                            debug!("Actor started");
+                            self.ever_started = true;
+                            self.lifecycle = ActorLifecycle::Started;
+                        }
+                        Ok(Err(err)) => {
+                            error!(error = %err, "Actor failed to start");
+                            self.record_startup_failure("pre_start");
+                            ctx.set_startup_error(err);
+                            self.lifecycle = ActorLifecycle::Failed;
+                        }
                     }
                 }
                 // State: STARTED
@@ -352,7 +571,7 @@ where
                             Arc::clone(&self.actor_type),
                         );
                     }
-                    pending_stop_ack = self.run(&mut ctx).await;
+                    let fault = self.run(&mut ctx).await;
                     #[cfg(feature = "prometheus")]
                     if let Some(m) = &self.metrics {
                         m.dec_actor_active(
@@ -360,54 +579,42 @@ where
                             Arc::clone(&self.actor_type),
                         );
                     }
-                    if self.pending_fault.is_some() {
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_actor_failed(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                                "fault",
-                            );
-                            if A::detailed_metrics() {
-                                m.inc_actor_failed_detailed(
-                                    &self.path, "fault",
-                                );
-                            };
-                        }
+                    if fault {
+                        self.record_startup_failure("fault");
                         self.lifecycle = ActorLifecycle::Failed;
                     }
                 }
                 // State: RESTARTED
                 ActorLifecycle::Restarted => {
                     ctx.timer_scheduler.set_accepting(true);
-                    // Apply supervision strategy. A stop arriving during
-                    // the backoff wait is returned for immediate handling
-                    // instead of stalling shutdown until the wait ends.
-                    if let Some(signal) = self
+                    match self
                         .apply_supervision_strategy(&mut ctx, &mut retries)
                         .await
                     {
-                        match signal {
-                            StopSignal::Stop(ack) => {
-                                pending_stop_ack = ack;
-                                self.lifecycle = ActorLifecycle::Stopped;
+                        SupervisionOutcome::Restarted => {}
+                        SupervisionOutcome::Stop => {
+                            self.finish_terminal(&mut ctx, true).await;
+                        }
+                        SupervisionOutcome::Interrupted(signal) => match signal
+                        {
+                            StopSignal::Stop => {
+                                self.finish_terminal(&mut ctx, true).await;
                             }
-                            StopSignal::Fault(fault, ack) => {
+                            StopSignal::Fault(fault) => {
                                 self.pending_fault = Some(fault);
-                                pending_stop_ack = ack;
                                 self.lifecycle = ActorLifecycle::Failed;
                             }
-                        }
+                        },
                     }
                 }
                 // State: STOPPED
                 ActorLifecycle::Stopped => {
                     // Post stop hook. A panic is logged; shutdown proceeds.
+                    ctx.clear_current_metadata();
                     match catch_panic(self.actor.post_stop(&mut ctx)).await {
-                        Ok(result) => {
-                            if let Err(e) = result {
-                                error!(error = %e, "Actor failed post_stop");
-                            }
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            error!(error = %e, "Actor failed post_stop");
                         }
                         Err(_) => {
                             error!(
@@ -416,69 +623,58 @@ where
                             );
                         }
                     }
-                    if let Some(stop_sender) = pending_stop_ack.take() {
-                        let _ = stop_sender.send(());
-                    }
                     self.lifecycle = ActorLifecycle::Terminated;
                 }
                 // State: FAILED
                 ActorLifecycle::Failed => {
                     warn!("Actor failed");
-                    if self.parent_info.is_none() {
-                        self.lifecycle = ActorLifecycle::Restarted;
-                    } else {
-                        let fault = self.pending_fault.take().unwrap_or_else(
-                            || {
-                                Box::new(Error::FunctionalCritical {
-                                    description: format!(
-                                        "Actor '{}' entered Failed without fault context",
-                                        self.path
-                                    ),
-                                }) as Box<dyn Any + Send + Sync>
-                            },
-                        );
-
+                    if let Some(fault) = self.pending_fault.take() {
                         if let Some(parent_info) = self.parent_info.as_ref() {
                             match parent_info.notifier.notify_fault(fault).await
                             {
                                 Ok(ChildAction::Stop) => {
-                                    if let Some(ack) = pending_stop_ack.take() {
-                                        let _ = ack.send(());
-                                    }
-                                    ctx.remove_actor().await;
-                                    self.receiver.close();
-                                    self.lifecycle = ActorLifecycle::Terminated;
+                                    self.finish_terminal(&mut ctx, true).await;
                                 }
-                                Ok(
-                                    ChildAction::Restart
-                                    | ChildAction::Delegate,
-                                ) => {
-                                    debug!("Parent requested actor restart");
+                                Ok(ChildAction::Restart) => {
+                                    debug!(
+                                        "Parent requested actor restart \
+                                         (forced)"
+                                    );
+                                    self.restart_mode = RestartMode::Forced;
+                                    self.lifecycle = ActorLifecycle::Restarted;
+                                }
+                                Ok(ChildAction::Delegate) => {
+                                    debug!("Parent delegated restart decision");
+                                    self.restart_mode = RestartMode::Normal;
                                     self.lifecycle = ActorLifecycle::Restarted;
                                 }
                                 Err(err) => {
-                                    error!(error = %err, "Failed to send fail to parent");
-                                    if let Some(ack) = pending_stop_ack.take() {
-                                        let _ = ack.send(());
-                                    }
-                                    ctx.remove_actor().await;
-                                    self.receiver.close();
-                                    self.lifecycle = ActorLifecycle::Terminated;
+                                    error!(
+                                        error = %err,
+                                        "Failed to send fail to parent"
+                                    );
+                                    self.finish_terminal(&mut ctx, true).await;
                                 }
                             }
+                        } else {
+                            self.lifecycle = ActorLifecycle::Restarted;
                         }
+                    } else {
+                        // Startup or restart failure: apply the actor's own
+                        // strategy for roots and children alike.
+                        self.lifecycle = ActorLifecycle::Restarted;
                     }
                 }
                 // State: TERMINATED
                 ActorLifecycle::Terminated => {
                     debug!("Actor terminated");
-                    ctx.timer_scheduler.shutdown();
+                    ctx.timer_scheduler.shutdown_and_wait().await;
                     ctx.abort_spawned_tasks();
-                    ctx.system().notify_watchers(&self.path).await;
                     let init_err = ctx.startup_error().unwrap_or_else(|| {
                         Error::FunctionalCritical {
                             description: format!(
-                                "Actor '{}' terminated without startup error context",
+                                "Actor '{}' terminated without startup error \
+                                 context",
                                 self.path
                             ),
                         }
@@ -496,97 +692,48 @@ where
     }
 
     /// Runs the actor event loop until a stop signal wins the select.
-    pub(crate) async fn run(
-        &mut self,
-        ctx: &mut ActorContext<A>,
-    ) -> Option<oneshot::Sender<()>> {
+    ///
+    /// Returns `true` when the exit was caused by a fault (the caller moves
+    /// to `Failed`), `false` for a terminal stop (the caller's lifecycle is
+    /// already `Stopped` or `Terminated`).
+    async fn run(&mut self, ctx: &mut ActorContext<A>) -> bool {
         self.stop_signal = false;
-        let mut stop_ack: Option<oneshot::Sender<()>> = None;
+        // Bounded error batch: a continuous stream of child errors must not
+        // starve the mailbox. Stop keeps absolute priority through the biased
+        // select and through the explicit probe before each error.
+        let mut error_budget = 8u32;
         loop {
             select! {
                 biased;
 
                 stop = self.stop_receiver.recv() => {
-                    let (ack, is_fault) = match stop {
-                        Some(StopSignal::Stop(ack)) => (ack, false),
-                        Some(StopSignal::Fault(fault, ack)) => {
+                    match stop {
+                        Some(StopSignal::Stop) => {
+                            self.begin_shutdown(ctx, false).await;
+                            return false;
+                        }
+                        Some(StopSignal::Fault(fault)) => {
                             warn!("Actor received fatal fault, stopping");
                             self.pending_fault = Some(fault);
-                            (ack, true)
+                            self.begin_shutdown(ctx, true).await;
+                            return true;
                         }
                         None => {
-                            ctx.stop(None).await;
-                            self.stop_signal = true;
-                            continue;
-                        }
-                    };
-
-                    // 1. Cancel pending timers so they cannot fire while the
-                    // actor is shutting down or after it restarts.
-                    ctx.timer_scheduler.cancel_all();
-
-                    // 2. Abort tasks spawned via ActorContext::spawn so they
-                    // do not outlive the actor.
-                    ctx.abort_spawned_tasks();
-
-                    // 3. Pre-stop hook. A panic must not kill the
-                    // shutdown path: log and continue stopping.
-                    match catch_panic(self.actor.pre_stop(ctx)).await {
-                        Ok(result) => {
-                            if let Err(e) = result {
-                                error!(error = %e, "pre_stop failed");
-                            }
-                        }
-                        Err(_) => {
-                            error!(
-                                path = %self.path,
-                                "pre_stop panicked; continuing shutdown"
-                            );
+                            // All stop senders disappeared; the context still
+                            // holds one, so this is defensive only.
+                            self.begin_shutdown(ctx, false).await;
+                            return false;
                         }
                     }
-
-                    // 3. Drain mailbox: process critical, discard non-critical.
-                    // For a fault we do not close the mailbox yet; the parent may
-                    // decide to restart the actor, in which case message delivery
-                    // must resume on the same channel.
-                    self.drain_mailbox(ctx, !is_fault).await;
-
-                    // 4. Stop children.
-                    ctx.stop_children().await;
-
-                    // 5. Drain sinks: give them a grace period to finish
-                    // pending events.
-                    if !is_fault {
-                        self.drain_sinks().await;
-                    }
-
-                    // Keep the actor registered while it restarts so lookups by
-                    // path and pre-existing ActorRef handles remain valid.
-                    if !is_fault {
-                        ctx.remove_actor().await;
-                    }
-
-                    if let Some(stop_sender) = ack {
-                        stop_ack = Some(stop_sender);
-                    }
-
-                    if self.lifecycle == ActorLifecycle::Started {
-                        self.lifecycle = if is_fault {
-                            // Remain Started: init will transition to Failed and
-                            // ask the parent for the ChildAction.
-                            ActorLifecycle::Started
-                        } else {
-                            ActorLifecycle::Stopped
-                        };
-                    }
-                    break;
                 }
                 // Handle an error or fault reported by a child actor.
-                error = self.error_receiver.recv(), if !self.stop_signal => {
+                error = self.error_receiver.recv(),
+                    if !self.stop_signal && error_budget > 0 => {
                     if let Some(error) = error {
                         match error {
                             ChildError::Error { error } => {
                                 debug!(error = ?error, "Child error received");
+                                ctx.clear_current_metadata();
                                 if catch_panic(
                                     self.actor.on_child_error(error, ctx),
                                 )
@@ -598,9 +745,10 @@ where
                                         "on_child_error panicked"
                                     );
                                 }
-                            },
+                            }
                             ChildError::Fault { error, sender } => {
                                 warn!(error = ?error, "Child fault received");
+                                ctx.clear_current_metadata();
                                 let action = match catch_panic(
                                     self.actor.on_child_fault(error, ctx),
                                 )
@@ -619,10 +767,23 @@ where
                                 if sender.send(action).is_err() {
                                     error!("Failed to send action to child");
                                 }
-                            },
+                            }
                             ChildError::ChildStopped(path) => {
                                 ctx.remove_closed_child(&path);
                             }
+                        }
+                        error_budget -= 1;
+                        if error_budget == 0 {
+                            // Give one queued mailbox message a chance, then
+                            // refill the budget. Stop was already probed by
+                            // the biased branch above.
+                            if let Ok(mut envelope) =
+                                self.receiver.try_recv()
+                            {
+                                self.handle_envelope(&mut envelope, ctx)
+                                    .await;
+                            }
+                            error_budget = 8;
                         }
                     } else {
                         ctx.stop(None).await;
@@ -631,131 +792,224 @@ where
                 }
                 // Receive the next message from the mailbox.
                 msg = self.receiver.recv(), if !self.stop_signal => {
-                    if let Some(mut envelope) = msg {
-                        let metadata = envelope.metadata();
-                        ctx.set_current_metadata(metadata);
-                        // Middleware is opt-in: with an empty registry
-                        // this is one branch and no clock reads.
-                        let observed = !self.interceptors.is_empty();
-                        let route_kind = if observed {
-                            match &envelope {
-                                Envelope::Tell { .. } => "tell",
-                                Envelope::Ask { .. } => "ask",
-                            }
-                        } else {
-                            ""
-                        };
-                        if observed {
-                            let view =
-                                crate::middleware::Intercept {
-                                    path: &self.path,
-                                    kind: route_kind,
-                                    metadata,
-                                };
-                            for interceptor in &self.interceptors {
-                                interceptor.before_handle(view);
-                            }
+                    match msg {
+                        Some(mut envelope) => {
+                            self.handle_envelope(&mut envelope, ctx).await;
+                            error_budget = 8;
                         }
-                        let intercept_start = observed.then(|| {
-                            std::time::Instant::now()
-                        });
-                        #[cfg(feature = "prometheus")]
-                        let kind = match &envelope {
-                            Envelope::Tell { .. } => "tell",
-                            Envelope::Ask { .. } => "ask",
-                        };
-                        #[cfg(feature = "prometheus")]
-                        let critical = envelope.is_critical();
-                        // Skip clock reads when no metrics are installed.
-                        #[cfg(feature = "prometheus")]
-                        let start = self
-                            .metrics
-                            .as_ref()
-                            .map(|_| std::time::Instant::now());
-                        // A panicking handler must not kill the actor task:
-                        // answer pending asks with an error and keep the
-                        // mailbox running under the usual error semantics.
-                        let result = match catch_panic(
-                            envelope.handle(&mut self.actor, ctx),
-                        )
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => {
-                                error!(
-                                    path = %self.path,
-                                    "Message handler panicked; answering \
-                                     with an error"
-                                );
-                                envelope.respond_error(
-                                    Error::FunctionalCritical {
-                                        description:
-                                            "message handler panicked"
-                                                .to_owned(),
-                                    },
-                                );
-                                Err(Error::FunctionalCritical {
-                                    description:
-                                        "message handler panicked".to_owned(),
-                                })
-                            }
-                        };
-                        #[cfg(not(feature = "prometheus"))]
-                        let _ = result;
-                        if observed {
-                            let view =
-                                crate::middleware::Intercept {
-                                    path: &self.path,
-                                    kind: route_kind,
-                                    metadata,
-                                };
-                            let elapsed = intercept_start
-                                .map(|start| start.elapsed())
-                                .unwrap_or_default();
-                            for interceptor in &self.interceptors {
-                                interceptor.after_handle(
-                                    view,
-                                    &result,
-                                    elapsed,
-                                );
-                            }
+                        None => {
+                            ctx.stop(None).await;
+                            self.stop_signal = true;
                         }
-                        #[cfg(feature = "prometheus")]
-                        {
-                            if let (Some(handles), Some(start)) =
-                                (&self.message_metrics, start)
-                            {
-                                let queued_at = envelope.queued_at();
-                                let wait_seconds = start
-                                    .saturating_duration_since(queued_at)
-                                    .as_secs_f64();
-                                let duration =
-                                    start.elapsed().as_secs_f64();
-                                let ok = result.is_ok();
-                                handles.processed(kind, ok).inc();
-                                handles
-                                    .duration(kind, critical)
-                                    .observe(duration);
-                                handles
-                                    .wait(kind, critical)
-                                    .observe(wait_seconds);
-                            }
-                        }
-                    } else {
-                        ctx.stop(None).await;
-                        self.stop_signal = true;
                     }
                 }
             }
         }
-        stop_ack
+    }
+
+    /// Handles one envelope with panic boundaries and metadata hygiene.
+    async fn handle_envelope(
+        &mut self,
+        envelope: &mut Envelope<A>,
+        ctx: &mut ActorContext<A>,
+    ) {
+        let metadata = envelope.metadata();
+        ctx.set_current_metadata(metadata);
+        // Middleware is opt-in: with an empty registry this is one branch and
+        // no clock reads.
+        let observed = !self.interceptors.is_empty();
+        let route_kind = if observed {
+            match &*envelope {
+                Envelope::Tell { .. } => "tell",
+                Envelope::Ask { .. } => "ask",
+            }
+        } else {
+            ""
+        };
+        if observed {
+            let view = crate::middleware::Intercept {
+                path: &self.path,
+                kind: route_kind,
+                metadata,
+            };
+            for interceptor in &self.interceptors {
+                if std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    interceptor.before_handle(view);
+                }))
+                .is_err()
+                {
+                    error!(
+                        path = %self.path,
+                        "Interceptor panicked in before_handle; \
+                         continuing with the message"
+                    );
+                }
+            }
+        }
+        let intercept_start = observed.then(std::time::Instant::now);
+        #[cfg(feature = "prometheus")]
+        let kind = match &*envelope {
+            Envelope::Tell { .. } => "tell",
+            Envelope::Ask { .. } => "ask",
+        };
+        #[cfg(feature = "prometheus")]
+        let critical = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            envelope.is_critical()
+        })) {
+            Ok(critical) => critical,
+            Err(_) => {
+                error!(
+                    path = %self.path,
+                    "Message::is_critical panicked; treating the message as \
+                     non-critical"
+                );
+                false
+            }
+        };
+        // Skip clock reads when no metrics are installed.
+        #[cfg(feature = "prometheus")]
+        let start = self.metrics.as_ref().map(|_| std::time::Instant::now());
+        // A panicking handler must not kill the actor task: answer pending
+        // asks with an error and keep the mailbox running under the usual
+        // error semantics.
+        let result =
+            match catch_panic(envelope.handle(&mut self.actor, ctx)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    error!(
+                        path = %self.path,
+                        "Message handler panicked; answering with an error"
+                    );
+                    envelope.respond_error(Error::FunctionalCritical {
+                        description: "message handler panicked".to_owned(),
+                    });
+                    Err(Error::FunctionalCritical {
+                        description: "message handler panicked".to_owned(),
+                    })
+                }
+            };
+        ctx.clear_current_metadata();
+        #[cfg(not(feature = "prometheus"))]
+        let _ = &result;
+        if observed {
+            let view = crate::middleware::Intercept {
+                path: &self.path,
+                kind: route_kind,
+                metadata,
+            };
+            let elapsed = intercept_start
+                .map(|start| start.elapsed())
+                .unwrap_or_default();
+            for interceptor in &self.interceptors {
+                if std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    interceptor.after_handle(view, &result, elapsed);
+                }))
+                .is_err()
+                {
+                    error!(
+                        path = %self.path,
+                        "Interceptor panicked in after_handle; \
+                         continuing"
+                    );
+                }
+            }
+        }
+        #[cfg(feature = "prometheus")]
+        {
+            if let (Some(handles), Some(start)) = (&self.message_metrics, start)
+            {
+                let queued_at = envelope.queued_at();
+                let wait_seconds =
+                    start.saturating_duration_since(queued_at).as_secs_f64();
+                let duration = start.elapsed().as_secs_f64();
+                let ok = result.is_ok();
+                handles.processed(kind, ok).inc();
+                handles.duration(kind, critical).observe(duration);
+                handles.wait(kind, critical).observe(wait_seconds);
+            }
+        }
+    }
+
+    /// Common beginning of every shutdown path.
+    ///
+    /// For a normal stop the full pipeline runs: cancel timers, abort spawned
+    /// tasks, `pre_stop`, drain the mailbox, stop children and drain sinks.
+    /// For a fault the mailbox and sinks are preserved so a restart can keep
+    /// the messages accepted before the fault; only `pre_stop` and children
+    /// run, because the runner may reinitialize them in `pre_restart`.
+    async fn begin_shutdown(&mut self, ctx: &mut ActorContext<A>, fault: bool) {
+        ctx.timer_scheduler.cancel_all();
+        ctx.abort_spawned_tasks();
+
+        if self.ever_started {
+            ctx.clear_current_metadata();
+            match catch_panic(self.actor.pre_stop(ctx)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    error!(error = %e, "pre_stop failed");
+                }
+                Err(_) => {
+                    error!(
+                        path = %self.path,
+                        "pre_stop panicked; continuing shutdown"
+                    );
+                }
+            }
+        }
+
+        if !fault {
+            self.drain_mailbox(ctx, true).await;
+        }
+
+        ctx.stop_children().await;
+
+        if !fault {
+            self.drain_sinks().await;
+            self.lifecycle = if self.ever_started {
+                ActorLifecycle::Stopped
+            } else {
+                ActorLifecycle::Terminated
+            };
+        }
+    }
+
+    /// Completes a terminal shutdown after a fault or an exhausted retry.
+    ///
+    /// `pre_stop_done` is `true` when `begin_shutdown` already ran
+    /// `pre_stop` for this attempt. Children are always stopped here: the
+    /// call is a no-op when the shutdown pipeline already drained them, and
+    /// it covers children created by a failed `pre_start`/`pre_restart`.
+    async fn finish_terminal(
+        &mut self,
+        ctx: &mut ActorContext<A>,
+        pre_stop_done: bool,
+    ) {
+        ctx.timer_scheduler.cancel_all();
+        ctx.abort_spawned_tasks();
+        if self.ever_started && !pre_stop_done {
+            ctx.clear_current_metadata();
+            if catch_panic(self.actor.pre_stop(ctx)).await.is_err() {
+                error!(
+                    path = %self.path,
+                    "pre_stop panicked; continuing shutdown"
+                );
+            }
+        }
+        self.drain_mailbox(ctx, true).await;
+        ctx.stop_children().await;
+        self.drain_sinks().await;
+        self.lifecycle = if self.ever_started {
+            ActorLifecycle::Stopped
+        } else {
+            ActorLifecycle::Terminated
+        };
     }
 
     /// Drains pending mailbox messages on stop.
     ///
-    /// Terminal shutdown closes the receiver first so new sends fail fast. During
-    /// restart the receiver stays open, allowing fresh messages to be processed
-    /// once the actor is running again.
+    /// Terminal shutdown closes the receiver first so new sends fail fast.
+    /// During a fault the runner does not call this method: accepted messages
+    /// are preserved and processed exactly once after the restart.
     async fn drain_mailbox(
         &mut self,
         ctx: &mut ActorContext<A>,
@@ -767,25 +1021,27 @@ where
 
         let mut critical: Vec<Envelope<A>> = Vec::new();
 
-        while let Ok(mut msg) = self.receiver.try_recv() {
-            if msg.is_critical() {
+        while let Ok(msg) = self.receiver.try_recv() {
+            let is_critical =
+                match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    msg.is_critical()
+                })) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        error!(
+                            path = %self.path,
+                            "Message::is_critical panicked during drain; \
+                             treating the message as non-critical"
+                        );
+                        false
+                    }
+                };
+            if is_critical {
                 critical.push(msg);
             } else {
+                let mut msg = msg;
                 msg.respond_stopped();
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = &self.metrics {
-                    m.inc_mailbox_dropped(
-                        Arc::clone(&self.scope),
-                        Arc::clone(&self.actor_type),
-                        "drain_discard",
-                    );
-                    if A::detailed_metrics() {
-                        m.inc_mailbox_dropped_detailed(
-                            &self.path,
-                            "drain_discard",
-                        );
-                    }
-                }
+                self.record_drain_drop("drain_discard");
             }
         }
 
@@ -793,26 +1049,14 @@ where
             return;
         }
 
-        let deadline = tokio::time::Instant::now() + A::mailbox_drain_timeout();
+        let deadline =
+            tokio::time::Instant::now() + self.config.mailbox_drain_timeout;
         let mut timed_out = false;
 
         for mut msg in critical {
             if timed_out {
                 msg.respond_stopped();
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = &self.metrics {
-                    m.inc_mailbox_dropped(
-                        Arc::clone(&self.scope),
-                        Arc::clone(&self.actor_type),
-                        "drain_timeout",
-                    );
-                    if A::detailed_metrics() {
-                        m.inc_mailbox_dropped_detailed(
-                            &self.path,
-                            "drain_timeout",
-                        );
-                    }
-                }
+                self.record_drain_drop("drain_timeout");
                 continue;
             }
 
@@ -820,60 +1064,22 @@ where
                 deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 warn!(
-                    "Drain timeout exceeded, dropping remaining critical messages"
+                    "Drain timeout exceeded, dropping remaining critical \
+                     messages"
                 );
                 timed_out = true;
                 msg.respond_stopped();
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = &self.metrics {
-                    m.inc_mailbox_dropped(
-                        Arc::clone(&self.scope),
-                        Arc::clone(&self.actor_type),
-                        "drain_timeout",
-                    );
-                    if A::detailed_metrics() {
-                        m.inc_mailbox_dropped_detailed(
-                            &self.path,
-                            "drain_timeout",
-                        );
-                    }
-                }
+                self.record_drain_drop("drain_timeout");
                 continue;
             }
 
-            #[cfg(feature = "prometheus")]
-            let kind = match &msg {
-                Envelope::Tell { .. } => "tell",
-                Envelope::Ask { .. } => "ask",
-            };
-            #[cfg(feature = "prometheus")]
-            let start =
-                self.metrics.as_ref().map(|_| std::time::Instant::now());
-
             match tokio::time::timeout(
                 remaining,
-                catch_panic(msg.handle(&mut self.actor, ctx)),
+                catch_panic(self.handle_envelope(&mut msg, ctx)),
             )
             .await
             {
-                Ok(Ok(_result)) => {
-                    #[cfg(feature = "prometheus")]
-                    {
-                        if let (Some(handles), Some(start)) =
-                            (&self.message_metrics, start)
-                        {
-                            let queued_at = msg.queued_at();
-                            let wait_seconds = start
-                                .saturating_duration_since(queued_at)
-                                .as_secs_f64();
-                            let duration = start.elapsed().as_secs_f64();
-                            let ok = _result.is_ok();
-                            handles.processed(kind, ok).inc();
-                            handles.duration(kind, true).observe(duration);
-                            handles.wait(kind, true).observe(wait_seconds);
-                        }
-                    }
-                }
+                Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     // The handler panicked mid-drain: answer and keep
                     // draining instead of killing the shutdown path.
@@ -884,64 +1090,67 @@ where
                     msg.respond_error(Error::FunctionalCritical {
                         description: "message handler panicked".to_owned(),
                     });
-                    #[cfg(feature = "prometheus")]
-                    if let Some(m) = &self.metrics {
-                        m.inc_mailbox_dropped(
-                            Arc::clone(&self.scope),
-                            Arc::clone(&self.actor_type),
-                            "drain_panic",
-                        );
-                        if A::detailed_metrics() {
-                            m.inc_mailbox_dropped_detailed(
-                                &self.path,
-                                "drain_panic",
-                            );
-                        }
-                    }
+                    self.record_drain_drop("drain_panic");
                 }
                 Err(_) => {
                     warn!("Critical message handling timed out");
                     timed_out = true;
                     msg.respond_stopped();
-                    #[cfg(feature = "prometheus")]
-                    if let Some(m) = &self.metrics {
-                        m.inc_mailbox_dropped(
-                            Arc::clone(&self.scope),
-                            Arc::clone(&self.actor_type),
-                            "drain_timeout",
-                        );
-                        if A::detailed_metrics() {
-                            m.inc_mailbox_dropped_detailed(
-                                &self.path,
-                                "drain_timeout",
-                            );
-                        }
-                    }
+                    self.record_drain_drop("drain_timeout");
                 }
             }
         }
     }
 
+    #[cfg(feature = "prometheus")]
+    fn record_drain_drop(&self, reason: &'static str) {
+        if let Some(m) = &self.metrics {
+            m.inc_mailbox_dropped(
+                Arc::clone(&self.scope),
+                Arc::clone(&self.actor_type),
+                reason,
+            );
+            if A::detailed_metrics() {
+                m.inc_mailbox_dropped_detailed(&self.path, reason);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "prometheus"))]
+    const fn record_drain_drop(&self, _reason: &'static str) {}
+
+    #[cfg(feature = "prometheus")]
+    fn record_startup_failure(&self, hook: &'static str) {
+        if let Some(m) = &self.metrics {
+            m.inc_actor_failed(
+                Arc::clone(&self.scope),
+                Arc::clone(&self.actor_type),
+                hook,
+            );
+            if A::detailed_metrics() {
+                m.inc_actor_failed_detailed(&self.path, hook);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "prometheus"))]
+    const fn record_startup_failure(&self, _hook: &'static str) {}
+
     /// Gracefully drain all registered sinks.
-    ///
-    /// Closes each sink's channel and waits up to
-    /// `A::event_drain_timeout()` for the worker to finish pending
-    /// events.  All sinks are shut down concurrently; each gets its own
-    /// independent deadline so one slow sink does not steal time from
-    /// the others.
     async fn drain_sinks(&self) {
         // Collect sinks first so we release DashMap shards before awaiting.
         let sinks: Vec<Sink<A::SinkEvent>> =
             self.sinks.iter().map(|e| e.value().clone()).collect();
 
+        let timeout = self.config.event_drain_timeout;
         let mut set = tokio::task::JoinSet::new();
         for sink in sinks {
-            let deadline = std::time::Instant::now() + A::event_drain_timeout();
+            let deadline = tokio::time::Instant::now() + timeout;
             set.spawn(async move {
                 if !sink.shutdown(deadline).await {
                     warn!(
                         sink = %sink.name(),
-                        timeout_ms = A::event_drain_timeout().as_millis(),
+                        timeout_ms = timeout.as_millis(),
                         "Sink drain timed out, aborting worker"
                     );
                 }
@@ -951,17 +1160,27 @@ where
         while set.join_next().await.is_some() {}
     }
 
-    /// Apply supervision strategy.
-    /// If the actor fails, the strategy is applied.
-    ///
-    /// Returns a stop signal when one arrives while waiting out the retry
-    /// backoff, so shutdown is not stalled by long backoffs. The caller
-    /// processes it as if received in the main loop.
+    /// Applies the restart policy for the current failure.
     async fn apply_supervision_strategy(
         &mut self,
         ctx: &mut ActorContext<A>,
         retries: &mut usize,
-    ) -> Option<StopSignal> {
+    ) -> SupervisionOutcome {
+        // A parent's explicit `Restart` bypasses a local `Stop` strategy.
+        if self.restart_mode == RestartMode::Forced {
+            self.restart_mode = RestartMode::Normal;
+            return match self.attempt_restart(ctx).await {
+                Ok(()) => SupervisionOutcome::Restarted,
+                Err(err) => {
+                    error!(error = %err, "Forced restart failed");
+                    ctx.set_startup_error(err);
+                    // Fall through to the local strategy on the next turn.
+                    self.lifecycle = ActorLifecycle::Failed;
+                    SupervisionOutcome::Restarted
+                }
+            };
+        }
+
         let strategy = std::mem::replace(
             &mut self.supervision_strategy,
             SupervisionStrategy::Stop,
@@ -972,84 +1191,108 @@ where
         match strategy {
             SupervisionStrategy::Stop => {
                 error!("Actor failed, supervision strategy is Stop");
-                ctx.remove_actor().await;
-                self.lifecycle = ActorLifecycle::Stopped;
                 self.supervision_strategy = SupervisionStrategy::Stop;
+                if self.parent_info.is_none() && A::crash_system_on_failure() {
+                    ctx.system().crash_system();
+                }
+                SupervisionOutcome::Stop
             }
             SupervisionStrategy::Retry(mut retry_strategy) => {
-                if *retries < retry_strategy.max_retries() {
-                    debug!(
-                        retries = *retries,
-                        max_retries = retry_strategy.max_retries(),
-                        "Applying retry strategy"
-                    );
-                    if let Some(duration) = retry_strategy.next_backoff() {
-                        debug!(
-                            backoff_ms = duration.as_millis(),
-                            "Waiting before retry"
-                        );
-                        let interrupted = tokio::select! {
-                            () = tokio::time::sleep(duration) => None,
-                            stop = self.stop_receiver.recv() => stop,
-                        };
-                        if let Some(signal) = interrupted {
-                            // Stop arrived mid-backoff: skip the restart.
-                            self.supervision_strategy =
-                                SupervisionStrategy::Retry(retry_strategy);
-                            return Some(signal);
-                        }
-                    }
-                    *retries += 1;
-                    match ctx.restart(&mut self.actor).await {
-                        Ok(_) => {
-                            #[cfg(feature = "prometheus")]
-                            if let Some(m) = &self.metrics {
-                                m.inc_actor_restarted(
-                                    Arc::clone(&self.scope),
-                                    Arc::clone(&self.actor_type),
-                                    restart_strategy_label,
-                                );
-                            }
-                            self.pending_fault = None;
-                            ctx.clean_startup_error();
-                            self.lifecycle = ActorLifecycle::Started;
-                            *retries = 0;
-                            self.supervision_strategy =
-                                A::supervision_strategy();
-                        }
-                        Err(err) => {
-                            error!(error = %err, "Actor failed to restart");
-                            #[cfg(feature = "prometheus")]
-                            if let Some(m) = &self.metrics {
-                                m.inc_actor_failed(
-                                    Arc::clone(&self.scope),
-                                    Arc::clone(&self.actor_type),
-                                    "pre_restart",
-                                );
-                                if A::detailed_metrics() {
-                                    m.inc_actor_failed_detailed(
-                                        &self.path,
-                                        "pre_restart",
-                                    );
-                                };
-                            }
-                            ctx.set_startup_error(err);
-                            self.supervision_strategy =
-                                SupervisionStrategy::Retry(retry_strategy);
-                        }
-                    }
-                } else {
+                if *retries >= retry_strategy.max_retries() {
                     error!(
                         retries = *retries,
                         "Max retries exceeded, stopping actor"
                     );
-                    ctx.remove_actor().await;
-                    self.lifecycle = ActorLifecycle::Stopped;
                     self.supervision_strategy = A::supervision_strategy();
+                    if self.parent_info.is_none()
+                        && A::crash_system_on_failure()
+                    {
+                        ctx.system().crash_system();
+                    }
+                    return SupervisionOutcome::Stop;
+                }
+
+                debug!(
+                    retries = *retries,
+                    max_retries = retry_strategy.max_retries(),
+                    "Applying retry strategy"
+                );
+                if let Some(duration) = retry_strategy.next_backoff() {
+                    debug!(
+                        backoff_ms = duration.as_millis(),
+                        "Waiting before retry"
+                    );
+                    let interrupted = tokio::select! {
+                        () = tokio::time::sleep(duration) => None,
+                        stop = self.stop_receiver.recv() => stop,
+                    };
+                    if let Some(signal) = interrupted {
+                        self.supervision_strategy =
+                            SupervisionStrategy::Retry(retry_strategy);
+                        return SupervisionOutcome::Interrupted(signal);
+                    }
+                }
+                *retries += 1;
+                match self.attempt_restart(ctx).await {
+                    Ok(()) => {
+                        #[cfg(feature = "prometheus")]
+                        if let Some(m) = &self.metrics {
+                            m.inc_actor_restarted(
+                                Arc::clone(&self.scope),
+                                Arc::clone(&self.actor_type),
+                                restart_strategy_label,
+                            );
+                        }
+                        self.pending_fault = None;
+                        ctx.clean_startup_error();
+                        *retries = 0;
+                        self.supervision_strategy = A::supervision_strategy();
+                        SupervisionOutcome::Restarted
+                    }
+                    Err(err) => {
+                        error!(error = %err, "Actor failed to restart");
+                        self.record_startup_failure("pre_restart");
+                        ctx.set_startup_error(err);
+                        self.supervision_strategy =
+                            SupervisionStrategy::Retry(retry_strategy);
+                        // Stay in Restarted: the next loop iteration applies
+                        // the remaining budget or stops.
+                        SupervisionOutcome::Restarted
+                    }
                 }
             }
         }
-        None
+    }
+
+    /// Runs `pre_restart` with a panic boundary and the validated startup
+    /// timeout, then moves the runner back to `Started`.
+    async fn attempt_restart(
+        &mut self,
+        ctx: &mut ActorContext<A>,
+    ) -> Result<(), Error> {
+        ctx.clear_current_metadata();
+        let future = self.actor.pre_restart(ctx);
+        let result = match self.config.startup_timeout {
+            Some(timeout) => {
+                match tokio::time::timeout(timeout, catch_panic(future)).await {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => Err(Error::FunctionalCritical {
+                        description: "pre_restart panicked".to_owned(),
+                    }),
+                    Err(_) => Err(Error::Timeout { duration: timeout }),
+                }
+            }
+            None => match catch_panic(future).await {
+                Ok(result) => result,
+                Err(_) => Err(Error::FunctionalCritical {
+                    description: "pre_restart panicked".to_owned(),
+                }),
+            },
+        };
+        result?;
+        self.ever_started = true;
+        self.lifecycle = ActorLifecycle::Started;
+        Ok(())
     }
 }
 
@@ -1188,7 +1431,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_actor_root_failed() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1377,7 +1620,7 @@ mod tests {
     /// tell/ask to a fully stopped actor must return Error::ActorStopped.
     #[test(tokio::test)]
     async fn test_send_to_stopped_actor_returns_actor_stopped() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1416,7 +1659,7 @@ mod tests {
     ///     drain runs → Normal discarded, Critical processed.
     #[test(tokio::test)]
     async fn test_drain_critical_processed_normal_stopped() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1482,7 +1725,7 @@ mod tests {
     /// callers receive Error::ActorStopped.
     #[test(tokio::test)]
     async fn test_mailbox_drain_timeout_drops_slow_critical() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1579,7 +1822,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_max_retries_exceeded() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1658,7 +1901,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_apply_stop_strategy() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1724,7 +1967,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_mailbox_closed_stops_actor() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1819,7 +2062,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_pre_restart_error() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1910,7 +2153,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_apply_retry_strategy_success() {
-        let (system, _) = SystemRef::new(
+        let (system, _, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -2041,17 +2284,13 @@ mod prometheus_tests {
         metrics.register_into(registry);
         let graceful = CancellationToken::new();
         let crash = CancellationToken::new();
-        let (mut system, shutdown_complete) = SystemRef::new(
+        let (mut system, shutdown_complete, shutdown_reason) = SystemRef::new(
             ActorSystemConfig::default(),
             graceful.clone(),
             crash.clone(),
         );
         system.actor_metrics = Some(metrics.clone());
-        let runner = SystemRunner::new(
-            graceful.clone(),
-            crash.clone(),
-            shutdown_complete,
-        );
+        let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
         (system, runner, metrics, graceful, crash)
     }
 
@@ -2080,7 +2319,7 @@ mod prometheus_tests {
                 .actor_messages_processed_total
                 .get_or_create(&MessageLabels {
                     scope: Arc::from("user"),
-                    actor_type: Arc::from("MetricsActor"),
+                    actor_type: Arc::from(std::any::type_name::<MetricsActor>()),
                     kind: "ask",
                     result: "ok",
                 })
@@ -2197,7 +2436,9 @@ mod prometheus_tests {
                 .actor_failed_total
                 .get_or_create(&ActorFailureLabels {
                     scope: Arc::from("user"),
-                    actor_type: Arc::from("FailingPreStartActor"),
+                    actor_type: Arc::from(std::any::type_name::<
+                        FailingPreStartActor,
+                    >()),
                     phase: "pre_start",
                 })
                 .get(),
@@ -2232,7 +2473,9 @@ mod prometheus_tests {
                 .actor_messages_processed_total
                 .get_or_create(&MessageLabels {
                     scope: Arc::from("user"),
-                    actor_type: Arc::from("FailingHandleActor"),
+                    actor_type: Arc::from(std::any::type_name::<
+                        FailingHandleActor,
+                    >()),
                     kind: "ask",
                     result: "err",
                 })
@@ -2244,7 +2487,9 @@ mod prometheus_tests {
                 .actor_failed_total
                 .get_or_create(&ActorFailureLabels {
                     scope: Arc::from("user"),
-                    actor_type: Arc::from("FailingHandleActor"),
+                    actor_type: Arc::from(std::any::type_name::<
+                        FailingHandleActor,
+                    >()),
                     phase: "handle",
                 })
                 .get(),
@@ -2334,7 +2579,9 @@ mod prometheus_tests {
                 .actor_restarted_total
                 .get_or_create(&ActorRestartLabels {
                     scope: Arc::from("user"),
-                    actor_type: Arc::from("RestartingActor"),
+                    actor_type: Arc::from(
+                        std::any::type_name::<RestartingActor>()
+                    ),
                     strategy: "NoInterval",
                 })
                 .get(),
@@ -2420,7 +2667,9 @@ mod prometheus_tests {
                 .actor_failed_total
                 .get_or_create(&ActorFailureLabels {
                     scope: Arc::from("user"),
-                    actor_type: Arc::from("PreRestartFailingActor"),
+                    actor_type: Arc::from(std::any::type_name::<
+                        PreRestartFailingActor,
+                    >()),
                     phase: "pre_start",
                 })
                 .get(),
@@ -2431,7 +2680,9 @@ mod prometheus_tests {
                 .actor_failed_total
                 .get_or_create(&ActorFailureLabels {
                     scope: Arc::from("user"),
-                    actor_type: Arc::from("PreRestartFailingActor"),
+                    actor_type: Arc::from(std::any::type_name::<
+                        PreRestartFailingActor,
+                    >()),
                     phase: "pre_restart",
                 })
                 .get(),
@@ -2459,7 +2710,7 @@ mod prometheus_tests {
                 .actor_active
                 .get_or_create(&ActorActiveLabels {
                     scope: Arc::from("user"),
-                    actor_type: Arc::from("MetricsActor"),
+                    actor_type: Arc::from(std::any::type_name::<MetricsActor>()),
                 })
                 .get(),
             1
@@ -2476,7 +2727,7 @@ mod prometheus_tests {
                 .actor_active
                 .get_or_create(&ActorActiveLabels {
                     scope: Arc::from("user"),
-                    actor_type: Arc::from("MetricsActor"),
+                    actor_type: Arc::from(std::any::type_name::<MetricsActor>()),
                 })
                 .get(),
             0

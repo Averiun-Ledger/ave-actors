@@ -116,6 +116,11 @@ impl ActorSelection {
 
     /// Sends `message` to every resolved actor (fire-and-forget).
     ///
+    /// All destinations are attempted even when an earlier one fails. The
+    /// returned [`Error::PartialDelivery`] lists the paths that accepted the
+    /// message and those that rejected it, so the caller can retry only the
+    /// failed subset instead of duplicating the whole broadcast.
+    ///
     /// Returns [`Error::NotFound`] when nothing matches: unlike a direct
     /// `tell`, silence here would mean the message went nowhere.
     pub async fn tell<A>(&self, message: A::Message) -> Result<(), Error>
@@ -128,10 +133,20 @@ impl ActorSelection {
                 path: ActorPath::from("/"),
             });
         }
+        let mut delivered = Vec::with_capacity(refs.len());
+        let mut failed = Vec::new();
         for actor_ref in refs {
-            actor_ref.tell(message.clone()).await?;
+            let path = actor_ref.path();
+            match actor_ref.tell(message.clone()).await {
+                Ok(()) => delivered.push(path),
+                Err(err) => failed.push((path, err.to_string())),
+            }
         }
-        Ok(())
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::PartialDelivery { delivered, failed })
+        }
     }
 
     /// Sends `message` and waits for a response. Requires exactly one

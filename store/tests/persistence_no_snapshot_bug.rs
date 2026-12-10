@@ -148,7 +148,7 @@ async fn test_persistence_recovery_without_snapshot() {
         assert_eq!(count, 3);
     }
 
-    drop(store_ref);
+    store_ref.abort().await;
 
     let store2 = store_new!(
         TestActor,
@@ -217,7 +217,7 @@ async fn test_recover_without_snapshot_replays_all_events() {
         .await
         .unwrap();
 
-    drop(store_ref);
+    store_ref.abort().await;
 
     let store2 = store_new!(
         TestActor,

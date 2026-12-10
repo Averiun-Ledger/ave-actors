@@ -2,11 +2,12 @@
 
 use crate::{
     Actor, ActorPath, ActorRef, Error, Handler,
-    runner::{ActorRunner, StopHandle, StopSender, StopSignal},
+    instance::ActorInstanceId,
+    runner::{ActorRunner, StopHandle},
     selection::ActorSelection,
 };
 
-use tokio::sync::{RwLock, broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use tracing::{Instrument, Span, debug, error, warn};
@@ -17,20 +18,43 @@ use std::{
     any::Any,
     collections::{HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-/// Entry in the watch-index for a target actor.
+/// Registry entry for one live actor incarnation.
+struct ActorEntry {
+    instance: ActorInstanceId,
+    actor: Box<dyn Any + Send + Sync + 'static>,
+}
+
+/// Type-name side index, tied to the incarnation that registered it.
+struct TypeEntry {
+    instance: ActorInstanceId,
+    name: &'static str,
+}
+
+/// Entry in the watch-index for a target actor incarnation.
 ///
-/// Stores enough information to send a termination notification to the watcher
-/// without keeping a strong reference to the watcher actor itself.
+/// Stores enough information to send a termination notification to the
+/// watcher without keeping a strong reference to the watcher actor itself.
 struct WatchEntry {
+    /// Incarnation of the watched target.
+    target_instance: ActorInstanceId,
     /// Path of the watching actor.
     watcher_path: ActorPath,
+    /// Incarnation of the watching actor.
+    watcher_instance: ActorInstanceId,
     /// Function that spawns a task to deliver the termination message.
     notify: Arc<dyn Fn(ActorPath) + Send + Sync>,
+}
+
+/// Name-registry entry bound to one actor incarnation.
+#[derive(Clone)]
+struct NameEntry {
+    path: ActorPath,
+    instance: ActorInstanceId,
 }
 
 /// Configuration for the actor system.
@@ -137,10 +161,9 @@ impl ActorSystem {
         crash_token: CancellationToken,
     ) -> (SystemRef, SystemRunner) {
         let config = ActorSystemConfig::default();
-        let (system, shutdown_complete) =
+        let (system, shutdown_complete, shutdown_reason) =
             SystemRef::new(config, graceful_token.clone(), crash_token.clone());
-        let runner =
-            SystemRunner::new(graceful_token, crash_token, shutdown_complete);
+        let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
         (system, runner)
     }
 
@@ -154,10 +177,9 @@ impl ActorSystem {
         config: ActorSystemConfig,
     ) -> Result<(SystemRef, SystemRunner), Error> {
         config.validate()?;
-        let (system, shutdown_complete) =
+        let (system, shutdown_complete, shutdown_reason) =
             SystemRef::new(config, graceful_token.clone(), crash_token.clone());
-        let runner =
-            SystemRunner::new(graceful_token, crash_token, shutdown_complete);
+        let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
         Ok((system, runner))
     }
 
@@ -174,11 +196,10 @@ impl ActorSystem {
         let config = ActorSystemConfig::default();
         let metrics = Arc::new(crate::metrics::ActorMetrics::new());
         metrics.register_into(registry);
-        let (mut system, shutdown_complete) =
+        let (mut system, shutdown_complete, shutdown_reason) =
             SystemRef::new(config, graceful_token.clone(), crash_token.clone());
         system.actor_metrics = Some(metrics);
-        let runner =
-            SystemRunner::new(graceful_token, crash_token, shutdown_complete);
+        let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
         (system, runner)
     }
 }
@@ -199,35 +220,37 @@ pub enum SystemEvent {
 pub struct SystemRef {
     /// Registry of all actors in the system, indexed by their paths.
     /// Uses type erasure (Any) to store heterogeneous actor types.
-    actors: Arc<DashMap<ActorPath, Box<dyn Any + Send + Sync + 'static>>>,
+    actors: Arc<DashMap<ActorPath, ActorEntry>>,
     /// Direct-children index to avoid scanning the full actor registry on lookups.
     child_index: Arc<DashMap<ActorPath, HashSet<ActorPath>>>,
     /// Actor type name per live path (`std::any::type_name`). The
     /// registry itself is type-erased, so this side index is what
     /// makes the supervision tree printable for debugging.
-    actor_types: Arc<DashMap<ActorPath, &'static str>>,
+    actor_types: Arc<DashMap<ActorPath, TypeEntry>>,
 
     /// Registry of helper objects that can be shared across actors.
     /// Helpers can be any type (database connections, configurations, etc.).
     helpers: Arc<DashMap<String, Box<dyn Any + Send + Sync + 'static>>>,
 
     /// Stop senders for root-level actors to enable coordinated shutdown.
-    /// Kept as RwLock<HashMap> because shutdown needs `std::mem::take` of the whole map.
-    root_senders: Arc<RwLock<HashMap<ActorPath, StopHandle>>>,
+    /// Kept as `RwLock<HashMap>` because shutdown needs `std::mem::take` of
+    /// the whole map.
+    root_senders:
+        Arc<RwLock<HashMap<ActorPath, (ActorInstanceId, StopHandle)>>>,
     /// Type-erased stop senders for every live actor, keyed by path.
     /// Lets the system stop actors (e.g. orphaned descendants of a failed
     /// init) without knowing their message types.
-    stop_senders: Arc<DashMap<ActorPath, StopSender>>,
+    stop_senders: Arc<DashMap<ActorPath, (ActorInstanceId, StopHandle)>>,
     /// Broadcast bus for observable system-level events such as root actor errors.
     system_event_sender: broadcast::Sender<SystemEvent>,
     /// Inverse index: for each target actor path, the list of watchers that
     /// should receive a termination notification.
     watchers: Arc<DashMap<ActorPath, Vec<WatchEntry>>>,
     /// Global name registry: operator-chosen names (`"pagos"`) pointing at
-    /// live actor paths. Names are unique; re-registering after a restart
-    /// re-points the name. Stale entries are pruned lazily on resolve and
-    /// eagerly when actors are removed.
-    names: Arc<DashMap<String, ActorPath>>,
+    /// live actor incarnations. Names are unique; re-registering after a
+    /// restart re-points the name. Stale entries are pruned lazily on
+    /// resolve and eagerly when actors are removed.
+    names: Arc<DashMap<String, NameEntry>>,
 
     /// System configuration validated at creation time.
     config: ActorSystemConfig,
@@ -253,9 +276,11 @@ impl SystemRef {
         config: ActorSystemConfig,
         graceful_token: CancellationToken,
         crash_token: CancellationToken,
-    ) -> (Self, oneshot::Receiver<()>) {
-        let root_senders =
-            Arc::new(RwLock::new(HashMap::<ActorPath, StopHandle>::new()));
+    ) -> (Self, oneshot::Receiver<()>, Arc<OnceLock<ShutdownReason>>) {
+        let root_senders = Arc::new(RwLock::new(HashMap::<
+            ActorPath,
+            (ActorInstanceId, StopHandle),
+        >::new()));
         let child_index = Arc::new(DashMap::new());
         let actor_types = Arc::new(DashMap::new());
         let watchers = Arc::new(DashMap::new());
@@ -267,52 +292,41 @@ impl SystemRef {
         let shutting_down_clone = shutting_down.clone();
         let graceful_clone = graceful_token.clone();
         let crash_clone = crash_token.clone();
+        let reason_cell = Arc::new(OnceLock::new());
+        let reason_cell_clone = reason_cell.clone();
         let (shutdown_complete_tx, shutdown_complete_rx) = oneshot::channel();
 
         tokio::spawn(async move {
+            // Crash wins when both tokens are cancelled: choose the reason
+            // once and share it with the event and the runner return value.
             let reason = tokio::select! {
-                _ = graceful_clone.cancelled() => ShutdownReason::Graceful,
+                biased;
                 _ = crash_clone.cancelled()   => ShutdownReason::Crash,
+                _ = graceful_clone.cancelled() => ShutdownReason::Graceful,
             };
+            let _ = reason_cell_clone.set(reason.clone());
             shutting_down_clone.store(true, Ordering::SeqCst);
             debug!(reason = ?reason, "Stopping actor system");
             let root_senders = {
-                let mut root_senders = root_sender_clone.write().await;
+                let mut root_senders = root_sender_clone
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 // Move the senders out while holding the lock, then release it
                 // before awaiting on stop notifications.
                 std::mem::take(&mut *root_senders)
             };
 
-            // Send all stop signals first so all root actors begin shutdown concurrently.
-            let mut receivers = Vec::with_capacity(root_senders.len());
-            for (path, handle) in root_senders {
-                let (stop_sender, stop_receiver) = oneshot::channel();
-                if handle
-                    .sender()
-                    .send(crate::runner::StopSignal::Stop(Some(stop_sender)))
-                    .await
-                    .is_ok()
-                {
-                    receivers.push((path, handle.timeout(), stop_receiver));
-                } else {
-                    warn!(path = %path, "Failed to send stop signal to root actor");
-                }
-            }
-
-            // Wait for all confirmations in parallel.
+            // Send all stop signals first so all root actors begin shutdown
+            // concurrently, then wait for their complete cleanup.
             let mut set = tokio::task::JoinSet::new();
-            for (path, timeout, receiver) in receivers {
+            for (path, (_instance, handle)) in root_senders {
                 set.spawn(async move {
-                    if let Some(timeout) = timeout {
-                        if tokio::time::timeout(timeout, receiver).await.is_err() {
-                            warn!(
-                                path = %path,
-                                timeout_ms = timeout.as_millis(),
-                                "Timed out waiting for root actor shutdown acknowledgement"
-                            );
-                        }
-                    } else {
-                        let _ = receiver.await;
+                    if !handle.stop_and_wait().await {
+                        warn!(
+                            path = %path,
+                            "Root actor did not stop within its deadline; \
+                             runner aborted"
+                        );
                     }
                 });
             }
@@ -343,6 +357,7 @@ impl SystemRef {
                 interceptors: Arc::new(std::sync::RwLock::new(Vec::new())),
             },
             shutdown_complete_rx,
+            reason_cell,
         )
     }
 
@@ -408,7 +423,38 @@ impl SystemRef {
     {
         self.actors
             .get(path)
-            .and_then(|any| any.value().downcast_ref::<ActorRef<A>>().cloned())
+            .and_then(|entry| {
+                entry.value().actor.downcast_ref::<ActorRef<A>>().cloned()
+            })
+            .ok_or_else(|| Error::NotFound { path: path.clone() })
+    }
+
+    /// Returns the incarnation currently occupying `path`, if any.
+    pub(crate) fn instance_at(
+        &self,
+        path: &ActorPath,
+    ) -> Option<ActorInstanceId> {
+        self.actors.get(path).map(|entry| entry.value().instance)
+    }
+
+    /// Returns the typed reference only when `instance` still owns `path`.
+    ///
+    /// Used by timers and other late deliveries to avoid resolving a reused
+    /// path to its successor.
+    pub(crate) async fn get_actor_checked<A>(
+        &self,
+        path: &ActorPath,
+        instance: ActorInstanceId,
+    ) -> Result<ActorRef<A>, Error>
+    where
+        A: Actor + Handler<A>,
+    {
+        self.actors
+            .get(path)
+            .filter(|entry| entry.value().instance == instance)
+            .and_then(|entry| {
+                entry.value().actor.downcast_ref::<ActorRef<A>>().cloned()
+            })
             .ok_or_else(|| Error::NotFound { path: path.clone() })
     }
 
@@ -418,7 +464,7 @@ impl SystemRef {
         actor: A,
         parent_info: Option<crate::parent_ref::ParentInfo>,
         span: Span,
-    ) -> Result<(ActorRef<A>, StopSender), Error>
+    ) -> Result<(ActorRef<A>, StopHandle), Error>
     where
         A: Actor + Handler<A>,
     {
@@ -440,6 +486,10 @@ impl SystemRef {
             #[cfg(feature = "prometheus")]
             self.actor_metrics(),
         )?;
+        let instance = actor_ref.instance_id();
+        let startup_timeout = runner.config().startup_timeout;
+        let stop_timeout = runner.config().stop_timeout;
+        let stop_handle = StopHandle::new(stop_sender, stop_timeout);
 
         // Atomically check+insert to avoid concurrent duplicate creations
         // for the same path.
@@ -449,42 +499,52 @@ impl SystemRef {
                 return Err(Error::Exists { path });
             }
             dashmap::Entry::Vacant(e) => {
-                e.insert(Box::new(actor_ref.clone()));
-                self.actor_types
-                    .insert(path.clone(), std::any::type_name::<A>());
+                e.insert(ActorEntry {
+                    instance,
+                    actor: Box::new(actor_ref.clone()),
+                });
+                self.actor_types.insert(
+                    path.clone(),
+                    TypeEntry {
+                        instance,
+                        name: std::any::type_name::<A>(),
+                    },
+                );
             }
         }
         self.index_actor(&path);
-        self.stop_senders.insert(path.clone(), stop_sender.clone());
+        self.stop_senders
+            .insert(path.clone(), (instance, stop_handle.clone()));
 
         if is_root {
-            let mut root_senders = self.root_senders.write().await;
+            let mut root_senders = self
+                .root_senders
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.is_shutting_down() {
                 drop(root_senders);
-                self.remove_actor(&path).await;
+                self.remove_actor(&path, instance);
                 debug!(path = %path, "Rejecting root actor creation after shutdown started");
                 return Err(Error::SystemStopped);
             }
-            root_senders.insert(
-                path.clone(),
-                StopHandle::new(stop_sender.clone(), A::stop_timeout()),
-            );
+            root_senders.insert(path.clone(), (instance, stop_handle.clone()));
         }
 
         let (sender, receiver) = oneshot::channel::<Result<(), Error>>();
 
-        let stop_sender_clone = stop_sender.clone();
         let span_clone = span.clone();
+        let init_stop = stop_handle.sender();
         let init_handle = tokio::spawn(
             async move {
                 runner
-                    .init(system, stop_sender_clone, Some(sender), span_clone)
+                    .init(system, init_stop, Some(sender), span_clone)
                     .await;
             }
             .instrument(span),
         );
+        stop_handle.set_abort(init_handle.abort_handle());
 
-        let startup_result = match A::startup_timeout() {
+        let startup_result = match startup_timeout {
             Some(timeout) => tokio::time::timeout(timeout, receiver)
                 .await
                 .map_err(|_| timeout),
@@ -494,23 +554,40 @@ impl SystemRef {
         match startup_result {
             Ok(Ok(Ok(()))) => {
                 debug!(path = %path, "Actor initialized successfully");
-                Ok((actor_ref, stop_sender))
+                Ok((actor_ref, stop_handle))
             }
             Ok(Ok(Err(err))) => {
                 error!(path = %path, error = %err, "Actor runner failed to initialize");
-                self.cleanup_failed_actor_init(&path, is_root).await;
+                self.cleanup_failed_actor_init(&path, instance).await;
                 Err(err)
             }
             Ok(Err(e)) => {
                 error!(path = %path, error = %e, "Failed to receive initialization signal");
-                self.cleanup_failed_actor_init(&path, is_root).await;
+                self.cleanup_failed_actor_init(&path, instance).await;
                 Err(Error::FunctionalCritical {
                     description: e.to_string(),
                 })
             }
             Err(timeout) => {
                 init_handle.abort();
-                self.cleanup_failed_actor_init(&path, is_root).await;
+                // Wait for the abort to drop the future (and run its cleanup
+                // guard) before allowing the path to be reused. Bound the
+                // wait: synchronous user code cannot be interrupted by
+                // `abort` and must not hang the caller forever.
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    init_handle,
+                )
+                .await
+                .is_err()
+                {
+                    warn!(
+                        path = %path,
+                        "Actor startup abort did not finish within 1s; \
+                         continuing cleanup"
+                    );
+                }
+                self.cleanup_failed_actor_init(&path, instance).await;
                 Err(Error::Timeout { duration: timeout })
             }
         }
@@ -537,40 +614,63 @@ impl SystemRef {
 
         let actor = actor_init.into_actor();
         let path = ActorPath::from("/user") / name;
-        let id = path.key();
+        let id = path.key().to_owned();
 
-        let (actor_ref, ..) = self
-            .create_actor_path::<A>(
-                path.clone(),
-                actor,
-                None,
-                A::get_span(id, None),
-            )
+        let (actor_ref, _) = self
+            .create_actor_path::<A>(path, actor, None, A::get_span(&id, None))
             .await?;
-
-        // When this root actor fully terminates on its own, remove its stop
-        // sender entry so shutdown only sees live roots.
-        let root_senders = self.root_senders.clone();
-        let watch = actor_ref.clone();
-        let watch_path = path.clone();
-        tokio::spawn(async move {
-            watch.closed().await;
-            root_senders.write().await.remove(&watch_path);
-        });
-
         Ok(actor_ref)
     }
 
-    pub(crate) async fn remove_actor(&self, path: &ActorPath) {
-        let removed = self.actors.remove(path).is_some();
-        if removed {
-            self.deindex_actor(path);
+    /// Removes the registry entry only when `instance` still owns `path`.
+    ///
+    /// Late cleanup from a terminated incarnation is a no-op once a new actor
+    /// occupies the same path.
+    pub(crate) fn remove_actor(
+        &self,
+        path: &ActorPath,
+        instance: ActorInstanceId,
+    ) {
+        let removed = match self.actors.entry(path.clone()) {
+            dashmap::Entry::Occupied(entry)
+                if entry.get().instance == instance =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        };
+        if !removed {
+            return;
         }
-        self.actor_types.remove(path);
-        self.stop_senders.remove(path);
-        // Eagerly drop names pointing at the terminated actor so a later
-        // re-registration (e.g. after restart) never collides.
-        self.names.retain(|_, registered| registered != path);
+        self.deindex_actor(path);
+        self.actor_types
+            .remove_if(path, |_, value| value.instance == instance);
+        self.stop_senders
+            .remove_if(path, |_, value| value.0 == instance);
+        self.names.retain(|_, value| {
+            !(value.path == *path && value.instance == instance)
+        });
+        // Remove entries where this incarnation was the *watcher*: a stale
+        // closure would otherwise be reused by a later incarnation at the
+        // same path and notifications would go to a dead mailbox.
+        self.watchers.retain(|_, entries| {
+            entries.retain(|entry| {
+                !(entry.watcher_path == *path
+                    && entry.watcher_instance == instance)
+            });
+            !entries.is_empty()
+        });
+        let mut roots = self
+            .root_senders
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if roots
+            .get(path)
+            .is_some_and(|(current, _)| *current == instance)
+        {
+            roots.remove(path);
+        }
     }
 
     /// Validates a registry name: same charset as path segments plus a
@@ -590,9 +690,11 @@ impl SystemRef {
     /// Registers `name` pointing at the actor's path.
     ///
     /// Names are process-global and unique: registering an already-taken
-    /// name fails with [`Error::Exists`] instead of hijacking it. Actors
-    /// that restart re-register their name (typically in `pre_start`),
-    /// which is why termination prunes stale entries automatically.
+    /// name fails with [`Error::Exists`] instead of hijacking it. Registration
+    /// is idempotent when the name already points at the same path and
+    /// incarnation, which makes `register_name` in `pre_start` safe across
+    /// supervised restarts. A stale entry for an older incarnation of the same
+    /// path is replaced.
     pub fn register_name(
         &self,
         name: impl Into<String>,
@@ -600,10 +702,25 @@ impl SystemRef {
     ) -> Result<(), Error> {
         let name = name.into();
         Self::validate_registry_name(&name)?;
+        let instance = self
+            .instance_at(&path)
+            .ok_or_else(|| Error::NotFound { path: path.clone() })?;
         match self.names.entry(name) {
-            dashmap::Entry::Occupied(_) => Err(Error::Exists { path }),
+            dashmap::Entry::Occupied(mut entry) => {
+                let same_path = entry.get().path == path;
+                let same_incarnation =
+                    same_path && entry.get().instance == instance;
+                if same_incarnation {
+                    Ok(())
+                } else if same_path {
+                    entry.insert(NameEntry { path, instance });
+                    Ok(())
+                } else {
+                    Err(Error::Exists { path })
+                }
+            }
             dashmap::Entry::Vacant(entry) => {
-                entry.insert(path);
+                entry.insert(NameEntry { path, instance });
                 Ok(())
             }
         }
@@ -641,37 +758,58 @@ impl SystemRef {
     }
 
     /// Resolves a registry name to its current path, pruning the entry
-    /// when the actor is gone.
+    /// when the actor (or that incarnation) is gone.
     pub(crate) fn resolve_name(&self, name: &str) -> Option<ActorPath> {
-        let path = self.names.get(name).map(|entry| entry.clone())?;
-        if self.actors.contains_key(&path) {
-            Some(path)
+        let entry = self.names.get(name).map(|entry| entry.clone())?;
+        let live = self
+            .actors
+            .get(&entry.path)
+            .is_some_and(|actor| actor.instance == entry.instance);
+        if live {
+            Some(entry.path)
         } else {
-            self.names.remove(name);
+            // Compare-and-remove: a concurrent re-registration with a newer
+            // incarnation survives this stale cleanup.
+            self.names.remove_if(name, |_, value| {
+                value.path == entry.path && value.instance == entry.instance
+            });
             None
         }
     }
 
-    /// Registers a watcher for the actor at `target_path`.
+    /// Registers a watcher for the actor incarnation at `target_path`.
     ///
     /// `notify` is called when the target terminates; it is responsible for
     /// delivering the notification without blocking the target's runner.
     ///
-    /// The registration is idempotent: if `watcher_path` already watches
-    /// `target`, the existing entry is kept and the new one is ignored.
+    /// Registration is idempotent per `(target incarnation, watcher
+    /// incarnation)`. A stale entry left by an older incarnation of the
+    /// watcher is replaced, never reused.
     pub(crate) async fn watch(
         &self,
         target: ActorPath,
+        target_instance: ActorInstanceId,
         watcher_path: ActorPath,
+        watcher_instance: ActorInstanceId,
         notify: Arc<dyn Fn(ActorPath) + Send + Sync>,
     ) -> Result<(), Error> {
         let mut entries = self.watchers.entry(target).or_default();
-        if entries
-            .iter()
-            .any(|entry| entry.watcher_path == watcher_path)
-        {
+        if let Some(existing) = entries.iter_mut().find(|entry| {
+            entry.watcher_path == watcher_path
+                && entry.watcher_instance == watcher_instance
+        }) {
+            if existing.target_instance == target_instance {
+                return Ok(());
+            }
+            existing.target_instance = target_instance;
+            existing.notify = notify;
             return Ok(());
         }
+        // Drop a stale entry from an older incarnation of the same watcher.
+        entries.retain(|entry| {
+            !(entry.watcher_path == watcher_path
+                && entry.target_instance == target_instance)
+        });
         if entries.len() >= self.config.max_watchers_per_actor {
             return Err(Error::InvalidConfiguration {
                 component: "ActorSystemConfig.max_watchers_per_actor"
@@ -683,43 +821,81 @@ impl SystemRef {
             });
         }
         entries.push(WatchEntry {
+            target_instance,
             watcher_path,
+            watcher_instance,
             notify,
         });
         drop(entries);
         Ok(())
     }
 
-    /// Removes all watch entries from `target` to `watcher_path`.
+    /// Removes the watch entry `(target incarnation -> watcher incarnation)`.
     ///
     /// Returns `true` when an entry was present and removed. If no such
     /// entry exists, this is a no-op returning `false`.
     pub(crate) fn unwatch(
         &self,
         target: ActorPath,
+        target_instance: ActorInstanceId,
         watcher_path: ActorPath,
+        watcher_instance: ActorInstanceId,
     ) -> bool {
+        let mut removed = false;
         if let Some(mut entries) = self.watchers.get_mut(&target) {
             let before = entries.len();
-            entries.retain(|entry| entry.watcher_path != watcher_path);
-            return entries.len() != before;
-        }
-        false
-    }
-
-    /// Notifies every watcher of `target` that it has terminated.
-    ///
-    /// The watch index for `target` is cleared atomically so each watcher is
-    /// notified at most once.
-    pub(crate) async fn notify_watchers(&self, target: &ActorPath) {
-        if let Some((_, entries)) = self.watchers.remove(target) {
-            for entry in entries {
-                (entry.notify)(target.clone());
+            entries.retain(|entry| {
+                !(entry.target_instance == target_instance
+                    && entry.watcher_path == watcher_path
+                    && entry.watcher_instance == watcher_instance)
+            });
+            removed = entries.len() != before;
+            let empty = entries.is_empty();
+            drop(entries);
+            if empty {
+                self.watchers
+                    .remove_if(&target, |_, value| value.is_empty());
             }
         }
+        removed
     }
 
-    async fn cleanup_failed_actor_init(&self, path: &ActorPath, is_root: bool) {
+    /// Notifies every watcher of this target incarnation that it terminated.
+    ///
+    /// Entries belonging to other incarnations of the same path are left
+    /// untouched, so a late notification cannot consume watchers registered
+    /// for a successor.
+    pub(crate) fn notify_watchers(
+        &self,
+        target: &ActorPath,
+        instance: ActorInstanceId,
+    ) {
+        let mut notifications = Vec::new();
+        if let Some(mut entries) = self.watchers.get_mut(target) {
+            entries.retain(|entry| {
+                if entry.target_instance == instance {
+                    notifications.push(Arc::clone(&entry.notify));
+                    false
+                } else {
+                    true
+                }
+            });
+            let empty = entries.is_empty();
+            drop(entries);
+            if empty {
+                self.watchers.remove_if(target, |_, value| value.is_empty());
+            }
+        }
+        for notify in notifications {
+            notify(target.clone());
+        }
+    }
+
+    async fn cleanup_failed_actor_init(
+        &self,
+        path: &ActorPath,
+        instance: ActorInstanceId,
+    ) {
         // Collect descendants first: children created before the failure
         // (e.g. an aborted `pre_start`) are live but parented to a dead
         // path, so stop them explicitly instead of leaking their tasks.
@@ -727,17 +903,38 @@ impl SystemRef {
         let mut descendants = Vec::new();
         while let Some(child) = stack.pop() {
             stack.extend(self.children(&child));
-            descendants.push(child);
-        }
-        self.remove_actor(path).await;
-        if is_root {
-            self.root_senders.write().await.remove(path);
-        }
-        for descendant in &descendants {
-            if let Some((_, sender)) = self.stop_senders.remove(descendant) {
-                let _ = sender.send(StopSignal::Stop(None)).await;
+            if let Some(id) = self.instance_at(&child) {
+                descendants.push((child, id));
             }
-            self.remove_actor(descendant).await;
+        }
+        self.remove_actor(path, instance);
+
+        // Signal every descendant first, then wait for all of them in
+        // parallel: waiting one by one would add up their stop timeouts.
+        let mut pending = Vec::with_capacity(descendants.len());
+        for (child, id) in descendants {
+            let handle = self.stop_senders.get(&child).and_then(|entry| {
+                (entry.value().0 == id).then(|| entry.value().1.clone())
+            });
+            if let Some(handle) = handle {
+                let _ = handle.sender().request_stop();
+                pending.push((child, id, handle));
+            } else {
+                self.remove_actor(&child, id);
+            }
+        }
+
+        let mut set = tokio::task::JoinSet::new();
+        for (child, id, handle) in pending {
+            set.spawn(async move {
+                let _ = handle.stop_and_wait().await;
+                (child, id)
+            });
+        }
+        while let Some(outcome) = set.join_next().await {
+            if let Ok((child, id)) = outcome {
+                self.remove_actor(&child, id);
+            }
         }
     }
 
@@ -751,6 +948,40 @@ impl SystemRef {
     pub fn crash_system(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.crash_token.cancel();
+    }
+
+    /// Requests a graceful stop for every live descendant of `path` when it
+    /// still belongs to `instance`.
+    ///
+    /// This is the RAII fallback for an aborted runner: the normal shutdown
+    /// pipeline did not run, so responsive children would otherwise stay
+    /// registered under a removed parent. The request is non-blocking; a
+    /// child that is stuck in synchronous user code may still need its own
+    /// timeout/abort path.
+    pub(crate) fn request_descendant_stop(
+        &self,
+        path: &ActorPath,
+        instance: ActorInstanceId,
+    ) -> Vec<StopHandle> {
+        let mut handles = Vec::new();
+        if self.instance_at(path) != Some(instance) {
+            return handles;
+        }
+        let mut stack = self.children(path);
+        while let Some(child) = stack.pop() {
+            stack.extend(self.children(&child));
+            let Some(child_instance) = self.instance_at(&child) else {
+                continue;
+            };
+            if let Some(entry) = self.stop_senders.get(&child)
+                && entry.value().0 == child_instance
+            {
+                let handle = entry.value().1.clone();
+                let _ = handle.sender().request_stop();
+                handles.push(handle);
+            }
+        }
+        handles
     }
 
     /// Returns the paths of all currently registered direct children of the actor at `path`.
@@ -781,7 +1012,7 @@ impl SystemRef {
     /// Concrete type name recorded when the actor at `path` spawned,
     /// or `None` when it already stopped.
     pub fn actor_type_of(&self, path: &ActorPath) -> Option<&'static str> {
-        self.actor_types.get(path).map(|entry| *entry.value())
+        self.actor_types.get(path).map(|entry| entry.value().name)
     }
 
     fn subtree(&self, path: &ActorPath) -> crate::tree::ActorTreeNode {
@@ -855,51 +1086,36 @@ impl SystemRef {
 
 /// Drives the actor system event loop; block on [`SystemRunner::run`] to keep the system alive until shutdown.
 pub struct SystemRunner {
-    graceful_token: CancellationToken,
-    crash_token: CancellationToken,
     /// Fires once the shutdown task has stopped all root actors and released
     /// all system resources.
     shutdown_complete: Option<oneshot::Receiver<()>>,
+    /// Reason chosen once by the shutdown task.
+    shutdown_reason: Arc<OnceLock<ShutdownReason>>,
 }
 
 impl SystemRunner {
     pub(crate) const fn new(
-        graceful_token: CancellationToken,
-        crash_token: CancellationToken,
         shutdown_complete: oneshot::Receiver<()>,
+        shutdown_reason: Arc<OnceLock<ShutdownReason>>,
     ) -> Self {
         Self {
-            graceful_token,
-            crash_token,
             shutdown_complete: Some(shutdown_complete),
+            shutdown_reason,
         }
     }
 
     /// Runs the system event loop until shutdown, returning the [`ShutdownReason`] for use as a process exit code.
     pub async fn run(&mut self) -> ShutdownReason {
         debug!("Running actor system");
-        let reason = tokio::select! {
-            _ = self.graceful_token.cancelled() => {
-                debug!("Actor system stopped gracefully");
-                ShutdownReason::Graceful
-            }
-            _ = self.crash_token.cancelled() => {
-                debug!("Actor system crashed");
-                ShutdownReason::Crash
-            }
-        };
-
-        // Do not return until the shutdown task has finished stopping all
-        // root actors. This guarantees that persistent actors (and their
-        // stores) have been dropped before the caller tears down shared
-        // resources such as the RocksDB database manager.
         if let Some(rx) = self.shutdown_complete.take() {
             let _ = rx.await;
         }
-        reason
+        self.shutdown_reason
+            .get()
+            .cloned()
+            .unwrap_or(ShutdownReason::Graceful)
     }
 }
-
 #[cfg(test)]
 mod tests {
 
@@ -955,6 +1171,31 @@ mod tests {
         });
         let reason = runner.run().await;
         assert_eq!(reason, ShutdownReason::Crash);
+    }
+
+    #[test(tokio::test)]
+    async fn test_shutdown_reason_shared_when_both_tokens_cancelled() {
+        let graceful = CancellationToken::new();
+        let crash = CancellationToken::new();
+        let (system, mut runner) =
+            ActorSystem::create(graceful.clone(), crash.clone());
+        let mut events = system.subscribe_system_events();
+
+        graceful.cancel();
+        crash.cancel();
+
+        let reason = runner.run().await;
+        assert_eq!(
+            reason,
+            ShutdownReason::Crash,
+            "simultaneous cancellation must use the documented crash priority"
+        );
+        match events.recv().await {
+            Ok(SystemEvent::StopSystem(event_reason)) => {
+                assert_eq!(event_reason, reason);
+            }
+            other => panic!("expected StopSystem event, got {other:?}"),
+        }
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]

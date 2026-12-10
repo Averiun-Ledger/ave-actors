@@ -265,8 +265,7 @@ where
         sender: ActorPath,
         message: A::Message,
     ) -> Result<(), Error> {
-        self.tell_inner(sender, message, MessageMetadata::root())
-            .await
+        self.tell_inner(sender, message, None).await
     }
 
     /// Like [`tell`](Self::tell), but continues the `correlation_id`
@@ -277,31 +276,51 @@ where
         message: A::Message,
         correlation_id: u64,
     ) -> Result<(), Error> {
-        self.tell_inner(
-            sender,
-            message,
-            MessageMetadata::correlated(correlation_id),
-        )
-        .await
+        self.tell_inner(sender, message, Some(correlation_id)).await
     }
 
     async fn tell_inner(
         &self,
         sender: ActorPath,
         message: A::Message,
-        metadata: MessageMetadata,
+        correlation_id: Option<u64>,
     ) -> Result<(), Error> {
+        let metadata = || match correlation_id {
+            Some(id) => MessageMetadata::correlated(id),
+            None => MessageMetadata::root(),
+        };
         match self.strategy {
-            OverflowStrategy::Backpressure => self
-                .sender
-                .send(Envelope::tell(message, sender, metadata))
-                .await
-                .map_err(|_| Error::ActorStopped),
+            OverflowStrategy::Backpressure => {
+                // Reserve capacity first: the timestamp must mark the real
+                // enqueue, not the time spent waiting behind backpressure.
+                let permit = match self.sender.reserve().await {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        #[cfg(feature = "prometheus")]
+                        if let Some(m) = &self.metrics {
+                            m.inc_mailbox_dropped(
+                                Arc::clone(&self.scope),
+                                Arc::clone(&self.actor_type),
+                                "closed",
+                            );
+                            if A::detailed_metrics() {
+                                m.inc_mailbox_dropped_detailed(
+                                    &self.path, "closed",
+                                );
+                            }
+                        }
+                        return Err(Error::ActorStopped);
+                    }
+                };
+                permit.send(Envelope::tell(message, sender, metadata()));
+                Ok(())
+            }
             OverflowStrategy::DropNewest => {
-                match self
-                    .sender
-                    .try_send(Envelope::tell(message, sender, metadata))
-                {
+                match self.sender.try_send(Envelope::tell(
+                    message,
+                    sender,
+                    metadata(),
+                )) {
                     Ok(()) => Ok(()),
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         #[cfg(feature = "prometheus")]
@@ -343,10 +362,11 @@ where
                 }
             }
             OverflowStrategy::Fail => {
-                match self
-                    .sender
-                    .try_send(Envelope::tell(message, sender, metadata))
-                {
+                match self.sender.try_send(Envelope::tell(
+                    message,
+                    sender,
+                    metadata(),
+                )) {
                     Ok(()) => Ok(()),
                     Err(mpsc::error::TrySendError::Full(_)) => {
                         #[cfg(feature = "prometheus")]
@@ -389,8 +409,8 @@ where
         sender: ActorPath,
         message: A::Message,
     ) -> Result<A::Response, Error> {
-        self.ask_inner(sender, message, MessageMetadata::root())
-            .await
+        let receiver = self.enqueue_ask(sender, message, None).await?;
+        receiver.await.map_err(|_| Error::ActorStopped)?
     }
 
     /// Like [`ask`](Self::ask), but continues the `correlation_id`
@@ -401,59 +421,65 @@ where
         message: A::Message,
         correlation_id: u64,
     ) -> Result<A::Response, Error> {
-        self.ask_inner(
-            sender,
-            message,
-            MessageMetadata::correlated(correlation_id),
-        )
-        .await
+        let receiver = self
+            .enqueue_ask(sender, message, Some(correlation_id))
+            .await?;
+        receiver.await.map_err(|_| Error::ActorStopped)?
     }
 
-    async fn ask_inner(
+    /// Enqueues an ask and returns the response receiver without waiting.
+    ///
+    /// This splits enqueue from response so broadcast callers can complete
+    /// every enqueue first and only then race the responses. Dropping a
+    /// receiver never cancels the enqueued work.
+    pub(crate) async fn enqueue_ask(
         &self,
         sender: ActorPath,
         message: A::Message,
-        metadata: MessageMetadata,
-    ) -> Result<A::Response, Error> {
+        correlation_id: Option<u64>,
+    ) -> Result<oneshot::Receiver<Result<A::Response, Error>>, Error> {
         // Ask requires a response, so `DropNewest` cannot silently discard the
         // message. Use backpressure for asks under `DropNewest`; only `Fail`
         // returns `MailboxFull` immediately.
         let (response_sender, response_receiver) = oneshot::channel();
+        let metadata = || match correlation_id {
+            Some(id) => MessageMetadata::correlated(id),
+            None => MessageMetadata::root(),
+        };
         match self.strategy {
             OverflowStrategy::Backpressure | OverflowStrategy::DropNewest => {
-                if self
-                    .sender
-                    .send(Envelope::ask(
-                        message,
-                        sender,
-                        response_sender,
-                        metadata,
-                    ))
-                    .await
-                    .is_err()
-                {
-                    #[cfg(feature = "prometheus")]
-                    if let Some(m) = &self.metrics {
-                        m.inc_mailbox_dropped(
-                            Arc::clone(&self.scope),
-                            Arc::clone(&self.actor_type),
-                            "closed",
-                        );
-                        if A::detailed_metrics() {
-                            m.inc_mailbox_dropped_detailed(
-                                &self.path, "closed",
+                let permit = match self.sender.reserve().await {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        #[cfg(feature = "prometheus")]
+                        if let Some(m) = &self.metrics {
+                            m.inc_mailbox_dropped(
+                                Arc::clone(&self.scope),
+                                Arc::clone(&self.actor_type),
+                                "closed",
                             );
+                            if A::detailed_metrics() {
+                                m.inc_mailbox_dropped_detailed(
+                                    &self.path, "closed",
+                                );
+                            }
                         }
+                        return Err(Error::ActorStopped);
                     }
-                    return Err(Error::ActorStopped);
-                }
+                };
+                permit.send(Envelope::ask(
+                    message,
+                    sender,
+                    response_sender,
+                    metadata(),
+                ));
             }
             OverflowStrategy::Fail => {
                 match self.sender.try_send(Envelope::ask(
                     message,
                     sender,
                     response_sender,
-                    metadata,
+                    metadata(),
                 )) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
@@ -488,17 +514,7 @@ where
                 }
             }
         }
-        response_receiver.await.map_err(|_| Error::ActorStopped)?
-    }
-
-    /// Waits for the sender to be closed.
-    pub async fn close(&self) {
-        self.sender.closed().await;
-    }
-
-    /// Checks if the sender is closed.
-    pub fn is_closed(&self) -> bool {
-        self.sender.is_closed()
+        Ok(response_receiver)
     }
 }
 

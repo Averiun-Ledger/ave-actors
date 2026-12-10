@@ -300,12 +300,17 @@ impl Handler<Self> for PrefixActor {
 struct FailingManager {
     fail_create: bool,
     fail_operations: bool,
+    fence: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
 struct FailingCollection {
     name: String,
     fail_operations: bool,
+    is_state: bool,
+    /// Allows the coverage-0 baseline write before the injector kicks in.
+    baseline_writes: std::sync::atomic::AtomicUsize,
     data: BTreeMap<String, Vec<u8>>,
+    fence: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
 impl Collection for FailingCollection {
@@ -393,13 +398,42 @@ impl State for FailingCollection {
     }
 
     fn get(&self) -> Result<Vec<u8>, StoreError> {
+        if self.name.ends_with("_fence") {
+            return self.fence.lock().unwrap().clone().ok_or_else(|| {
+                StoreError::EntryNotFound {
+                    key: self.name.clone(),
+                }
+            });
+        }
         Err(StoreError::EntryNotFound {
             key: "Not found".to_string(),
         })
     }
 
     fn put(&mut self, data: &[u8]) -> Result<(), StoreError> {
+        if self.name.ends_with("_fence") {
+            *self.fence.lock().unwrap() = Some(data.to_vec());
+            return Ok(());
+        }
         if self.fail_operations {
+            let remaining = self
+                .baseline_writes
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if self.is_state
+                && remaining > 0
+                && self
+                    .baseline_writes
+                    .compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                self.data.insert("state".to_string(), data.to_vec());
+                return Ok(());
+            }
             Err(StoreError::Store {
                 operation: StoreOperation::Snapshot,
                 reason: "Intentional failure".to_string(),
@@ -458,7 +492,10 @@ impl DbManager<FailingCollection, FailingCollection> for FailingManager {
             Ok(FailingCollection {
                 name: name.to_string(),
                 fail_operations: self.fail_operations,
+                is_state: false,
+                baseline_writes: std::sync::atomic::AtomicUsize::new(0),
                 data: BTreeMap::new(),
+                fence: Arc::clone(&self.fence),
             })
         }
     }
@@ -483,7 +520,12 @@ impl DbManager<FailingCollection, FailingCollection> for FailingManager {
             Ok(FailingCollection {
                 name: name.to_string(),
                 fail_operations: self.fail_operations,
+                is_state: true,
+                baseline_writes: std::sync::atomic::AtomicUsize::new(
+                    usize::from(self.fail_operations),
+                ),
                 data: BTreeMap::new(),
+                fence: Arc::clone(&self.fence),
             })
         }
     }
@@ -665,6 +707,7 @@ async fn test_store_error_scenarios() {
     let failing_manager = FailingManager {
         fail_create: true,
         fail_operations: false,
+        ..FailingManager::default()
     };
 
     let store_result = store_new!(
@@ -681,6 +724,7 @@ async fn test_store_error_scenarios() {
     let failing_manager = FailingManager {
         fail_create: false,
         fail_operations: true,
+        ..FailingManager::default()
     };
 
     let store = store_new!(
@@ -774,6 +818,17 @@ async fn test_store_commands_coverage() {
     match result {
         StoreResponse::Events(events) => assert!(events.is_empty()),
         _ => panic!("Expected empty Events for empty store"),
+    }
+    let result = store_ref
+        .ask(StoreCommand::LastEventsFrom(u64::MAX))
+        .await
+        .unwrap();
+    match result {
+        StoreResponse::Events(events) => assert!(
+            events.is_empty(),
+            "u64::MAX on an empty store must be empty, not a range error"
+        ),
+        _ => panic!("Expected empty Events for u64::MAX on empty store"),
     }
 
     // Add some events first

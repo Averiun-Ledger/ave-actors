@@ -2,7 +2,6 @@
 //!
 //! This module provides a helper actor that re-sends the same message according
 //! to a retry schedule.
-//!
 
 use crate::{
     Actor, ActorContext, ActorPath, Error, Handler, Message,
@@ -12,15 +11,33 @@ use crate::{
 
 use async_trait::async_trait;
 
-use std::{fmt::Debug, marker::PhantomData};
-use tracing::{debug, error, info_span};
+use std::{
+    fmt::Debug,
+    marker::PhantomData,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tracing::{debug, error, info_span, warn};
+
+/// Maximum time the completion notifier waits for the parent to process the
+/// completion message.
+const COMPLETION_ACK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Maximum time one retry attempt waits for the target to answer. Without a
+/// bound, a target stuck in its handler would also block `End` and stop
+/// handling, because the retry actor is awaiting the response.
+const TARGET_ACK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
 
 #[async_trait]
 trait CompletionNotifier<T>: Send + Sync
 where
     T: Actor + Handler<T> + Clone + NotPersistentActor,
 {
-    async fn notify(&self, ctx: &ActorContext<RetryActor<T>>);
+    async fn notify(
+        &self,
+        ctx: &ActorContext<RetryActor<T>>,
+    ) -> Result<(), Error>;
 }
 
 struct ParentMessageNotifier<T, P>
@@ -38,27 +55,38 @@ where
     T: Actor + Handler<T> + Clone + NotPersistentActor,
     P: Actor + Handler<P>,
 {
-    async fn notify(&self, ctx: &ActorContext<RetryActor<T>>) {
-        if let Ok(parent) = ctx.get_parent::<P>().await {
-            let _ = parent.tell(self.message.clone()).await;
-        } else {
-            tracing::warn!(
-                "RetryActor completion notifier has no parent; notification \
-                 dropped"
-            );
-        }
+    async fn notify(
+        &self,
+        ctx: &ActorContext<RetryActor<T>>,
+    ) -> Result<(), Error> {
+        let parent = ctx.get_parent::<P>().await?;
+        // An `ask` is a real acknowledgement: the parent has processed the
+        // completion message before the retry cycle reports itself done.
+        // `tell` only enqueues, so a full `DropNewest` mailbox could lose it.
+        tokio::time::timeout(
+            COMPLETION_ACK_TIMEOUT,
+            parent.ask(self.message.clone()),
+        )
+        .await
+        .map_err(|_| Error::Timeout {
+            duration: COMPLETION_ACK_TIMEOUT,
+        })?
+        .map(|_| ())
     }
 }
 
 /// Retry actor.
 ///
 /// `RetryActor` re-sends the same message to a managed child actor according to
-/// the configured schedule. A successful `tell()` does not end the sequence by
-/// itself; retries continue until:
+/// the configured schedule. Delivery uses `ask_timeout`, so a successful
+/// attempt means the target processed the message, not merely that it was
+/// enqueued; a target that does not answer within the bound ends the cycle
+/// instead of blocking the retry actor forever.
 ///
-/// - `RetryMessage::End` is received
-/// - `max_retries` is reached
-/// - the target child can no longer accept messages
+/// A handler error counts as a failed attempt and consumes the retry budget,
+/// except for transport-level errors (`ActorStopped`, `Send`, `MailboxFull`,
+/// `Timeout`), which end the cycle immediately because the target is gone or
+/// unreachable.
 ///
 /// The retry cycle can only be started once with [`RetryMessage::Retry`]. Any
 /// later `Retry` messages are ignored.
@@ -80,13 +108,11 @@ where
     retries: usize,
     started: bool,
     is_end: bool,
-    completion_pending: bool,
-    finish_started: bool,
     on_finished: Option<Box<dyn CompletionNotifier<T>>>,
     /// Timer key for the next scheduled retry attempt.
     pending_retry: Option<crate::TimerKey>,
-    /// Timer key for the scheduled completion (stop) marker.
-    completion_timer: Option<crate::TimerKey>,
+    /// Token authenticating internal `Continue`/`Complete` messages.
+    cycle_token: u64,
 }
 
 impl<T> RetryActor<T>
@@ -106,11 +132,9 @@ where
             retries: 0,
             started: false,
             is_end: false,
-            completion_pending: false,
-            finish_started: false,
             on_finished: None,
             pending_retry: None,
-            completion_timer: None,
+            cycle_token: 0,
         }
     }
 
@@ -136,50 +160,63 @@ where
             retries: 0,
             started: false,
             is_end: false,
-            completion_pending: false,
-            finish_started: false,
             on_finished: Some(Box::new(ParentMessageNotifier::<T, P> {
                 message: completion_message,
                 _phantom: PhantomData,
             })),
             pending_retry: None,
-            completion_timer: None,
+            cycle_token: 0,
         }
+    }
+
+    fn next_cycle_token() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
     async fn finish_retry_cycle(
         &mut self,
         ctx: &ActorContext<Self>,
     ) -> Result<(), Error> {
+        if self.is_end {
+            return Ok(());
+        }
         self.is_end = true;
         if let Some(key) = self.pending_retry.take() {
             ctx.cancel_timer(key);
         }
-        if !self.finish_started {
-            self.finish_started = true;
-        } else {
-            ctx.stop(None).await;
-            return Ok(());
+
+        if let Some(notifier) = self.on_finished.as_ref()
+            && let Err(err) = notifier.notify(ctx).await
+        {
+            error!(
+                error = %err,
+                "RetryActor completion notification failed"
+            );
         }
 
-        if let Some(notifier) = self.on_finished.as_ref() {
-            notifier.notify(ctx).await;
-        }
-
-        self.schedule_completion(ctx).await?;
+        // The final attempt has been processed (ask) and the completion
+        // message acknowledged; stop immediately instead of waiting for an
+        // extra backoff or a 1 ms completion timer.
+        ctx.stop(None).await;
         Ok(())
     }
 
-    async fn schedule_completion(
+    async fn schedule_continue(
         &mut self,
         ctx: &ActorContext<Self>,
     ) -> Result<(), Error> {
-        self.completion_pending = true;
-        let key = ctx.schedule_once(
-            std::time::Duration::from_millis(1),
-            RetryMessage::Complete,
-        )?;
-        self.completion_timer = Some(key);
+        let message = RetryMessage::ContinueCycle(self.cycle_token);
+        match self.retry_strategy.next_backoff() {
+            Some(duration) => {
+                let key = ctx.schedule_once(duration, message)?;
+                self.pending_retry = Some(key);
+            }
+            None => {
+                let actor = ctx.reference().await?;
+                actor.tell(message).await?;
+            }
+        }
         Ok(())
     }
 
@@ -191,20 +228,15 @@ where
             return Ok(());
         }
 
-        self.retries += 1;
-        if self.retries > self.retry_strategy.max_retries() {
+        let max_retries = self.retry_strategy.max_retries();
+        if self.retries >= max_retries {
             self.finish_retry_cycle(ctx).await?;
             return Ok(());
         }
 
-        debug!(
-            retry = self.retries,
-            max_retries = self.retry_strategy.max_retries(),
-            "Executing retry"
-        );
+        self.retries += 1;
+        debug!(retry = self.retries, max_retries, "Executing retry");
 
-        // Re-send to the managed target child. Successful delivery does not stop
-        // the schedule; only explicit End, max retries or target unavailability do.
         let child = match ctx.get_child::<T>("target").await {
             Ok(child) => child,
             Err(err) => {
@@ -214,38 +246,56 @@ where
             }
         };
 
-        if let Err(err) = child.tell(self.message.clone()).await {
-            error!(error = %err, "Failed to send retry message to target");
-            self.finish_retry_cycle(ctx).await?;
-            return Ok(());
-        }
-
-        match self.retry_strategy.next_backoff() {
-            Some(duration) => {
-                let key =
-                    ctx.schedule_once(duration, RetryMessage::Continue)?;
-                self.pending_retry = Some(key);
+        let result = child
+            .ask_timeout(self.message.clone(), TARGET_ACK_TIMEOUT)
+            .await;
+        match result {
+            Ok(_) => {
+                if self.retries >= max_retries {
+                    self.finish_retry_cycle(ctx).await?;
+                } else {
+                    self.schedule_continue(ctx).await?;
+                }
             }
-            None => {
-                let actor = ctx.reference().await?;
-                actor.tell(RetryMessage::Continue).await?;
+            Err(
+                err @ (Error::ActorStopped
+                | Error::Send { .. }
+                | Error::MailboxFull
+                | Error::Timeout { .. }),
+            ) => {
+                error!(
+                    error = %err,
+                    "Retry target is no longer reachable; ending cycle"
+                );
+                self.finish_retry_cycle(ctx).await?;
+            }
+            Err(err) => {
+                error!(error = %err, "Retry attempt failed");
+                if self.retries >= max_retries {
+                    self.finish_retry_cycle(ctx).await?;
+                } else {
+                    self.schedule_continue(ctx).await?;
+                }
             }
         }
-
         Ok(())
     }
 }
+
 #[derive(Debug, Clone)]
 pub enum RetryMessage {
     /// Starts the retry cycle. Later `Retry` messages are ignored.
     Retry,
-    /// Internal scheduled retry attempt after the cycle has already started.
+    /// Legacy public control message. Ignored: it carries no cycle token, so
+    /// external senders cannot advance an internal schedule.
     Continue,
     /// Explicitly finishes the retry cycle.
     End,
-    /// Internal completion marker used to stop after the final target delivery
-    /// had a chance to run.
+    /// Legacy public completion marker. Ignored; completion is now immediate.
     Complete,
+    /// Internal scheduled retry attempt for the cycle identified by the
+    /// token.
+    ContinueCycle(u64),
 }
 
 impl Message for RetryMessage {}
@@ -289,9 +339,6 @@ where
         if let Some(key) = self.pending_retry.take() {
             ctx.cancel_timer(key);
         }
-        if let Some(key) = self.completion_timer.take() {
-            ctx.cancel_timer(key);
-        }
         Ok(())
     }
 }
@@ -329,20 +376,36 @@ where
                         return Err(e);
                     }
                     self.started = true;
+                    self.cycle_token = Self::next_cycle_token();
                     self.handle_retry_attempt(ctx).await?;
                 }
             }
-            RetryMessage::Continue => {
-                self.handle_retry_attempt(ctx).await?;
+            RetryMessage::ContinueCycle(token) => {
+                if self.started && !self.is_end && token == self.cycle_token {
+                    self.pending_retry = None;
+                    self.handle_retry_attempt(ctx).await?;
+                } else {
+                    debug!(
+                        token,
+                        cycle_token = self.cycle_token,
+                        "Ignoring stale or external retry continuation"
+                    );
+                }
             }
             RetryMessage::End => {
                 self.finish_retry_cycle(ctx).await?;
             }
+            RetryMessage::Continue => {
+                warn!(
+                    "Ignoring legacy RetryMessage::Continue: internal \
+                     continuations require a cycle token"
+                );
+            }
             RetryMessage::Complete => {
-                if self.completion_pending {
-                    self.completion_pending = false;
-                    ctx.stop(None).await;
-                }
+                warn!(
+                    "Ignoring legacy RetryMessage::Complete: completion is \
+                     immediate after the final acknowledged delivery"
+                );
             }
         }
         Ok(())
@@ -905,6 +968,109 @@ mod tests {
             "expected InvalidConfiguration, got {:?}",
             result.as_ref().err()
         );
+        system.stop_system();
+    }
+
+    #[derive(Clone)]
+    struct BlockingTarget {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        deliveries: Arc<AtomicUsize>,
+    }
+
+    impl NotPersistentActor for BlockingTarget {}
+
+    #[derive(Debug, Clone)]
+    struct BlockMessage;
+
+    impl Message for BlockMessage {}
+
+    #[async_trait]
+    impl Actor for BlockingTarget {
+        type Message = BlockMessage;
+        type Response = ();
+        type Event = ();
+        type SinkEvent = ();
+        type ChildError = Error;
+        type ChildFault = Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            info_span!("BlockingTarget", id = %id)
+        }
+    }
+
+    #[async_trait]
+    impl Handler<Self> for BlockingTarget {
+        async fn handle_message(
+            &mut self,
+            _sender: ActorPath,
+            _msg: BlockMessage,
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.deliveries.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test(tokio::test)]
+    async fn test_completion_waits_for_final_processing_without_extra_backoff()
+    {
+        let (system, mut runner) = ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        tokio::spawn(async move {
+            runner.run().await;
+        });
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let retry_actor = RetryActor::new(
+            BlockingTarget {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                deliveries: Arc::clone(&deliveries),
+            },
+            BlockMessage,
+            // A one-hour interval with max_retries = 1: completion must not
+            // wait for another backoff after the final attempt.
+            Strategy::Interval(IntervalStrategy::new(
+                1,
+                Duration::from_secs(3600),
+            )),
+        );
+        let retry_ref: ActorRef<RetryActor<BlockingTarget>> = system
+            .create_root_actor("retry_blocking", retry_actor)
+            .await
+            .unwrap();
+
+        retry_ref.tell(RetryMessage::Retry).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("target must receive the attempt");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !retry_ref.is_closed(),
+            "completion must wait until the target processed the message"
+        );
+        assert_eq!(deliveries.load(Ordering::SeqCst), 0);
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), retry_ref.closed())
+            .await
+            .expect(
+                "completion must not wait for a backoff after the last \
+                 attempt",
+            );
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+
         system.stop_system();
     }
 }

@@ -210,7 +210,7 @@ async fn test_snapshot_created_when_events_pending() {
         assert_eq!(count, 2);
     }
 
-    drop(store_ref);
+    store_ref.abort().await;
 
     let store2 = store_new!(
         TestActor,
@@ -252,7 +252,7 @@ async fn test_snapshot_created_when_events_pending() {
             .unwrap();
     }
 
-    drop(store_ref2);
+    store_ref2.abort().await;
 
     let store3 = store_new!(
         TestActor,

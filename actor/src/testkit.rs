@@ -23,11 +23,12 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::info_span;
 
 use crate::actor::validate_timeout;
@@ -470,5 +471,24 @@ mod tests {
         probe.notify(Arc::new(Ping(7))).await.unwrap();
         let got = probe.expect_msg(Duration::from_secs(2)).await.unwrap();
         assert_eq!(got, Ping(7));
+    }
+
+    #[test(tokio::test(start_paused = true))]
+    async fn probe_timeout_uses_the_tokio_clock() {
+        let probe = TestProbe::<Ping>::new();
+        let err = probe
+            .expect_msg(Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }));
+    }
+
+    #[test(tokio::test(start_paused = true))]
+    async fn probe_silence_uses_the_tokio_clock() {
+        let probe = TestProbe::<Ping>::new();
+        probe
+            .expect_no_msg(Duration::from_millis(100))
+            .await
+            .expect("virtual silence is success");
     }
 }

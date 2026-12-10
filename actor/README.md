@@ -49,14 +49,14 @@ tracing = "0.1"
 | `ActorRef::register_sink` | `name, max_concurrent` | `Result<Sink<SinkEvent>, Error>` | Registers a named sink from external code |
 | `ActorRef::remove_sink` | `&str` | `Option<Sink<SinkEvent>>` | Removes a previously registered sink |
 | `ActorContext::publish_to` | `&str` + `SinkEvent` | `()` | Publishes an event to a specific sink (fire-and-forget) |
-| `ActorContext::publish_all` | `SinkEvent` | `Result<(), Error>` | Publishes an event to all registered sinks |
+| `ActorContext::publish_all` | `SinkEvent` | `()` | Publishes an event to all registered sinks |
 | `ActorContext::publish_filtered` | `Fn(&str) -> bool` + `SinkEvent` | `()` | Publishes to sinks whose name matches a predicate (fire-and-forget) |
 
 ---
 
 ## Quick start
 
-```rust,ignore
+```rust,no_run
 use ave_actors_actor::{Actor, ActorContext, ActorPath, ActorRef, Handler, Message, Response, Event};
 use ave_actors_actor::{ActorSystem, NotPersistentActor};
 use async_trait::async_trait;
@@ -83,7 +83,10 @@ impl NotPersistentActor for MyActor {}
 impl Actor for MyActor {
     type Message = Ping;
     type Event   = ();
+    type SinkEvent = ();
     type Response = Pong;
+    type ChildError = ave_actors_actor::Error;
+    type ChildFault = ave_actors_actor::Error;
 
     fn get_span(id: &str, _parent: Option<tracing::Span>) -> tracing::Span {
         tracing::info_span!("MyActor", id)
@@ -201,7 +204,7 @@ sink.add_entry(
 // Publishing from inside the actor (sinks are the event mechanism):
 ctx.publish_to("analytics", MyEvent::SomethingHappened);
 ctx.publish_all(MyEvent::SomethingHappened);
-ctx.publish_filtered(|name| name.starts_with("audit"), MyEvent::SomethingHappened);
+ctx.publish_filtered(|name| name.starts_with("ops"), MyEvent::SomethingHappened);
 ```
 
 `Subscriber<E>` is a trait with a single async `notify(&self, event: Arc<E>) -> Result<(), Error>`

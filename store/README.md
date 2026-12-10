@@ -52,7 +52,7 @@ tracing = "0.1"
 
 ## Quick start
 
-```rust,ignore
+```rust,no_run
 use std::sync::Arc;
 
 use ave_actors_actor::{
@@ -101,7 +101,10 @@ struct Counter { state: Arc<CounterState> }
 impl Actor for Counter {
     type Message  = CounterMsg;
     type Event    = CounterEvent;
+    type SinkEvent = ();
     type Response = CounterResp;
+    type ChildError = ActorError;
+    type ChildFault = ActorError;
 
     fn get_span(id: &str, _parent: Option<tracing::Span>) -> tracing::Span {
         info_span!("Counter", id)
@@ -255,7 +258,7 @@ re-adopts the prefix normally, so rolling restarts keep working.
 
 ## Encryption
 
-Pass an [`EncryptedKey`] to `start_store` to encrypt all events and snapshots at rest using XChaCha20-Poly1305:
+Pass an `EncryptedKey` to `start_store` to encrypt all events and snapshots at rest using XChaCha20-Poly1305:
 
 ```rust,ignore
 use ave_actors_actor::EncryptedKey;

@@ -16,11 +16,15 @@ use prometheus_client::metrics::counter::Counter;
 
 use async_trait::async_trait;
 use std::{
-    sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{error, warn};
 
 /// Default number of subscribers notified concurrently by a [`Sink`].
@@ -40,6 +44,10 @@ const MAX_RETRY_ATTEMPTS: u32 = 100;
 
 /// Maximum backoff duration allowed in a [`RetryPolicy::AtMost`].
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(3600);
+
+const SINK_OPEN: u8 = 0;
+const SINK_CLOSING: u8 = 1;
+const SINK_CLOSED: u8 = 2;
 
 /// Retry policy applied when a subscriber returns an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,8 +122,7 @@ pub struct SinkEntry<E: Event> {
     pub id: String,
     subscriber: Arc<dyn Subscriber<E>>,
     filter: Arc<dyn Fn(&E) -> bool + Send + Sync>,
-    /// Retry policy for this subscriber.
-    pub retry: RetryPolicy,
+    retry: RetryPolicy,
 }
 
 impl<E: Event> std::fmt::Debug for SinkEntry<E> {
@@ -151,6 +158,11 @@ impl<E: Event> SinkEntry<E> {
 
     /// Set a filter so the subscriber only receives events for which
     /// `f` returns `true`.
+    ///
+    /// The filter runs synchronously on the sink dispatcher task. Keep it
+    /// fast and non-blocking: a slow or blocking filter delays fanout for
+    /// every subscriber, and aborting a task cannot interrupt synchronous
+    /// code. Use a subscriber (which runs on its own pump) for slow work.
     pub fn filter(
         mut self,
         f: impl Fn(&E) -> bool + Send + Sync + 'static,
@@ -170,32 +182,125 @@ impl<E: Event> SinkEntry<E> {
         self.retry = policy;
         Ok(self)
     }
+
+    /// Returns the retry policy currently attached to this entry.
+    pub const fn retry_policy(&self) -> RetryPolicy {
+        self.retry
+    }
+}
+
+/// Prometheus counters cloned into each pump.
+#[cfg(feature = "prometheus")]
+#[derive(Clone, Default)]
+struct SinkCounters {
+    dropped_full: Option<Counter>,
+    dropped_closed: Option<Counter>,
+    delivery_failure: Option<Counter>,
+    dropped_full_detail: Option<Counter>,
+    dropped_closed_detail: Option<Counter>,
+    delivery_failure_detail: Option<Counter>,
+}
+
+#[cfg(feature = "prometheus")]
+impl SinkCounters {
+    fn inc_dropped_full(&self) {
+        if let Some(c) = &self.dropped_full {
+            c.inc();
+        }
+        if let Some(c) = &self.dropped_full_detail {
+            c.inc();
+        }
+    }
+
+    fn inc_dropped_closed(&self) {
+        if let Some(c) = &self.dropped_closed {
+            c.inc();
+        }
+        if let Some(c) = &self.dropped_closed_detail {
+            c.inc();
+        }
+    }
+
+    fn inc_delivery_failure(&self) {
+        if let Some(c) = &self.delivery_failure {
+            c.inc();
+        }
+        if let Some(c) = &self.delivery_failure_detail {
+            c.inc();
+        }
+    }
+}
+
+#[cfg(not(feature = "prometheus"))]
+#[derive(Clone, Default)]
+struct SinkCounters;
+
+#[cfg(not(feature = "prometheus"))]
+impl SinkCounters {
+    const fn inc_dropped_full(&self) {}
+    const fn inc_dropped_closed(&self) {}
+    const fn inc_delivery_failure(&self) {}
+}
+
+/// Small context owned by a delivery pump.
+///
+/// Deliberately does **not** keep an `Arc<SinkInner>`: a pump blocked in a
+/// subscriber, a semaphore wait or a retry backoff must not keep a dropped
+/// sink (and all its other pumps) alive.
+#[derive(Clone)]
+struct PumpContext {
+    name: Arc<str>,
+    semaphore: Arc<RwLock<Arc<Semaphore>>>,
+    counters: SinkCounters,
+}
+
+impl PumpContext {
+    /// Acquires one permit from the current semaphore.
+    ///
+    /// `set_max_concurrent` closes the previous semaphore; waiters observe
+    /// `AcquireError`, re-read the current one and retry without dropping the
+    /// event they are delivering.
+    async fn acquire(&self) -> tokio::sync::OwnedSemaphorePermit {
+        loop {
+            let semaphore = self
+                .semaphore
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            match semaphore.acquire_owned().await {
+                Ok(permit) => return permit,
+                Err(_) => {
+                    // The limit was replaced; retry against the new one.
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+
+    fn inc_delivery_failure(&self) {
+        self.counters.inc_delivery_failure();
+    }
 }
 
 struct SinkInner<E: Event> {
-    name: String,
-    #[cfg(feature = "prometheus")]
-    dropped_full_counter: Option<Counter>,
-    #[cfg(feature = "prometheus")]
-    dropped_closed_counter: Option<Counter>,
-    #[cfg(feature = "prometheus")]
-    delivery_failure_counter: Option<Counter>,
-    #[cfg(feature = "prometheus")]
-    dropped_full_detail: Option<Counter>,
-    #[cfg(feature = "prometheus")]
-    dropped_closed_detail: Option<Counter>,
-    #[cfg(feature = "prometheus")]
-    delivery_failure_detail: Option<Counter>,
+    name: Arc<str>,
+    counters: SinkCounters,
     entries: RwLock<Vec<ActiveSub<E>>>,
     /// Shared cap on concurrent subscriber deliveries. Swapped wholesale
-    /// by `set_max_concurrent` so in-flight deliveries keep their permit.
-    semaphore: RwLock<Arc<Semaphore>>,
+    /// by `set_max_concurrent`; the old semaphore is closed so waiters
+    /// re-read the new one.
+    semaphore: Arc<RwLock<Arc<Semaphore>>>,
     /// Per-channel buffer capacity: the dispatcher channel plus one queue
     /// per subscriber pump. Queues hold `Arc<E>` (8 bytes each), so the
     /// per-subscriber memory overhead is ~`capacity` pointers.
     buffer_capacity: usize,
     sender: Mutex<Option<tokio::sync::mpsc::Sender<Arc<E>>>>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    state: AtomicU8,
+    /// Serializes `add` against the Open -> Closing transition.
+    lifecycle: Mutex<()>,
+    closed: tokio::sync::Notify,
+    clean: AtomicBool,
 }
 
 /// A subscriber entry with its dedicated delivery pump.
@@ -210,114 +315,140 @@ struct ActiveSub<E: Event> {
     handle: JoinHandle<()>,
 }
 
-impl<E: Event> SinkInner<E> {
-    #[cfg(feature = "prometheus")]
-    fn inc_dropped_full(&self) {
-        if let Some(c) = &self.dropped_full_counter {
-            c.inc();
+/// Marks a cancelled/panicked shutdown as closed and wakes waiters.
+struct ShutdownGuard<E: Event> {
+    inner: Arc<SinkInner<E>>,
+    completed: bool,
+}
+
+impl<E: Event> Drop for ShutdownGuard<E> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
         }
-        if let Some(c) = &self.dropped_full_detail {
-            c.inc();
+        self.inner.clean.store(false, Ordering::SeqCst);
+        self.inner.state.store(SINK_CLOSED, Ordering::SeqCst);
+        self.inner.closed.notify_waiters();
+    }
+}
+
+/// Delivers one event to one subscriber, applying its retry policy.
+///
+/// The concurrency permit is held only around each actual `notify` call;
+/// backoff sleeps run without it so a failing subscriber cannot starve
+/// healthy ones.
+async fn deliver<E: Event>(
+    ctx: &PumpContext,
+    entry: &SinkEntry<E>,
+    event: Arc<E>,
+) -> bool {
+    match entry.retry {
+        RetryPolicy::None => {
+            let permit = ctx.acquire().await;
+            let result =
+                crate::handler::catch_panic(entry.subscriber.notify(event))
+                    .await;
+            drop(permit);
+            match result {
+                Ok(Ok(())) => true,
+                Ok(Err(err)) => {
+                    error!(
+                        subscriber = %entry.id,
+                        sink = %ctx.name,
+                        error = %err,
+                        "Subscriber failed"
+                    );
+                    ctx.inc_delivery_failure();
+                    false
+                }
+                Err(_) => {
+                    error!(
+                        subscriber = %entry.id,
+                        sink = %ctx.name,
+                        "Subscriber panicked"
+                    );
+                    ctx.inc_delivery_failure();
+                    false
+                }
+            }
+        }
+        RetryPolicy::AtMost { max, backoff } => {
+            for attempt in 0..=max {
+                let permit = ctx.acquire().await;
+                let result = crate::handler::catch_panic(
+                    entry.subscriber.notify(Arc::clone(&event)),
+                )
+                .await;
+                drop(permit);
+                match result {
+                    Ok(Ok(())) => return true,
+                    Ok(Err(err)) => {
+                        if attempt == max {
+                            error!(
+                                subscriber = %entry.id,
+                                sink = %ctx.name,
+                                error = %err,
+                                attempts = max + 1,
+                                "Subscriber exhausted retries"
+                            );
+                            ctx.inc_delivery_failure();
+                            return false;
+                        }
+                        warn!(
+                            subscriber = %entry.id,
+                            sink = %ctx.name,
+                            attempt = attempt + 1,
+                            "Subscriber failed, retrying"
+                        );
+                    }
+                    Err(_) => {
+                        if attempt == max {
+                            error!(
+                                subscriber = %entry.id,
+                                sink = %ctx.name,
+                                attempts = max + 1,
+                                "Subscriber panicked and exhausted retries"
+                            );
+                            ctx.inc_delivery_failure();
+                            return false;
+                        }
+                        warn!(
+                            subscriber = %entry.id,
+                            sink = %ctx.name,
+                            attempt = attempt + 1,
+                            "Subscriber panicked, retrying"
+                        );
+                    }
+                }
+                tokio::time::sleep(backoff).await;
+            }
+            false
         }
     }
-
-    #[cfg(feature = "prometheus")]
-    fn inc_dropped_closed(&self) {
-        if let Some(c) = &self.dropped_closed_counter {
-            c.inc();
-        }
-        if let Some(c) = &self.dropped_closed_detail {
-            c.inc();
-        }
-    }
-
-    #[cfg(feature = "prometheus")]
-    fn inc_delivery_failure(&self) {
-        if let Some(c) = &self.delivery_failure_counter {
-            c.inc();
-        }
-        if let Some(c) = &self.delivery_failure_detail {
-            c.inc();
-        }
-    }
-
-    #[cfg(not(feature = "prometheus"))]
-    const fn inc_dropped_full(&self) {}
-
-    #[cfg(not(feature = "prometheus"))]
-    const fn inc_dropped_closed(&self) {}
-
-    #[cfg(not(feature = "prometheus"))]
-    const fn inc_delivery_failure(&self) {}
 }
 
 /// Spawns the delivery pump for one subscriber.
 ///
-/// The pump holds only a [`std::sync::Weak`] reference to the sink: when
-/// the sink is gone it drains nothing and exits, so pumps never keep a
-/// dropped sink alive.
+/// The pump upgrades the sink `Weak` once to build its small context and
+/// then drops it: it never keeps the sink alive across awaits.
 fn spawn_pump<E: Event>(
     weak: std::sync::Weak<SinkInner<E>>,
     mut receiver: tokio::sync::mpsc::Receiver<Arc<E>>,
     entry: SinkEntry<E>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let ctx = PumpContext {
+            name: Arc::clone(&inner.name),
+            semaphore: Arc::clone(&inner.semaphore),
+            counters: inner.counters.clone(),
+        };
+        drop(inner);
+
         while let Some(event) = receiver.recv().await {
-            let Some(inner) = weak.upgrade() else {
-                break;
-            };
-            let semaphore = inner
-                .semaphore
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let Ok(permit) = semaphore.acquire_owned().await else {
-                continue;
-            };
-            let _permit = permit;
-            let subscriber = entry.subscriber.clone();
-            let id = entry.id.clone();
-            let retry = entry.retry;
-            match retry {
-                RetryPolicy::None => {
-                    if let Err(err) = subscriber.notify(event).await {
-                        error!(
-                            subscriber = %id,
-                            sink = %inner.name,
-                            error = %err,
-                            "Subscriber failed"
-                        );
-                        inner.inc_delivery_failure();
-                    }
-                }
-                RetryPolicy::AtMost { max, backoff } => {
-                    for attempt in 0..=max {
-                        match subscriber.notify(Arc::clone(&event)).await {
-                            Ok(()) => break,
-                            Err(err) => {
-                                if attempt == max {
-                                    error!(
-                                        subscriber = %id,
-                                        sink = %inner.name,
-                                        error = %err,
-                                        attempts = max + 1,
-                                        "Subscriber exhausted retries"
-                                    );
-                                    inner.inc_delivery_failure();
-                                } else {
-                                    warn!(
-                                        subscriber = %id,
-                                        sink = %inner.name,
-                                        attempt = attempt + 1,
-                                        "Subscriber failed, retrying"
-                                    );
-                                    tokio::time::sleep(backoff).await;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let _ = deliver(&ctx, &entry, event).await;
         }
     })
 }
@@ -359,7 +490,7 @@ impl<E: Event> Sink<E> {
     /// # Errors
     ///
     /// Returns [`Error::InvalidConfiguration`] if `max_concurrent` is
-    /// `Some(0)` or exceeds [`MAX_SINK_CONCURRENCY`].
+    /// `Some(0)` or exceeds 1,000,000.
     #[cfg(not(feature = "prometheus"))]
     pub(crate) fn new(
         name: impl Into<String>,
@@ -511,22 +642,19 @@ impl<E: Event> Sink<E> {
             _path.as_ref().map(|p| Arc::from(p.to_string()));
 
         #[cfg(feature = "prometheus")]
-        let sink_name = name;
+        let sink_name: Arc<str> = Arc::from(name.as_str());
+        #[cfg(not(feature = "prometheus"))]
+        let sink_name: Arc<str> = Arc::from(name);
+
         #[cfg(feature = "prometheus")]
-        let (
-            dropped_full_counter,
-            dropped_closed_counter,
-            delivery_failure_counter,
-            dropped_full_detail,
-            dropped_closed_detail,
-            delivery_failure_detail,
-        ) = if let (Some(m), Some(scope)) = (metrics.as_ref(), scope) {
+        let counters = if let (Some(m), Some(scope)) = (metrics.as_ref(), scope)
+        {
             let dropped_full = m
                 .sink_events_dropped_total
                 .get_or_create(&SinkDropLabels {
                     scope: Arc::clone(&scope),
                     actor_type: Arc::clone(&actor_type),
-                    sink_name: sink_name.clone(),
+                    sink_name: sink_name.to_string(),
                     reason: "buffer_full",
                 })
                 .clone();
@@ -535,7 +663,7 @@ impl<E: Event> Sink<E> {
                 .get_or_create(&SinkDropLabels {
                     scope: Arc::clone(&scope),
                     actor_type: Arc::clone(&actor_type),
-                    sink_name: sink_name.clone(),
+                    sink_name: sink_name.to_string(),
                     reason: "closed",
                 })
                 .clone();
@@ -544,18 +672,16 @@ impl<E: Event> Sink<E> {
                 .get_or_create(&SinkLabels {
                     scope: Arc::clone(&scope),
                     actor_type: Arc::clone(&actor_type),
-                    sink_name: sink_name.clone(),
+                    sink_name: sink_name.to_string(),
                 })
                 .clone();
-            // Per-actor detail series, pre-created once: only for actors
-            // opting in, so the path dimension stays operator-bounded.
             let detail: Option<(Counter, Counter, Counter)> = if detailed {
                 actor_path_str.as_ref().map(|actor_path| {
                     let full = m
                         .sink_events_dropped_detail_total
                         .get_or_create(&SinkDropDetailLabels {
                             path: actor_path.to_string(),
-                            sink_name: sink_name.clone(),
+                            sink_name: sink_name.to_string(),
                             reason: "buffer_full",
                         })
                         .clone();
@@ -563,7 +689,7 @@ impl<E: Event> Sink<E> {
                         .sink_events_dropped_detail_total
                         .get_or_create(&SinkDropDetailLabels {
                             path: actor_path.to_string(),
-                            sink_name: sink_name.clone(),
+                            sink_name: sink_name.to_string(),
                             reason: "closed",
                         })
                         .clone();
@@ -571,7 +697,7 @@ impl<E: Event> Sink<E> {
                         .sink_delivery_failures_detail_total
                         .get_or_create(&SinkDetailLabels {
                             path: actor_path.to_string(),
-                            sink_name: sink_name.clone(),
+                            sink_name: sink_name.to_string(),
                         })
                         .clone();
                     (full, closed, failure)
@@ -583,22 +709,24 @@ impl<E: Event> Sink<E> {
                 dropped_full_detail,
                 dropped_closed_detail,
                 delivery_failure_detail,
-            ): (Option<Counter>, Option<Counter>, Option<Counter>) = detail
+            ) = detail
                 .map(|(full, closed, failure)| {
                     (Some(full), Some(closed), Some(failure))
                 })
                 .unwrap_or((None, None, None));
-            (
-                Some(dropped_full),
-                Some(dropped_closed),
-                Some(delivery_failure),
+            SinkCounters {
+                dropped_full: Some(dropped_full),
+                dropped_closed: Some(dropped_closed),
+                delivery_failure: Some(delivery_failure),
                 dropped_full_detail,
                 dropped_closed_detail,
                 delivery_failure_detail,
-            )
+            }
         } else {
-            (None, None, None, None, None, None)
+            SinkCounters::default()
         };
+        #[cfg(not(feature = "prometheus"))]
+        let counters = SinkCounters;
 
         let (sender, mut receiver) =
             tokio::sync::mpsc::channel::<Arc<E>>(buffer_capacity);
@@ -646,7 +774,7 @@ impl<E: Event> Sink<E> {
                                     "Subscriber filter panicked; skipping \
                                      event for this subscriber"
                                 );
-                                inner.inc_delivery_failure();
+                                inner.counters.inc_delivery_failure();
                                 false
                             })
                         })
@@ -660,7 +788,7 @@ impl<E: Event> Sink<E> {
                             use tokio::sync::mpsc::error::TrySendError;
                             match send_err {
                                 TrySendError::Full(_) => {
-                                    inner.inc_dropped_full();
+                                    inner.counters.inc_dropped_full();
                                     warn!(
                                         sink = %inner.name,
                                         subscriber = %id,
@@ -668,7 +796,7 @@ impl<E: Event> Sink<E> {
                                     );
                                 }
                                 TrySendError::Closed(_) => {
-                                    inner.inc_dropped_closed();
+                                    inner.counters.inc_dropped_closed();
                                     warn!(
                                         sink = %inner.name,
                                         subscriber = %id,
@@ -682,29 +810,19 @@ impl<E: Event> Sink<E> {
             });
 
             SinkInner {
-                #[cfg(feature = "prometheus")]
                 name: sink_name,
-                #[cfg(not(feature = "prometheus"))]
-                name,
-                #[cfg(feature = "prometheus")]
-                dropped_full_counter,
-                #[cfg(feature = "prometheus")]
-                dropped_closed_counter,
-                #[cfg(feature = "prometheus")]
-                delivery_failure_counter,
-                #[cfg(feature = "prometheus")]
-                dropped_full_detail,
-                #[cfg(feature = "prometheus")]
-                dropped_closed_detail,
-                #[cfg(feature = "prometheus")]
-                delivery_failure_detail,
+                counters,
                 entries: RwLock::new(Vec::new()),
-                semaphore: RwLock::new(Arc::new(Semaphore::new(
+                semaphore: Arc::new(RwLock::new(Arc::new(Semaphore::new(
                     max_concurrent,
-                ))),
+                )))),
                 buffer_capacity,
                 sender: Mutex::new(Some(sender)),
                 worker: Mutex::new(Some(handle)),
+                state: AtomicU8::new(SINK_OPEN),
+                lifecycle: Mutex::new(()),
+                closed: tokio::sync::Notify::new(),
+                clean: AtomicBool::new(true),
             }
         });
 
@@ -720,12 +838,14 @@ impl<E: Event> Sink<E> {
     ///
     /// Deliveries across subscribers run concurrently up to this limit;
     /// each subscriber still processes its own events one at a time, in
-    /// order. In-flight deliveries keep the previous limit.
+    /// order. Waiters blocked on the previous semaphore are woken by
+    /// closing it and retry against the new limit without losing their
+    /// event. In-flight deliveries keep the permit they already hold.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidConfiguration`] if `limit` is `0` or exceeds
-    /// [`MAX_SINK_CONCURRENCY`].
+    /// 1,000,000.
     pub fn set_max_concurrent(&self, limit: usize) -> Result<(), Error> {
         if limit == 0 {
             return Err(Error::InvalidConfiguration {
@@ -742,17 +862,39 @@ impl<E: Event> Sink<E> {
                 ),
             });
         }
-        *self
+        let mut slot = self
             .inner
             .semaphore
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Arc::new(Semaphore::new(limit));
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous =
+            std::mem::replace(&mut *slot, Arc::new(Semaphore::new(limit)));
+        drop(slot);
+        // Wake waiters still parked on the old limit; they re-read the
+        // current semaphore and retry with the same event.
+        previous.close();
         Ok(())
     }
 
     /// Spawns the delivery pump for `entry` and registers both.
-    fn push_entry(&self, entry: SinkEntry<E>) {
+    fn push_entry(&self, entry: SinkEntry<E>) -> Result<(), Error> {
+        entry.retry.validate()?;
+        if self
+            .inner
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|active| active.entry.id == entry.id)
+        {
+            return Err(Error::InvalidConfiguration {
+                component: "SinkEntry".to_owned(),
+                reason: format!(
+                    "duplicate subscriber id '{}'; ids identify one pump",
+                    entry.id
+                ),
+            });
+        }
         let (sender, receiver) =
             tokio::sync::mpsc::channel::<Arc<E>>(self.inner.buffer_capacity);
         let handle =
@@ -766,16 +908,41 @@ impl<E: Event> Sink<E> {
                 sender,
                 handle,
             });
+        Ok(())
     }
 
     /// Add a subscriber entry to this sink.
-    pub fn add(&self, id: impl Into<String>, subscriber: impl Subscriber<E>) {
-        self.push_entry(SinkEntry::new(id, subscriber));
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ActorStopped`] once the sink has started shutting
+    /// down, and [`Error::InvalidConfiguration`] if the entry carries an
+    /// invalid retry policy (fields are public, so it is revalidated here).
+    pub fn add(
+        &self,
+        id: impl Into<String>,
+        subscriber: impl Subscriber<E>,
+    ) -> Result<(), Error> {
+        self.add_entry(SinkEntry::new(id, subscriber))
     }
 
     /// Add a pre-built [`SinkEntry`] to this sink.
-    pub fn add_entry(&self, entry: SinkEntry<E>) {
-        self.push_entry(entry);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ActorStopped`] once the sink has started shutting
+    /// down, and [`Error::InvalidConfiguration`] if the entry carries an
+    /// invalid retry policy.
+    pub fn add_entry(&self, entry: SinkEntry<E>) -> Result<(), Error> {
+        let _guard = self
+            .inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.inner.state.load(Ordering::SeqCst) != SINK_OPEN {
+            return Err(Error::ActorStopped);
+        }
+        self.push_entry(entry)
     }
 
     /// Remove the subscriber entry with `id` and return it, if present.
@@ -844,14 +1011,14 @@ impl<E: Event> Sink<E> {
             match sender.try_send(event) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    self.inner.inc_dropped_full();
+                    self.inner.counters.inc_dropped_full();
                     warn!(
                         sink = %self.inner.name,
                         "Sink buffer full, event dropped"
                     );
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    self.inner.inc_dropped_closed();
+                    self.inner.counters.inc_dropped_closed();
                     warn!(
                         sink = %self.inner.name,
                         "Sink is closed, event dropped"
@@ -859,7 +1026,7 @@ impl<E: Event> Sink<E> {
                 }
             }
         } else {
-            self.inner.inc_dropped_closed();
+            self.inner.counters.inc_dropped_closed();
             warn!(
                 sink = %self.inner.name,
                 "Sink is closed, event dropped"
@@ -869,12 +1036,54 @@ impl<E: Event> Sink<E> {
 
     /// Gracefully shut down the sink.
     ///
-    /// Closes the dispatcher channel, waits for forwarded events to reach
-    /// the subscriber pumps, then waits up to `deadline` (total) for the
-    /// pumps to drain. Pumps still busy afterwards are aborted.
+    /// The first caller closes the dispatcher, waits for forwarded events to
+    /// reach the subscriber pumps, then waits up to `deadline` (total) for
+    /// the pumps to drain. Pumps still busy afterwards are aborted.
+    /// Concurrent callers share the same shutdown and result.
     /// Returns `true` if everything finished cleanly, `false` if anything
-    /// was aborted.
+    /// was aborted or a pump panicked.
     pub async fn shutdown(&self, deadline: Instant) -> bool {
+        {
+            let _guard = self
+                .inner
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match self.inner.state.load(Ordering::SeqCst) {
+                SINK_OPEN => {
+                    self.inner.state.store(SINK_CLOSING, Ordering::SeqCst);
+                }
+                _ => {
+                    drop(_guard);
+                    // Another caller owns the shutdown: wait for it and
+                    // return the same result.
+                    loop {
+                        if self.inner.state.load(Ordering::SeqCst)
+                            == SINK_CLOSED
+                        {
+                            return self.inner.clean.load(Ordering::SeqCst);
+                        }
+                        let notified = self.inner.closed.notified();
+                        tokio::pin!(notified);
+                        // Register before re-checking so a completion
+                        // between the check and the wait is not lost.
+                        notified.as_mut().enable();
+                        if self.inner.state.load(Ordering::SeqCst)
+                            == SINK_CLOSED
+                        {
+                            return self.inner.clean.load(Ordering::SeqCst);
+                        }
+                        notified.await;
+                    }
+                }
+            }
+        }
+
+        let mut shutdown_guard = ShutdownGuard {
+            inner: Arc::clone(&self.inner),
+            completed: false,
+        };
+
         // Close the dispatcher channel: drop the sender so the dispatcher
         // forwards whatever is queued and then exits.
         drop(
@@ -897,12 +1106,22 @@ impl<E: Event> Sink<E> {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 handle.abort();
+                let _ = handle.await;
                 clean = false;
             } else {
                 match tokio::time::timeout(remaining, &mut handle).await {
-                    Ok(_) => {}
+                    Ok(Ok(())) => {}
+                    Ok(Err(join_error)) => {
+                        error!(
+                            sink = %self.inner.name,
+                            error = %join_error,
+                            "Sink dispatcher panicked"
+                        );
+                        clean = false;
+                    }
                     Err(_) => {
                         handle.abort();
+                        let _ = handle.await;
                         clean = false;
                     }
                 }
@@ -919,23 +1138,65 @@ impl<E: Event> Sink<E> {
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
             .collect();
+        let mut set = tokio::task::JoinSet::new();
         for active in drained {
-            drop(active.sender);
-            let mut handle = active.handle;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                handle.abort();
-                clean = false;
-                continue;
-            }
-            match tokio::time::timeout(remaining, &mut handle).await {
-                Ok(_) => {}
-                Err(_) => {
+            set.spawn(async move {
+                let ActiveSub {
+                    entry,
+                    sender,
+                    mut handle,
+                } = active;
+                drop(sender);
+                let remaining =
+                    deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     handle.abort();
+                    let _ = handle.await;
+                    return (entry.id, false, None);
+                }
+                match tokio::time::timeout(remaining, &mut handle).await {
+                    Ok(Ok(())) => (entry.id, true, None),
+                    Ok(Err(join_error)) => {
+                        (entry.id, false, Some(join_error.to_string()))
+                    }
+                    Err(_) => {
+                        handle.abort();
+                        let _ = handle.await;
+                        (entry.id, false, None)
+                    }
+                }
+            });
+        }
+        while let Some(outcome) = set.join_next().await {
+            match outcome {
+                Ok((subscriber, task_clean, join_error)) => {
+                    if !task_clean {
+                        clean = false;
+                        if let Some(error) = join_error {
+                            error!(
+                                sink = %self.inner.name,
+                                subscriber = %subscriber,
+                                error = %error,
+                                "Subscriber pump panicked"
+                            );
+                        }
+                    }
+                }
+                Err(join_error) => {
                     clean = false;
+                    error!(
+                        sink = %self.inner.name,
+                        error = %join_error,
+                        "Subscriber pump task failed"
+                    );
                 }
             }
         }
+
+        self.inner.clean.store(clean, Ordering::SeqCst);
+        self.inner.state.store(SINK_CLOSED, Ordering::SeqCst);
+        shutdown_guard.completed = true;
+        self.inner.closed.notify_waiters();
         clean
     }
 }
@@ -944,8 +1205,8 @@ impl<E: Event> Sink<E> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
     use tokio::sync::Mutex;
+    use tokio::time::Instant;
 
     /// Constructs a [`Sink`] for unit tests, selecting the constructor that
     /// is available in the current feature configuration.
@@ -995,16 +1256,22 @@ mod tests {
         }
     }
 
-    struct SleepSubscriber {
-        millis: u64,
+    struct GateSubscriber {
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        started: Arc<AtomicUsize>,
         done: Arc<AtomicUsize>,
+        release: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait]
-    impl Subscriber<()> for SleepSubscriber {
+    impl Subscriber<()> for GateSubscriber {
         async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
-            // timing: simulated work delay to exercise concurrency limits.
-            tokio::time::sleep(Duration::from_millis(self.millis)).await;
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            self.started.fetch_add(1, Ordering::SeqCst);
+            self.release.notified().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
             self.done.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -1022,80 +1289,124 @@ mod tests {
         }
     }
 
+    fn gate_subscriber(
+        active: &Arc<AtomicUsize>,
+        max_active: &Arc<AtomicUsize>,
+        started: &Arc<AtomicUsize>,
+        done: &Arc<AtomicUsize>,
+        release: &Arc<tokio::sync::Notify>,
+    ) -> GateSubscriber {
+        GateSubscriber {
+            active: Arc::clone(active),
+            max_active: Arc::clone(max_active),
+            started: Arc::clone(started),
+            done: Arc::clone(done),
+            release: Arc::clone(release),
+        }
+    }
+
     #[tokio::test]
     async fn test_sink_concurrency_limit() {
         let sink = test_sink_new("test", Some(2)).expect("valid concurrency");
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicUsize::new(0));
-        for i in 0..5 {
+        let release = Arc::new(tokio::sync::Notify::new());
+        for i in 0..4 {
             sink.add(
-                format!("sub-{}", i),
-                SleepSubscriber {
-                    millis: 100,
-                    done: Arc::clone(&done),
-                },
-            );
+                format!("sub-{i}"),
+                gate_subscriber(
+                    &active,
+                    &max_active,
+                    &started,
+                    &done,
+                    &release,
+                ),
+            )
+            .expect("subscriber registration must succeed");
         }
 
-        let start = Instant::now();
         sink.send(Arc::new(()));
-        while done.load(Ordering::SeqCst) < 5 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let elapsed = start.elapsed();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("two subscribers must acquire permits");
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            2,
+            "no more than the configured limit may run concurrently"
+        );
 
-        assert!(
-            elapsed >= Duration::from_millis(300),
-            "expected >= 300ms with concurrency=2, got {:?}",
-            elapsed
+        // Release in waves until every queued subscriber ran.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while done.load(Ordering::SeqCst) < 4 {
+                release.notify_waiters();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all subscribers must eventually run");
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            2,
+            "the limit must hold across the whole fanout"
         );
     }
 
     #[tokio::test]
     async fn test_sink_hot_reload_max_concurrent() {
         let sink = test_sink_new("test", Some(1)).expect("valid concurrency");
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
         for i in 0..5 {
             sink.add(
-                format!("sub-{}", i),
-                SleepSubscriber {
-                    millis: 100,
-                    done: Arc::clone(&done),
-                },
-            );
+                format!("sub-{i}"),
+                gate_subscriber(
+                    &active,
+                    &max_active,
+                    &started,
+                    &done,
+                    &release,
+                ),
+            )
+            .expect("subscriber registration must succeed");
         }
 
-        let start = Instant::now();
         sink.send(Arc::new(()));
-        while done.load(Ordering::SeqCst) < 5 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let elapsed1 = start.elapsed();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("one subscriber must start");
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
 
-        done.store(0, Ordering::SeqCst);
+        // Increase the limit: queued pumps must adopt it. Release in waves
+        // and check that all five eventually run, with no more than five.
         sink.set_max_concurrent(5).expect("valid concurrency");
-
-        let start = Instant::now();
-        sink.send(Arc::new(()));
-        while done.load(Ordering::SeqCst) < 5 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let elapsed2 = start.elapsed();
-
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while done.load(Ordering::SeqCst) < 5 {
+                release.notify_waiters();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all subscribers must run after the limit increase");
         assert!(
-            elapsed2 < elapsed1,
-            "expected second event to be faster: elapsed1={:?} elapsed2={:?}",
-            elapsed1,
-            elapsed2
+            max_active.load(Ordering::SeqCst) >= 2,
+            "the increased limit must actually allow more concurrency"
         );
         assert!(
-            elapsed1 >= Duration::from_millis(400),
-            "expected first event >= 400ms with limit=1, got {:?}",
-            elapsed1
-        );
-        assert!(
-            elapsed2 < Duration::from_millis(250),
-            "expected second event < 250ms with limit=5, got {:?}",
-            elapsed2
+            max_active.load(Ordering::SeqCst) <= 5,
+            "the increased limit is still an upper bound"
         );
     }
 
@@ -1108,7 +1419,8 @@ mod tests {
             CountingSubscriber {
                 count: Arc::clone(&count),
             },
-        );
+        )
+        .expect("subscriber registration must succeed");
 
         for _ in 0..1000 {
             sink.send(Arc::new(()));
@@ -1220,9 +1532,12 @@ mod tests {
 
         let mut sink =
             test_sink_new::<()>("mutable_sink", None).expect("valid sink");
-        sink.add("a", sub_a.clone());
-        sink.add("b", sub_b.clone());
-        sink.add("c", sub_c.clone());
+        sink.add("a", sub_a.clone())
+            .expect("subscriber registration must succeed");
+        sink.add("b", sub_b.clone())
+            .expect("subscriber registration must succeed");
+        sink.add("c", sub_c.clone())
+            .expect("subscriber registration must succeed");
 
         let removed = sink.remove_entry("b");
         assert!(removed.is_some());
@@ -1333,6 +1648,252 @@ mod tests {
             matches!(err, Error::InvalidConfiguration { component, .. } if component == "RetryPolicy::AtMost")
         );
     }
+
+    #[tokio::test]
+    async fn test_add_entry_revalidates_public_retry_field() {
+        let sink = test_sink_new::<()>("test", None).expect("valid sink");
+        let mut entry = SinkEntry::new(
+            "sub",
+            CountingSubscriber {
+                count: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        // The field is private outside the module, but code inside the
+        // crate can still corrupt it; registration must reject it.
+        entry.retry = RetryPolicy::AtMost {
+            max: u32::MAX,
+            backoff: Duration::ZERO,
+        };
+        assert!(matches!(
+            sink.add_entry(entry),
+            Err(Error::InvalidConfiguration { .. })
+        ));
+        assert_eq!(sink.len(), 0, "invalid entry must not spawn a pump");
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_subscriber_id_is_rejected() {
+        let sink = test_sink_new::<()>("dup", None).expect("valid sink");
+        sink.add(
+            "same",
+            CountingSubscriber {
+                count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        )
+        .expect("first registration");
+        assert!(matches!(
+            sink.add(
+                "same",
+                CountingSubscriber {
+                    count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }
+            ),
+            Err(Error::InvalidConfiguration { .. })
+        ));
+        assert_eq!(sink.len(), 1);
+    }
+    #[tokio::test]
+    async fn test_concurrent_shutdown_waiters_share_completion() {
+        let sink =
+            test_sink_new::<()>("concurrent_shutdown", None).expect("sink");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        sink.add(
+            "gate",
+            GateSubscriber {
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                started: Arc::clone(&started),
+                done: Arc::new(AtomicUsize::new(0)),
+                release: Arc::clone(&release),
+            },
+        )
+        .expect("gate subscriber");
+
+        sink.send(Arc::new(()));
+        let start_deadline = Instant::now() + Duration::from_secs(1);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < start_deadline,
+                "subscriber never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let first = {
+            let sink = sink.clone();
+            tokio::spawn(async move { sink.shutdown(deadline).await })
+        };
+        tokio::task::yield_now().await;
+
+        let mut waiters = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let sink = sink.clone();
+            waiters.spawn(async move { sink.shutdown(deadline).await });
+        }
+
+        release.notify_waiters();
+        let first = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("first shutdown must finish")
+            .expect("first shutdown task");
+        assert!(first);
+        while let Some(outcome) = waiters.join_next().await {
+            assert!(
+                outcome.expect("shutdown waiter task"),
+                "concurrent shutdown must share the clean result"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_add_after_shutdown_is_rejected() {
+        let sink = test_sink_new::<()>("test", None).expect("valid sink");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(sink.shutdown(deadline).await);
+        assert!(matches!(
+            sink.add(
+                "late",
+                CountingSubscriber {
+                    count: Arc::new(AtomicUsize::new(0)),
+                }
+            ),
+            Err(Error::ActorStopped)
+        ));
+    }
+
+    struct PanicOnceSubscriber {
+        attempts: Arc<AtomicUsize>,
+        succeeded: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Subscriber<()> for PanicOnceSubscriber {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                panic!("subscriber panic");
+            }
+            self.succeeded.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_subscriber_panic_is_retried() {
+        let sink = test_sink_new::<()>("panic", None).expect("valid sink");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let succeeded = Arc::new(AtomicUsize::new(0));
+        let entry = SinkEntry::new(
+            "panic-once",
+            PanicOnceSubscriber {
+                attempts: Arc::clone(&attempts),
+                succeeded: Arc::clone(&succeeded),
+            },
+        )
+        .retry(RetryPolicy::AtMost {
+            max: 2,
+            backoff: Duration::from_millis(1),
+        })
+        .expect("valid retry policy");
+        sink.add_entry(entry).expect("valid entry");
+        sink.send(Arc::new(()));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while succeeded.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "panic was never retried");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    struct BlockingSubscriber {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Subscriber<()> for BlockingSubscriber {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_limit_increase_wakes_existing_waiters() {
+        let sink = test_sink_new::<()>("limit", Some(1)).expect("valid sink");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        sink.add(
+            "blocking",
+            BlockingSubscriber {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        )
+        .expect("valid subscriber");
+        let count = Arc::new(AtomicUsize::new(0));
+        sink.add(
+            "counter",
+            CountingSubscriber {
+                count: Arc::clone(&count),
+            },
+        )
+        .expect("valid subscriber");
+
+        sink.send(Arc::new(()));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("blocking subscriber must start");
+        // The blocking subscriber holds the only permit, so the counter pump
+        // cannot have run yet; no timing window is needed.
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+
+        sink.set_max_concurrent(2).expect("valid limit");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(
+            "increasing the limit must wake waiters without losing the event",
+        );
+        release.notify_one();
+    }
+
+    #[tokio::test]
+    async fn test_dropped_sink_is_not_kept_alive_by_blocked_pump() {
+        let sink = test_sink_new::<()>("weak", None).expect("valid sink");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        sink.add(
+            "blocking",
+            BlockingSubscriber {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        )
+        .expect("valid subscriber");
+        let weak = Arc::downgrade(&sink.inner);
+        sink.send(Arc::new(()));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("pump must start");
+
+        drop(sink);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a blocked pump must not keep SinkInner alive");
+        release.notify_one();
+    }
 }
 
 #[cfg(all(test, feature = "prometheus"))]
@@ -1398,7 +1959,8 @@ mod prometheus_tests {
         )
         .expect("valid sink");
 
-        sink.add("failing", FailingSubscriber);
+        sink.add("failing", FailingSubscriber)
+            .expect("subscriber registration must succeed");
         sink.send(Arc::new(()));
 
         // Poll the metric instead of a fixed sleep.
@@ -1438,7 +2000,8 @@ mod prometheus_tests {
             Some(Arc::clone(&metrics)),
         )
         .expect("valid sink");
-        sink.add("failing", FailingSubscriber);
+        sink.add("failing", FailingSubscriber)
+            .expect("subscriber registration must succeed");
 
         sink.send(Arc::new(()));
 

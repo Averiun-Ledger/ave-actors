@@ -283,7 +283,8 @@ fn emitter(
                 CountingSub {
                     count: Arc::clone(&count),
                 },
-            );
+            )
+            .expect("subscriber registration must succeed");
             counters.push(count);
         }
         (actor, counters)

@@ -209,7 +209,7 @@ async fn test_prune_recovery_replays_across_boundary() {
 
     let mut running = 0;
     persist_deltas(&store_ref, 1, 5, &mut running).await;
-    drop(store_ref);
+    store_ref.abort().await;
 
     // Fresh store over the same backend: snapshot (value 10 at
     // coverage 4) plus the one surviving event (delta 5).
@@ -262,7 +262,7 @@ async fn test_prune_partial_residue_is_ignored() {
     // Snapshot at 2 and 4 prunes everything below coverage.
     let mut running = 0;
     persist_deltas(&store_ref, 1, 4, &mut running).await;
-    drop(store_ref);
+    store_ref.abort().await;
 
     // Smuggle a covered event (key 1, delta 2) back in, as if the
     // prune delete had died halfway through it.

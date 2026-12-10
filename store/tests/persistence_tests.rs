@@ -423,9 +423,14 @@ async fn test_persistence_actor_no_snapshot_before_due() {
 
     let prefix = default_store_prefix(&actor_ref.path());
     let state = manager.create_state("store_states", &prefix).unwrap();
-    assert!(
-        ave_actors_store::database::State::get(&state).is_err(),
-        "no snapshot must be created before snapshot_every"
+    let raw = ave_actors_store::database::State::get(&state)
+        .expect("the immutable coverage-0 baseline must exist");
+    assert_eq!(&raw[..4], b"AVE\x01");
+    let counter =
+        u64::from_le_bytes(raw[8..16].try_into().expect("counter bytes"));
+    assert_eq!(
+        counter, 0,
+        "no snapshot may cover events before snapshot_every"
     );
 
     actor_ref.ask_stop().await.unwrap();

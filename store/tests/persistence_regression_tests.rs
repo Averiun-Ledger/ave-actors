@@ -20,10 +20,18 @@ use tracing::info_span;
 #[derive(Default, Clone)]
 struct FailingStateManager {
     memory: MemoryManager,
+    /// Allows the two baseline writes (snapshot + metadata) performed by
+    /// `Store::new`, then fails every subsequent state write.
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+    fence: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
 #[derive(Clone)]
-struct FailingStateStore;
+struct FailingStateStore {
+    name: String,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+    fence: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+}
 
 impl State for FailingStateStore {
     fn name(&self) -> &str {
@@ -31,18 +39,36 @@ impl State for FailingStateStore {
     }
 
     fn get(&self) -> Result<Vec<u8>, StoreError> {
+        if self.name.ends_with("_fence") {
+            return self.fence.lock().unwrap().clone().ok_or_else(|| {
+                StoreError::EntryNotFound {
+                    key: self.name.clone(),
+                }
+            });
+        }
         Err(StoreError::EntryNotFound {
-            key: "missing".to_owned(),
+            key: self.name.clone(),
         })
     }
 
-    fn put(&mut self, _data: &[u8]) -> Result<(), StoreError> {
-        Err(StoreError::Store {
-            operation: StoreOperation::Snapshot,
-            reason: "forced snapshot failure".to_owned(),
-            source: None,
-            code: None,
-        })
+    fn put(&mut self, data: &[u8]) -> Result<(), StoreError> {
+        if self.name.ends_with("_fence") {
+            *self.fence.lock().unwrap() = Some(data.to_vec());
+            return Ok(());
+        }
+        let write = self
+            .writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if write < 2 {
+            Ok(())
+        } else {
+            Err(StoreError::Store {
+                operation: StoreOperation::Snapshot,
+                reason: "forced snapshot failure".to_owned(),
+                source: None,
+                code: None,
+            })
+        }
     }
 
     fn del(&mut self) -> Result<(), StoreError> {
@@ -65,10 +91,14 @@ impl DbManager<MemoryStore, FailingStateStore> for FailingStateManager {
 
     fn create_state(
         &self,
-        _name: &str,
+        name: &str,
         _prefix: &str,
     ) -> Result<FailingStateStore, StoreError> {
-        Ok(FailingStateStore)
+        Ok(FailingStateStore {
+            name: name.to_owned(),
+            writes: Arc::clone(&self.writes),
+            fence: Arc::clone(&self.fence),
+        })
     }
 
     fn stop(self) -> Result<(), StoreError> {

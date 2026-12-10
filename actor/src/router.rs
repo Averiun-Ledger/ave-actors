@@ -4,13 +4,23 @@
 //! message according to its [`RoutingStrategy`]. Workers can be
 //! attached from already-running actors ([`Router::new`]) or spawned
 //! as the router's children from templates ([`Router::pooled`]).
-//! Faulted pool children restart in place, so the pool size is stable.
 //!
-//! Control messages ([`RouterMsg`]) also manage membership (`AddWorker`
-//! / `RemoveWorker` / `WorkerCount`) and the strategy at runtime.
+//! ## Progress and serialization
+//!
+//! A regular [`RouterMsg::Route`] runs the worker `ask` inside the router
+//! handler, so while that worker is busy the router cannot process another
+//! route. [`RouterMsg::RouteAsync`] returns a response receiver immediately
+//! and performs the worker ask in a spawned task: independent routes make
+//! progress concurrently. [`RouterMsg::RouteTell`] is fire-and-forget and
+//! also returns immediately. `Route` remains for compatibility and is
+//! documented as serialized; new code should prefer `RouteAsync`/`RouteTell`.
+//!
+//! Broadcast enqueues the message to every live worker first and only then
+//! races the responses, so a fast worker can never abort a slow worker's
+//! enqueue.
 
 use async_trait::async_trait;
-use tracing::info_span;
+use tracing::{info_span, warn};
 
 use crate::into_actor::NotPersistentActor;
 use crate::{
@@ -41,26 +51,40 @@ pub enum RoutingStrategy {
 /// Messages accepted by [`Router`].
 #[derive(Debug)]
 pub enum RouterMsg<W: Actor> {
-    /// Forward the inner message according to the strategy.
+    /// Forward the inner message according to the strategy, waiting for the
+    /// selected worker inside the router handler (serialized).
     Route(W::Message),
-    /// Attach a running worker (ignored when already present).
+    /// Forward the inner message and return a receiver immediately; the
+    /// worker ask runs in a spawned task so other routes keep progressing.
+    RouteAsync(W::Message),
+    /// Fire-and-forget forward; returns as soon as the worker accepted the
+    /// message.
+    RouteTell(W::Message),
+    /// Attach a running worker (ignored when the same incarnation is already
+    /// present; a closed incarnation at the same path is replaced).
     AddWorker(ActorRef<W>),
     /// Detach the worker at `path` (no-op when absent).
     RemoveWorker(ActorPath),
-    /// Report the current worker count.
+    /// Report the current live worker count.
     WorkerCount,
     /// Switch strategy for subsequent messages.
     SetStrategy(RoutingStrategy),
+    /// Internal notification used by pooled routers to replace a worker
+    /// that stopped on its own.
+    WorkerStopped(ActorPath),
 }
 
 impl<W: Actor> Clone for RouterMsg<W> {
     fn clone(&self) -> Self {
         match self {
             Self::Route(message) => Self::Route(message.clone()),
+            Self::RouteAsync(message) => Self::RouteAsync(message.clone()),
+            Self::RouteTell(message) => Self::RouteTell(message.clone()),
             Self::AddWorker(worker) => Self::AddWorker(worker.clone()),
             Self::RemoveWorker(path) => Self::RemoveWorker(path.clone()),
             Self::WorkerCount => Self::WorkerCount,
             Self::SetStrategy(strategy) => Self::SetStrategy(*strategy),
+            Self::WorkerStopped(path) => Self::WorkerStopped(path.clone()),
         }
     }
 }
@@ -72,7 +96,9 @@ impl<W: Actor> Message for RouterMsg<W> {}
 pub enum RouterResponse<W: Actor> {
     /// The selected worker's response.
     Routed(W::Response),
-    /// Current worker count.
+    /// Response receiver for [`RouterMsg::RouteAsync`].
+    RoutedAsync(tokio::sync::oneshot::Receiver<Result<W::Response, Error>>),
+    /// Current live worker count.
     Count(usize),
     /// Membership or strategy changed.
     Updated,
@@ -86,13 +112,30 @@ impl<W: Actor> Response for RouterResponse<W> {}
 
 /// Distributes messages over `W` workers.
 ///
-/// See the [module](self) documentation for the routing contract.
-#[derive(Debug)]
+/// See the module documentation for the routing contract.
 pub struct Router<W: Actor + Handler<W> + NotPersistentActor> {
     workers: Vec<ActorRef<W>>,
     pending: Vec<W>,
+    /// Factories for pooled workers that should be recreated when they stop
+    /// on their own. Empty for `pooled`, whose workers are not replaced.
+    pool_factories: Vec<std::sync::Arc<dyn Fn() -> W + Send + Sync>>,
+    /// Paths removed explicitly. A notification queued before
+    /// `RemoveWorker` must not resurrect the worker.
+    detached: Vec<ActorPath>,
     strategy: RoutingStrategy,
     next: usize,
+}
+
+impl<W: Actor + Handler<W> + NotPersistentActor> std::fmt::Debug for Router<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Router")
+            .field("workers", &self.workers.len())
+            .field("pending", &self.pending.len())
+            .field("pool_factories", &self.pool_factories.len())
+            .field("detached", &self.detached.len())
+            .field("strategy", &self.strategy)
+            .finish()
+    }
 }
 
 impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
@@ -104,6 +147,8 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
         Self {
             workers,
             pending: Vec::new(),
+            pool_factories: Vec::new(),
+            detached: Vec::new(),
             strategy,
             next: 0,
         }
@@ -112,26 +157,59 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
     /// Spawns one child per template in [`pre_start`](Actor::pre_start)
     /// (`pool-0`, `pool-1`, ...) and routes over them. Extra workers
     /// can join later via [`RouterMsg::AddWorker`].
+    ///
+    /// A template is consumed once: if a pooled worker stops on its own it
+    /// is removed from the pool (the count shrinks). Use
+    /// [`Router::pooled_with`] for automatic replacement.
     pub const fn pooled(templates: Vec<W>, strategy: RoutingStrategy) -> Self {
         Self {
             workers: Vec::new(),
             pending: templates,
+            pool_factories: Vec::new(),
+            detached: Vec::new(),
             strategy,
             next: 0,
         }
     }
 
-    /// Current worker count.
-    pub const fn len(&self) -> usize {
-        self.workers.len()
+    /// Like [`Router::pooled`], but keeps a factory per slot so a worker that
+    /// stops on its own is recreated with the same path (`pool-N`).
+    pub fn pooled_with(
+        factories: Vec<std::sync::Arc<dyn Fn() -> W + Send + Sync>>,
+        strategy: RoutingStrategy,
+    ) -> Self {
+        Self {
+            workers: Vec::new(),
+            pending: Vec::new(),
+            pool_factories: factories,
+            detached: Vec::new(),
+            strategy,
+            next: 0,
+        }
     }
 
-    /// Returns `true` when no worker is attached.
-    pub const fn is_empty(&self) -> bool {
-        self.workers.is_empty()
+    /// Current live worker count.
+    pub fn len(&self) -> usize {
+        self.workers
+            .iter()
+            .filter(|worker| !worker.is_closed())
+            .count()
+    }
+
+    /// Returns `true` when no live worker is attached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Removes closed workers and returns the number removed.
+    fn prune_closed(&mut self) -> usize {
+        let before = self.workers.len();
+        self.workers.retain(|worker| !worker.is_closed());
+        before - self.workers.len()
     }
 
     fn pick(&mut self) -> Option<ActorRef<W>> {
+        self.prune_closed();
         if self.workers.is_empty() {
             return None;
         }
@@ -154,6 +232,11 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
         Err(Error::Functional {
             description: "router has no workers".to_owned(),
         })
+    }
+
+    fn live_workers(&mut self) -> Vec<ActorRef<W>> {
+        self.prune_closed();
+        self.workers.clone()
     }
 }
 
@@ -182,11 +265,62 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Actor for Router<W> {
         &mut self,
         ctx: &mut ActorContext<Self>,
     ) -> Result<(), Error> {
-        for (i, template) in self.pending.drain(..).enumerate() {
-            let child =
-                ctx.create_child(&format!("pool-{i}"), template).await?;
-            self.workers.push(child);
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            for (i, template) in pending.into_iter().enumerate() {
+                let child =
+                    ctx.create_child(&format!("pool-{i}"), template).await?;
+                self.watch_worker(ctx, &child).await;
+                self.workers.push(child);
+            }
+        } else {
+            for (i, factory) in self.pool_factories.iter().enumerate() {
+                let child =
+                    ctx.create_child(&format!("pool-{i}"), factory()).await?;
+                self.watch_worker(ctx, &child).await;
+                self.workers.push(child);
+            }
         }
+        Ok(())
+    }
+}
+
+impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
+    async fn watch_worker(
+        &self,
+        ctx: &mut ActorContext<Self>,
+        worker: &ActorRef<W>,
+    ) {
+        if self.pool_factories.is_empty() {
+            return;
+        }
+        if let Err(err) = ctx.watch(worker, RouterMsg::WorkerStopped).await {
+            warn!(error = %err, "Failed to watch router worker");
+        }
+    }
+
+    async fn respawn_worker(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        path: &ActorPath,
+    ) -> Result<(), Error> {
+        let Some(index) = path
+            .key()
+            .strip_prefix("pool-")
+            .and_then(|raw| raw.parse::<usize>().ok())
+        else {
+            return Ok(());
+        };
+        let Some(factory) = self.pool_factories.get(index).cloned() else {
+            return Ok(());
+        };
+        let name = format!("pool-{index}");
+        let child = ctx.create_child(&name, factory()).await?;
+        let watch = ctx.watch(&child, RouterMsg::WorkerStopped).await;
+        if let Err(err) = watch {
+            warn!(error = %err, "Failed to watch respawned router worker");
+        }
+        self.workers.push(child);
         Ok(())
     }
 }
@@ -197,12 +331,15 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
         &mut self,
         _sender: ActorPath,
         msg: RouterMsg<W>,
-        _ctx: &mut ActorContext<Self>,
+        ctx: &mut ActorContext<Self>,
     ) -> Result<RouterResponse<W>, Error> {
         match msg {
             RouterMsg::Route(inner) => {
                 if self.strategy == RoutingStrategy::Broadcast {
-                    return self.broadcast(inner).await;
+                    let workers = self.live_workers();
+                    return broadcast(workers, inner)
+                        .await
+                        .map(RouterResponse::Routed);
                 }
                 let Some(worker) = self.pick() else {
                     return Self::no_workers();
@@ -210,21 +347,115 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
                 let response = worker.ask(inner).await?;
                 Ok(RouterResponse::Routed(response))
             }
+            RouterMsg::RouteAsync(inner) => {
+                if self.strategy == RoutingStrategy::Broadcast {
+                    let workers = self.live_workers();
+                    if workers.is_empty() {
+                        return Self::no_workers();
+                    }
+                    let (sender, receiver) = tokio::sync::oneshot::channel();
+                    drop(ctx.spawn(async move {
+                        let _ = sender.send(broadcast(workers, inner).await);
+                    }));
+                    return Ok(RouterResponse::RoutedAsync(receiver));
+                }
+                let Some(worker) = self.pick() else {
+                    return Self::no_workers();
+                };
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                drop(ctx.spawn(async move {
+                    let _ = sender.send(worker.ask(inner).await);
+                }));
+                Ok(RouterResponse::RoutedAsync(receiver))
+            }
+            RouterMsg::RouteTell(inner) => {
+                let workers = if self.strategy == RoutingStrategy::Broadcast {
+                    self.live_workers()
+                } else {
+                    self.pick().into_iter().collect()
+                };
+                if workers.is_empty() {
+                    return Self::no_workers();
+                }
+                for worker in workers {
+                    // Enqueue failures are reported by the worker reference
+                    // itself; a tell has no response to fail.
+                    if let Err(err) = worker.tell(inner.clone()).await {
+                        warn!(
+                            worker = %worker.path(),
+                            error = %err,
+                            "Router tell could not be delivered"
+                        );
+                    }
+                }
+                Ok(RouterResponse::Updated)
+            }
             RouterMsg::AddWorker(worker) => {
-                if !self.workers.iter().any(|w| w.path() == worker.path()) {
+                let path = worker.path();
+                self.detached.retain(|detached| detached != &path);
+                if let Some(existing) = self
+                    .workers
+                    .iter_mut()
+                    .find(|current| current.path() == path)
+                {
+                    if existing.instance_id() == worker.instance_id() {
+                        return Ok(RouterResponse::Updated);
+                    }
+                    // Same path, new incarnation: replace the stale handle.
+                    *existing = worker;
+                } else {
                     self.workers.push(worker);
                 }
                 Ok(RouterResponse::Updated)
             }
             RouterMsg::RemoveWorker(path) => {
-                self.workers.retain(|w| w.path() != path);
+                let mut removed = Vec::new();
+                self.workers.retain(|worker| {
+                    if worker.path() == path {
+                        removed.push(worker.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for worker in removed {
+                    ctx.unwatch(&worker);
+                }
+                if !self.detached.contains(&path) {
+                    self.detached.push(path);
+                }
                 Ok(RouterResponse::Updated)
             }
             RouterMsg::WorkerCount => {
+                self.prune_closed();
                 Ok(RouterResponse::Count(self.workers.len()))
             }
             RouterMsg::SetStrategy(strategy) => {
                 self.strategy = strategy;
+                Ok(RouterResponse::Updated)
+            }
+            RouterMsg::WorkerStopped(path) => {
+                // A worker removed explicitly (or an old notification for a
+                // path that now has a live replacement) must not be
+                // resurrected or evict the current incarnation.
+                if self.detached.iter().any(|detached| detached == &path) {
+                    return Ok(RouterResponse::Updated);
+                }
+                if self
+                    .workers
+                    .iter()
+                    .any(|worker| worker.path() == path && !worker.is_closed())
+                {
+                    return Ok(RouterResponse::Updated);
+                }
+                self.workers.retain(|w| w.path() != path);
+                if let Err(err) = self.respawn_worker(ctx, &path).await {
+                    warn!(
+                        worker = %path,
+                        error = %err,
+                        "Failed to replace stopped router worker"
+                    );
+                }
                 Ok(RouterResponse::Updated)
             }
         }
@@ -241,39 +472,60 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
     }
 }
 
-impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
-    async fn broadcast(
-        &self,
-        message: W::Message,
-    ) -> Result<RouterResponse<W>, Error> {
-        if self.workers.is_empty() {
-            return Self::no_workers();
+/// Broadcasts to `workers`: enqueue on every worker first, then race the
+/// responses. A fast response can no longer cancel a slow worker's pending
+/// enqueue.
+async fn broadcast<W: Actor + Handler<W> + NotPersistentActor>(
+    workers: Vec<ActorRef<W>>,
+    message: W::Message,
+) -> Result<W::Response, Error> {
+    if workers.is_empty() {
+        return Router::<W>::no_workers();
+    }
+    let mut receivers = Vec::with_capacity(workers.len());
+    let mut failed = Vec::new();
+    for worker in workers {
+        let path = worker.path();
+        match worker.enqueue_ask(message.clone()).await {
+            Ok(receiver) => receivers.push((path, receiver)),
+            Err(err) => failed.push((path, err.to_string())),
         }
-        let mut set = tokio::task::JoinSet::new();
-        for worker in &self.workers {
-            let worker = worker.clone();
-            let message = message.clone();
-            set.spawn(async move { worker.ask(message).await });
-        }
-        let mut last_error = None;
-        while let Some(outcome) = set.join_next().await {
-            match outcome {
-                Ok(Ok(response)) => {
-                    set.abort_all();
-                    return Ok(RouterResponse::Routed(response));
-                }
-                Ok(Err(error)) => last_error = Some(error),
-                Err(join_error) => {
-                    last_error = Some(Error::Functional {
-                        description: format!(
-                            "broadcast worker panicked: {join_error}"
-                        ),
-                    });
-                }
+    }
+    if receivers.is_empty() {
+        return Err(Error::PartialDelivery {
+            delivered: Vec::new(),
+            failed,
+        });
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for (path, receiver) in receivers {
+        set.spawn(async move { (path, receiver.await) });
+    }
+    let mut last_error = None;
+    while let Some(outcome) = set.join_next().await {
+        match outcome {
+            Ok((_path, Ok(Ok(response)))) => {
+                set.abort_all();
+                return Ok(response);
+            }
+            Ok((_path, Ok(Err(error)))) => last_error = Some(error),
+            Ok((_path, Err(recv_error))) => {
+                last_error = Some(Error::Send {
+                    reason: recv_error.to_string(),
+                });
+            }
+            Err(join_error) => {
+                last_error = Some(Error::Functional {
+                    description: format!(
+                        "broadcast worker panicked: {join_error}"
+                    ),
+                });
             }
         }
-        Err(last_error.unwrap_or_else(|| Error::Functional {
-            description: "broadcast reached no worker".to_owned(),
-        }))
     }
+    Err(last_error.unwrap_or_else(|| Error::PartialDelivery {
+        delivered: Vec::new(),
+        failed,
+    }))
 }

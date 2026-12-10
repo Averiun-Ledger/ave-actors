@@ -29,6 +29,7 @@ prometheus = ["dep:prometheus-client"]
 
 [dev-dependencies]
 borsh = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 criterion = { workspace = true }
 serde_json = "1.0"
 test-log = { workspace = true }

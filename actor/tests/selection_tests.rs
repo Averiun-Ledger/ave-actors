@@ -94,8 +94,21 @@ async fn test_register_resolve_unregister() {
     let resolved = sel.resolve::<SelActor>().await;
     assert_eq!(resolved.len(), 1);
 
-    // Duplicate registration is rejected, not hijacked.
-    assert!(system.register_name("pagos", actor_ref.path()).is_err());
+    // Re-registering the same name for the same incarnation is idempotent:
+    // `pre_start` may run again after a supervised restart.
+    system.register_name("pagos", actor_ref.path()).unwrap();
+
+    // Registering the same name for another actor is still rejected.
+    let other = system
+        .create_root_actor(
+            "other",
+            SelActor {
+                hits: Arc::new(Mutex::new(0)),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(system.register_name("pagos", other.path()).is_err());
 
     // Invalid names are rejected.
     assert!(
@@ -187,9 +200,18 @@ async fn test_concurrent_register_name_has_single_winner() {
     let harness = TestSystem::start();
     let system = harness.system();
 
-    let actor_ref = system
+    let actor_a = system
         .create_root_actor(
-            "racer",
+            "racer-a",
+            SelActor {
+                hits: Arc::new(Mutex::new(0)),
+            },
+        )
+        .await
+        .unwrap();
+    let actor_b = system
+        .create_root_actor(
+            "racer-b",
             SelActor {
                 hits: Arc::new(Mutex::new(0)),
             },
@@ -197,21 +219,33 @@ async fn test_concurrent_register_name_has_single_winner() {
         .await
         .unwrap();
 
-    // Ten tasks racing the same name: exactly one registration wins, the
-    // rest get `Exists` — the name is never duplicated nor hijacked.
+    // Ten tasks racing the same name across two actors: every successful
+    // registration must point at the same path (the name is never
+    // duplicated or hijacked). Registrations for the same winning
+    // incarnation are idempotent, so more than one can succeed.
     let mut set = tokio::task::JoinSet::new();
-    for _ in 0..10 {
+    for i in 0..10 {
         let system = system.clone();
-        let path = actor_ref.path();
-        set.spawn(async move { system.register_name("race", path).is_ok() });
+        let path = if i % 2 == 0 {
+            actor_a.path()
+        } else {
+            actor_b.path()
+        };
+        set.spawn(async move {
+            system.register_name("race", path.clone()).map(|()| path)
+        });
     }
-    let mut wins = 0;
+    let mut winners = std::collections::HashSet::new();
     while let Some(outcome) = set.join_next().await {
-        if outcome.expect("registration task panicked") {
-            wins += 1;
+        if let Ok(path) = outcome.expect("registration task panicked") {
+            winners.insert(path);
         }
     }
-    assert_eq!(wins, 1, "exactly one concurrent registration must win");
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one actor incarnation may own a name"
+    );
 
     harness.shutdown().await;
 }
@@ -278,6 +312,224 @@ async fn test_dead_names_prune_and_reregister() {
         actor_ref2.ask(SelMsg::Count).await.unwrap(),
         SelResp::Hits(1)
     );
+
+    harness.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Partial fan-out is reported, not aborted at the first error
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct TinyActor {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    blocks: Option<Arc<AtomicUsize>>,
+}
+
+impl NotPersistentActor for TinyActor {}
+
+#[async_trait]
+impl Actor for TinyActor {
+    type Message = SelMsg;
+    type Response = SelResp;
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("TinyActor", id = %id)
+    }
+
+    fn mailbox_capacity() -> usize {
+        1
+    }
+
+    fn mailbox_overflow_strategy() -> ave_actors_actor::OverflowStrategy {
+        ave_actors_actor::OverflowStrategy::Fail
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for TinyActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: SelMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<SelResp, Error> {
+        if matches!(msg, SelMsg::Ping)
+            && let Some(blocks) = &self.blocks
+        {
+            blocks.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.notified().await;
+            return Ok(SelResp::Pong);
+        }
+        Ok(SelResp::Hits(0))
+    }
+}
+
+#[test(tokio::test)]
+async fn test_selection_tell_reports_partial_delivery() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    system
+        .create_root_actor(
+            "ok",
+            TinyActor {
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+                blocks: None,
+            },
+        )
+        .await
+        .unwrap();
+    let blocks = Arc::new(AtomicUsize::new(0));
+    let tiny = system
+        .create_root_actor(
+            "tiny",
+            TinyActor {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                blocks: Some(Arc::clone(&blocks)),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Occupy the handler, then fill the single mailbox slot.
+    tiny.tell(SelMsg::Ping).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("tiny handler must start");
+    assert_eq!(blocks.load(Ordering::SeqCst), 1);
+    tiny.tell(SelMsg::Ping).await.unwrap();
+
+    let selection = system.select_pattern("/user/*");
+    let result = selection.tell::<TinyActor>(SelMsg::Ping).await;
+    match result {
+        Err(Error::PartialDelivery { delivered, failed }) => {
+            assert!(
+                delivered.contains(&ActorPath::from("/user/ok")),
+                "the healthy actor must have accepted the message"
+            );
+            assert_eq!(
+                failed.len(),
+                1,
+                "the full mailbox must be reported as failed"
+            );
+            assert_eq!(failed[0].0, ActorPath::from("/user/tiny"));
+        }
+        other => panic!("expected PartialDelivery, got {other:?}"),
+    }
+
+    release.notify_one();
+    helpers::assert_eventually(
+        "second queued message must start",
+        std::time::Duration::from_secs(2),
+        || async { (blocks.load(Ordering::SeqCst) == 2).then_some(()) },
+    )
+    .await;
+    release.notify_one();
+    harness.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Registering the same name in pre_start is idempotent across restart
+// ---------------------------------------------------------------------------
+
+use ave_actors_actor::{NoIntervalStrategy, Strategy, SupervisionStrategy};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[derive(Clone)]
+struct NamedActor {
+    attempts: Arc<AtomicUsize>,
+    fail_first: Arc<AtomicBool>,
+}
+
+impl NotPersistentActor for NamedActor {}
+
+#[async_trait]
+impl Actor for NamedActor {
+    type Message = SelMsg;
+    type Response = SelResp;
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("NamedActor", id = %id)
+    }
+
+    fn supervision_strategy() -> SupervisionStrategy {
+        SupervisionStrategy::Retry(Strategy::NoInterval(
+            NoIntervalStrategy::new(1),
+        ))
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        // The recommended pattern: register on every (re)start.
+        ctx.system().register_name("orders", ctx.path().clone())?;
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_first.swap(false, Ordering::SeqCst) {
+            return Err(Error::Functional {
+                description: "first start fails".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for NamedActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: SelMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<SelResp, Error> {
+        match msg {
+            SelMsg::Ping => Ok(SelResp::Pong),
+            SelMsg::Count => Ok(SelResp::Hits(0)),
+        }
+    }
+}
+
+#[test(tokio::test)]
+async fn test_register_name_in_pre_start_survives_restart() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let actor = system
+        .create_root_actor(
+            "named",
+            NamedActor {
+                attempts: Arc::clone(&attempts),
+                fail_first: Arc::new(AtomicBool::new(true)),
+            },
+        )
+        .await
+        .expect("supervised restart must accept the idempotent name");
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let resolved = system.select_name("orders").resolve::<NamedActor>().await;
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].path(), actor.path());
 
     harness.shutdown().await;
 }

@@ -6,8 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ave_actors_actor::{
     Actor, ActorContext, ActorPath, ActorRef, ActorSystemConfig, Error,
-    Handler, IntervalStrategy, Message, NotPersistentActor, Response, Strategy,
-    SupervisionStrategy, TestSystem,
+    Handler, IntervalStrategy, Message, NotPersistentActor, Response, Router,
+    RoutingStrategy, Strategy, SupervisionStrategy, TestSystem,
 };
 use test_log::test;
 use tokio::sync::Mutex;
@@ -147,6 +147,17 @@ impl Handler<Self> for TargetActor {
                 ctx.stop(None).await;
             }
             TargetMsg::Fail => {
+                // Escalate a real fault: a plain handler `Err` does not
+                // change lifecycle. The router parent restarts the child.
+                if let Ok(parent) =
+                    ctx.get_parent::<Router<TargetActor>>().await
+                {
+                    let _ = parent
+                        .emit_fail(Error::FunctionalCritical {
+                            description: "forced failure".to_owned(),
+                        })
+                        .await;
+                }
                 return Err(Error::FunctionalCritical {
                     description: "forced failure".to_owned(),
                 });
@@ -413,10 +424,22 @@ async fn test_no_notification_on_target_restart() -> Result<(), Error> {
     };
     let watcher_ref = system.create_root_actor("watcher", watcher).await?;
 
-    let target = TargetActor {
-        stopped: Arc::new(Mutex::new(false)),
-    };
-    let target_ref = system.create_root_actor("target", target).await?;
+    // The target is a pooled router child: a fault makes the router restart
+    // it in place, which must not fire the watcher.
+    let _router_ref = system
+        .create_root_actor(
+            "targets",
+            Router::pooled(
+                vec![TargetActor {
+                    stopped: Arc::new(Mutex::new(false)),
+                }],
+                RoutingStrategy::RoundRobin,
+            ),
+        )
+        .await?;
+    let target_ref: ActorRef<TargetActor> = system
+        .get_actor(&ActorPath::from("/user/targets/pool-0"))
+        .await?;
 
     watcher_ref
         .tell(WatchMsg::Watch(target_ref.clone()))

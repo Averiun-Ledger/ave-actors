@@ -12,7 +12,7 @@ pub type CollectionEntryResult = Result<CollectionEntry, Error>;
 pub type CollectionIter<'a> =
     Box<dyn Iterator<Item = CollectionEntryResult> + 'a>;
 
-/// Single write operation inside an atomic [`DbManager::write_batch`] call.
+/// Single write operation inside an atomic [`BatchWrite::write_batch`] call.
 ///
 /// `collection` / `store` are backend collection/state names (e.g.
 /// `"store_events"`), `prefix` scoping is supplied separately to
@@ -35,6 +35,29 @@ pub enum BatchOp<'a> {
         store: &'a str,
         /// Encoded snapshot/metadata bytes.
         data: &'a [u8],
+    },
+    /// Delete the single value held by state store `store`.
+    DeleteState {
+        /// Backend state name.
+        store: &'a str,
+    },
+    /// Delete the inclusive event-key range `[start, end]` in `collection`.
+    DeleteEventRange {
+        /// Backend collection name.
+        collection: &'a str,
+        /// First logical event key (inclusive).
+        start: &'a str,
+        /// Last logical event key (inclusive).
+        end: &'a str,
+    },
+    /// Compare the fencing state value with `expected` before applying the
+    /// rest of the batch. A missing or different value fails the whole
+    /// batch atomically.
+    CheckFence {
+        /// Backend state name holding the fence generation.
+        store: &'a str,
+        /// Expected raw value (the store encodes its generation with Borsh).
+        expected: &'a [u8],
     },
 }
 
@@ -198,6 +221,33 @@ pub trait State: Sync + Send + 'static {
 
     /// Removes all data from this state store. Succeeds silently if the store is already empty.
     fn purge(&mut self) -> Result<(), Error>;
+
+    /// Atomically replaces the value only when it still equals `old`.
+    ///
+    /// `old == None` means "only if absent". Returns `true` when the write
+    /// happened, `false` when the comparison failed. The default
+    /// implementation is a non-atomic get+put fallback for third-party
+    /// backends; built-in backends override it inside their native
+    /// transaction/lock.
+    fn compare_and_swap(
+        &mut self,
+        old: Option<&[u8]>,
+        new: &[u8],
+    ) -> Result<bool, Error> {
+        match self.get() {
+            Ok(current) if old == Some(current.as_slice()) => {
+                self.put(new)?;
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(Error::EntryNotFound { .. }) if old.is_none() => {
+                self.put(new)?;
+                Ok(true)
+            }
+            Err(Error::EntryNotFound { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// Ordered key-value storage used to persist event sequences.
@@ -220,7 +270,7 @@ pub trait Collection: Sync + Send + 'static {
     /// Removes the entry for `key`.
     ///
     /// Returns [`Error::EntryNotFound`] if the key does not exist. Same
-    /// check-then-delete caveat as [`State::del`](State::del) under
+    /// check-then-delete caveat as [`State::del`] under
     /// concurrent writers.
     fn del(&mut self, key: &str) -> Result<(), Error>;
 
@@ -596,6 +646,95 @@ macro_rules! test_store_trait {
                     Collection::get(&store, "key3"),
                     Err(Error::EntryNotFound { key }) if key == "test.key3"
                 ));
+                assert!(manager.stop().is_ok())
+            }
+
+            #[test]
+            fn test_inverted_range_is_empty_and_noop() {
+                let manager = <$type>::default();
+                let mut store: $type2 =
+                    manager.create_collection("test", "test").unwrap();
+                Collection::put(&mut store, "a", b"1").unwrap();
+                let items: Vec<_> = store
+                    .iter_range("z", "a", false)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert!(items.is_empty());
+                store.del_range("z", "a").unwrap();
+                assert_eq!(Collection::get(&store, "a").unwrap(), b"1");
+                assert!(manager.stop().is_ok())
+            }
+
+            #[test]
+            fn test_quantity_zero_and_isize_min() {
+                let manager = <$type>::default();
+                let mut store: $type2 =
+                    manager.create_collection("test", "test").unwrap();
+                Collection::put(&mut store, "a", b"1").unwrap();
+                assert!(store.get_by_range(None, 0).unwrap().is_empty());
+                assert!(store.get_by_range(Some("a"), 0).unwrap().is_empty());
+                // Must not panic on `isize::MIN` (abs would overflow).
+                let _ = store.get_by_range(None, isize::MIN).unwrap();
+                assert!(manager.stop().is_ok())
+            }
+
+            #[test]
+            fn test_more_than_one_thousand_entries() {
+                let manager = <$type>::default();
+                let mut store: $type2 =
+                    manager.create_collection("test", "test").unwrap();
+                for i in 0..1001u32 {
+                    Collection::put(
+                        &mut store,
+                        &format!("{i:04}"),
+                        format!("v{i}").as_bytes(),
+                    )
+                    .unwrap();
+                }
+                let count = store
+                    .iter(false)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+                    .len();
+                assert_eq!(count, 1001);
+                assert_eq!(
+                    store.last().unwrap().map(|(key, _)| key),
+                    Some("1000".to_owned())
+                );
+                assert!(manager.stop().is_ok())
+            }
+
+            #[test]
+            fn test_unicode_keys_roundtrip() {
+                let manager = <$type>::default();
+                let mut store: $type2 =
+                    manager.create_collection("test", "test").unwrap();
+                let key = "clave-ñ-ü";
+                Collection::put(&mut store, key, b"value").unwrap();
+                assert_eq!(Collection::get(&store, key).unwrap(), b"value");
+                let items: Vec<_> = store
+                    .iter_range(key, key, false)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(items.len(), 1);
+                assert!(manager.stop().is_ok())
+            }
+
+            #[test]
+            fn test_neighbor_prefixes_are_isolated() {
+                let manager = <$type>::default();
+                let mut a: $type2 =
+                    manager.create_collection("test", "a").unwrap();
+                let mut ab: $type2 =
+                    manager.create_collection("test", "ab").unwrap();
+                Collection::put(&mut a, "k", b"a").unwrap();
+                Collection::put(&mut ab, "k", b"ab").unwrap();
+                assert_eq!(Collection::get(&a, "k").unwrap(), b"a");
+                assert_eq!(Collection::get(&ab, "k").unwrap(), b"ab");
+                assert_eq!(a.last().unwrap().unwrap().0, "k");
                 assert!(manager.stop().is_ok())
             }
 

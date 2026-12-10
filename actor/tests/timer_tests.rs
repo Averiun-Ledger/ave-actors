@@ -175,14 +175,21 @@ async fn test_schedule_periodic_and_cancel() -> Result<(), Error> {
     }
 
     actor_ref.tell(TimerMsg::Cancel).await?;
-    // timing: absence check — wait a full window so a stray tick would have
-    // fired before asserting the timer stayed cancelled.
+    let before = actor_ref.ask(TimerMsg::GetCounts).await?.ticks;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let resp = actor_ref.ask(TimerMsg::GetCounts).await?;
+    let after = actor_ref.ask(TimerMsg::GetCounts).await?.ticks;
+    // A tick already extracted by the scheduler before Cancel was processed
+    // may still be delivered once; after that the timer must stay silent.
     assert!(
-        resp.ticks < 10,
-        "timer should have been cancelled, got {} ticks",
-        resp.ticks
+        after <= before.saturating_add(1),
+        "cancelled periodic timer delivered extra ticks: before={before}, \
+         after={after}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stable = actor_ref.ask(TimerMsg::GetCounts).await?.ticks;
+    assert_eq!(
+        after, stable,
+        "cancelled periodic timer must not keep firing"
     );
 
     harness.shutdown().await;

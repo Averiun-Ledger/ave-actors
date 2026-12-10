@@ -3,7 +3,7 @@
 //! only observes delivery.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -146,13 +146,26 @@ impl Handler<Self> for FailWorker {
         &mut self,
         _sender: ActorPath,
         msg: FailMsg,
-        _ctx: &mut ActorContext<Self>,
+        ctx: &mut ActorContext<Self>,
     ) -> Result<(), Error> {
         match msg {
             FailMsg::Work => Ok(()),
-            FailMsg::Fail => Err(Error::Functional {
-                description: "intentional failure".to_owned(),
-            }),
+            FailMsg::Fail => {
+                // A plain `Err` only answers the ask; it does not change
+                // lifecycle. Escalate a real fault so the router's
+                // `on_child_fault` restarts this worker.
+                if let Ok(parent) = ctx.get_parent::<Router<FailWorker>>().await
+                {
+                    let _ = parent
+                        .emit_fail(Error::Functional {
+                            description: "intentional failure".to_owned(),
+                        })
+                        .await;
+                }
+                Err(Error::Functional {
+                    description: "intentional failure".to_owned(),
+                })
+            }
         }
     }
 }
@@ -371,6 +384,47 @@ async fn test_membership_add_remove_count() {
 }
 
 #[test(tokio::test)]
+async fn test_removed_pooled_worker_is_not_respawned() {
+    let harness = TestSystem::start();
+    let hits = Arc::new(AtomicU64::new(0));
+    let factory_hits = Arc::clone(&hits);
+    let factory: Arc<dyn Fn() -> CountingWorker + Send + Sync> =
+        Arc::new(move || CountingWorker {
+            hits: Arc::clone(&factory_hits),
+        });
+    let router = harness
+        .system()
+        .create_root_actor(
+            "pool_router",
+            Router::pooled_with(vec![factory], RoutingStrategy::RoundRobin),
+        )
+        .await
+        .unwrap();
+    let worker_path = ActorPath::from("/user/pool_router/pool-0");
+    let worker: ActorRef<CountingWorker> =
+        harness.system().get_actor(&worker_path).await.unwrap();
+
+    router
+        .tell(RouterMsg::RemoveWorker(worker_path.clone()))
+        .await
+        .unwrap();
+    worker.ask_stop().await.unwrap();
+    // A notification queued before removal must not resurrect the worker.
+    router
+        .tell(RouterMsg::WorkerStopped(worker_path))
+        .await
+        .unwrap();
+
+    let response = router.ask(RouterMsg::WorkerCount).await.unwrap();
+    assert!(
+        matches!(response, RouterResponse::Count(0)),
+        "removed pooled worker must not be respawned: {response:?}"
+    );
+
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
 async fn test_set_strategy_switches_routing() {
     let harness = TestSystem::start();
     let (probes, router) = probe_router(
@@ -473,6 +527,176 @@ async fn test_faulted_pool_child_restarts() {
         },
     )
     .await;
+
+    harness.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Broadcast completes every enqueue before racing responses
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum BroadcastMsg {
+    Block,
+    Ping(u64),
+}
+
+impl Message for BroadcastMsg {}
+
+#[derive(Clone)]
+struct BlockWorker {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    seen: Arc<tokio::sync::Mutex<Vec<u64>>>,
+    blocks: Arc<AtomicUsize>,
+    ping_signal: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl NotPersistentActor for BlockWorker {}
+
+#[async_trait]
+impl Actor for BlockWorker {
+    type Message = BroadcastMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("BlockWorker", id = %id)
+    }
+
+    fn mailbox_capacity() -> usize {
+        1
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for BlockWorker {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: BroadcastMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        match msg {
+            BroadcastMsg::Block => {
+                self.blocks.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            BroadcastMsg::Ping(id) => {
+                self.seen.lock().await.push(id);
+                if let Some(signal) = &self.ping_signal {
+                    signal.notify_one();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test(tokio::test)]
+async fn test_broadcast_waits_for_all_enqueues() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let fast_seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let slow_seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let fast_release = Arc::new(tokio::sync::Notify::new());
+    fast_release.notify_one();
+    let fast_ping = Arc::new(tokio::sync::Notify::new());
+    let slow_blocks = Arc::new(AtomicUsize::new(0));
+
+    let fast = system
+        .create_root_actor(
+            "fast",
+            BlockWorker {
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: fast_release,
+                seen: Arc::clone(&fast_seen),
+                blocks: Arc::new(AtomicUsize::new(0)),
+                ping_signal: Some(Arc::clone(&fast_ping)),
+            },
+        )
+        .await
+        .unwrap();
+    let slow = system
+        .create_root_actor(
+            "slow",
+            BlockWorker {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                seen: Arc::clone(&slow_seen),
+                blocks: Arc::clone(&slow_blocks),
+                ping_signal: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Occupy the slow handler and fill its single mailbox slot.
+    slow.tell(BroadcastMsg::Block).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("slow worker must start");
+    assert_eq!(slow_blocks.load(Ordering::SeqCst), 1);
+    slow.tell(BroadcastMsg::Block).await.unwrap();
+
+    let router = system
+        .create_root_actor(
+            "broadcast",
+            Router::new(vec![fast, slow], RoutingStrategy::Broadcast),
+        )
+        .await
+        .unwrap();
+
+    let ask = {
+        let router = router.clone();
+        tokio::spawn(async move {
+            router.ask(RouterMsg::Route(BroadcastMsg::Ping(7))).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), fast_ping.notified())
+        .await
+        .expect("fast worker must process the broadcast");
+    assert!(
+        !ask.is_finished(),
+        "broadcast must wait for the slow enqueue instead of returning \
+         after the fast response"
+    );
+
+    release.notify_one();
+    helpers::assert_eventually(
+        "second blocked message must start",
+        Duration::from_secs(2),
+        || async { (slow_blocks.load(Ordering::SeqCst) == 2).then_some(()) },
+    )
+    .await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !slow_seen.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("slow worker must eventually process the broadcast");
+
+    let response = tokio::time::timeout(Duration::from_secs(2), ask)
+        .await
+        .expect("broadcast ask must finish")
+        .expect("broadcast task");
+    assert!(response.is_ok());
+    assert_eq!(*fast_seen.lock().await, vec![7]);
+    assert_eq!(*slow_seen.lock().await, vec![7]);
 
     harness.shutdown().await;
 }

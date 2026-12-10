@@ -258,7 +258,7 @@ async fn tail_replay_restores_runtime_fields() {
     for (id, owner) in [(1, LIVE_KEY), (2, 9), (3, LIVE_KEY)] {
         actor.ask(SplitMsg::Register { id, owner }).await.unwrap();
     }
-    drop(actor);
+    actor.abort().await;
     // Crash: no pre-stop snapshot, the tail must replay on reboot.
     runner.abort();
     drop(system);
@@ -284,7 +284,7 @@ async fn unfixed_tail_replay_misplaces_split() {
     for (id, owner) in [(1, LIVE_KEY), (2, 9), (3, LIVE_KEY)] {
         actor.ask(SplitMsg::Register { id, owner }).await.unwrap();
     }
-    drop(actor);
+    actor.abort().await;
     runner.abort();
     drop(system);
 
@@ -311,7 +311,7 @@ async fn prestop_snapshot_keeps_split() {
     for (id, owner) in [(1, LIVE_KEY), (2, 9), (3, LIVE_KEY)] {
         actor.ask(SplitMsg::Register { id, owner }).await.unwrap();
     }
-    drop(actor);
+    actor.abort().await;
     // Graceful stop: the pre-stop snapshot absorbs the tail with live
     // keys, so the reboot finds everything up to date.
     system.stop_system();
@@ -338,7 +338,7 @@ async fn unfixed_prestop_snapshot_bakes_corruption() {
     for (id, owner) in [(1, LIVE_KEY), (2, 9), (3, LIVE_KEY)] {
         actor.ask(SplitMsg::Register { id, owner }).await.unwrap();
     }
-    drop(actor);
+    actor.abort().await;
     system.stop_system();
     runner.await.unwrap();
 

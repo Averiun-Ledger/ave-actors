@@ -13,9 +13,8 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-type MemoryData = Arc<
-    RwLock<HashMap<(String, String), Arc<RwLock<BTreeMap<String, Vec<u8>>>>>>,
->;
+type MemoryMap = Arc<RwLock<BTreeMap<String, Vec<u8>>>>;
+type MemoryData = Arc<RwLock<HashMap<(String, String), MemoryMap>>>;
 
 /// In-memory database manager backed by a shared `Arc<RwLock<...>>`.
 ///
@@ -85,24 +84,48 @@ impl DbManager<MemoryStore, MemoryStore> for MemoryManager {
         for scope in scopes {
             validate_key_prefix(scope.prefix)?;
         }
-        let mut data = self.data.write().map_err(|e| Error::Store {
-            source: None,
-            code: None,
-            operation: StoreOperation::LockData,
-            reason: e.to_string(),
-        })?;
-        // One lock for every scope: all-or-nothing by construction.
-        // Same coverage as per-actor purge (events, snapshots,
-        // metadata); fence rows stay, like `purge` does.
-        for scope in scopes {
-            for suffix in ["_events", "_states", "_metadata"] {
-                data.remove(&(
-                    format!("{}{}", scope.store, suffix),
-                    scope.prefix.to_owned(),
-                ));
+        // Collect the inner maps under the manager lock, then release it:
+        // clearing in place keeps existing handles connected (unlike
+        // removing the entries, which would split-brain old handles).
+        let maps: Vec<MemoryMap> = {
+            let data = self.data.read().map_err(|e| Error::Store {
+                source: None,
+                code: None,
+                operation: StoreOperation::LockManagerData,
+                reason: e.to_string(),
+            })?;
+            let mut maps = Vec::new();
+            for scope in scopes {
+                for suffix in ["_events", "_states", "_metadata"] {
+                    if let Some(inner) = data.get(&(
+                        format!("{}{}", scope.store, suffix),
+                        scope.prefix.to_owned(),
+                    )) {
+                        maps.push(Arc::clone(inner));
+                    }
+                }
             }
+            maps
+        };
+        // Deterministic order by pointer value; all maps are independent.
+        let mut maps = maps;
+        maps.sort_by_key(|map| Arc::as_ptr(map) as usize);
+        maps.dedup_by_key(|map| Arc::as_ptr(map) as usize);
+
+        // Acquire every lock before clearing anything: a lock failure must
+        // leave all scopes untouched (the trait promises all-or-nothing).
+        let mut guards = Vec::with_capacity(maps.len());
+        for map in &maps {
+            guards.push(map.write().map_err(|e| Error::Store {
+                source: None,
+                code: None,
+                operation: StoreOperation::LockData,
+                reason: e.to_string(),
+            })?);
         }
-        drop(data);
+        for guard in &mut guards {
+            guard.clear();
+        }
         Ok(())
     }
 }
@@ -123,14 +146,18 @@ impl BatchWrite for MemoryBatchWriter {
         prefix: &str,
         ops: &[BatchOp<'_>],
     ) -> Result<(), Error> {
+        validate_key_prefix(prefix)?;
         // Unique (name, prefix) stores touched, in deterministic lock order.
         let mut stores: Vec<(String, String)> = ops
             .iter()
             .map(|op| match op {
-                BatchOp::PutEvent { collection, .. } => {
+                BatchOp::PutEvent { collection, .. }
+                | BatchOp::DeleteEventRange { collection, .. } => {
                     ((*collection).to_owned(), prefix.to_owned())
                 }
-                BatchOp::PutState { store, .. } => {
+                BatchOp::PutState { store, .. }
+                | BatchOp::DeleteState { store }
+                | BatchOp::CheckFence { store, .. } => {
                     ((*store).to_owned(), prefix.to_owned())
                 }
             })
@@ -138,15 +165,10 @@ impl BatchWrite for MemoryBatchWriter {
         stores.sort();
         stores.dedup();
 
-        // Owned handles keep the inner maps alive while locked; lock in
-        // deterministic order so concurrent batches cannot deadlock.
         let mut owned = Vec::with_capacity(stores.len());
         for (name, store_prefix) in &stores {
             owned.push(self.manager.get_or_create_store(name, store_prefix)?);
         }
-        // Owned handles keep the inner maps alive while locked; lock in
-        // deterministic order so concurrent batches cannot deadlock.
-        // Scoped so the guards drop as soon as the batch is applied.
         {
             let mut guards = Vec::with_capacity(owned.len());
             for store in &owned {
@@ -158,55 +180,83 @@ impl BatchWrite for MemoryBatchWriter {
                 })?);
             }
 
-            // Apply with all locks held; no persistent failure mode remains.
-            // Index by store name once instead of scanning per op. The map is
-            // built from the same ops, so a miss is an internal invariant
-            // break: report it instead of panicking.
             let index: std::collections::HashMap<&str, usize> = stores
                 .iter()
                 .enumerate()
                 .map(|(pos, (name, _))| (name.as_str(), pos))
                 .collect();
+            let position = |name: &str| {
+                index.get(name).copied().ok_or_else(|| Error::Store {
+                    source: None,
+                    code: None,
+                    operation: StoreOperation::LockData,
+                    reason: "batch store missing (internal invariant broken)"
+                        .to_owned(),
+                })
+            };
+
+            // Verify every fence before mutating anything.
+            for op in ops {
+                if let BatchOp::CheckFence { store, expected } = op {
+                    let pos = position(store)?;
+                    match guards[pos].get(prefix) {
+                        Some(current) if current.as_slice() == *expected => {}
+                        Some(_) => {
+                            return Err(Error::Store {
+                                source: None,
+                                code: None,
+                                operation: StoreOperation::CheckFence,
+                                reason: "store fenced by a newer generation"
+                                    .to_owned(),
+                            });
+                        }
+                        None => {
+                            return Err(Error::Store {
+                                source: None,
+                                code: None,
+                                operation: StoreOperation::CheckFence,
+                                reason: "fence is missing; refusing write"
+                                    .to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+
             for op in ops {
                 match op {
+                    BatchOp::CheckFence { .. } => {}
                     BatchOp::PutEvent {
                         collection,
                         key,
                         data,
                     } => {
-                        let pos = index.get(collection).copied().ok_or_else(
-                            || Error::Store {
-                                source: None,
-                                code: None,
-                                operation: StoreOperation::LockData,
-                                reason:
-                                    "batch store missing for collection op \
-                                         (internal invariant broken)"
-                                        .to_owned(),
-                            },
-                        )?;
+                        let pos = position(collection)?;
                         guards[pos].insert(
                             format!("{prefix}.{key}"),
                             (*data).to_vec(),
                         );
                     }
                     BatchOp::PutState { store, data } => {
-                        let pos =
-                            index.get(store).copied().ok_or_else(|| {
-                                Error::Store {
-                                    source: None,
-                                    code: None,
-                                    operation: StoreOperation::LockData,
-                                    reason: "batch store missing for state op \
-                                         (internal invariant broken)"
-                                        .to_owned(),
-                                }
-                            })?;
+                        let pos = position(store)?;
                         guards[pos].insert(prefix.to_owned(), (*data).to_vec());
+                    }
+                    BatchOp::DeleteState { store } => {
+                        let pos = position(store)?;
+                        guards[pos].remove(prefix);
+                    }
+                    BatchOp::DeleteEventRange {
+                        collection,
+                        start,
+                        end,
+                    } => {
+                        let pos = position(collection)?;
+                        let start = format!("{prefix}.{start}");
+                        let end = format!("{prefix}.{end}");
+                        guards[pos].retain(|key, _| key < &start || key > &end);
                     }
                 }
             }
-            // Release all store locks before reporting success.
             drop(guards);
         }
         Ok(())
@@ -295,6 +345,32 @@ impl State for MemoryStore {
             .remove(&self.prefix);
         Ok(())
     }
+
+    fn compare_and_swap(
+        &mut self,
+        old: Option<&[u8]>,
+        new: &[u8],
+    ) -> Result<bool, Error> {
+        let mut lock = self.data.write().map_err(|e| Error::Store {
+            source: None,
+            code: None,
+            operation: StoreOperation::LockData,
+            reason: e.to_string(),
+        })?;
+        match (lock.get(&self.prefix), old) {
+            (None, None) => {
+                lock.insert(self.prefix.clone(), new.to_vec());
+                Ok(true)
+            }
+            (Some(current), Some(expected))
+                if current.as_slice() == expected =>
+            {
+                lock.insert(self.prefix.clone(), new.to_vec());
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 impl Collection for MemoryStore {
@@ -307,12 +383,13 @@ impl Collection for MemoryStore {
         })?;
         let collection_prefix = self.collection_prefix();
         let prefix_len = collection_prefix.len();
-        // BTreeMap range scan from the end: O(log n + 1) instead of
-        // cloning the whole map via `iter(true)`.
-        let upper = format!("{}~", collection_prefix);
+        // Walk backwards from the true end of the map and stop at the first
+        // key in this collection. The old `prefix~` upper bound silently
+        // excluded valid keys containing `~` or sorting after it.
         Ok(lock
-            .range(collection_prefix..upper)
-            .next_back()
+            .range(collection_prefix.clone()..)
+            .rev()
+            .find(|(key, _)| key.starts_with(&collection_prefix))
             .map(|(key, value)| (key[prefix_len..].to_owned(), value.clone())))
     }
 
@@ -441,6 +518,9 @@ impl Collection for MemoryStore {
         let collection_prefix = self.collection_prefix();
         let prefix_len = collection_prefix.len();
 
+        if start > end {
+            return Ok(Box::new(std::iter::empty()));
+        }
         let start_key = format!("{}.{}", self.prefix, start);
         let end_key = format!("{}.{}", self.prefix, end);
 
@@ -558,5 +638,63 @@ mod tests {
                 prefix: "missing",
             }])
             .unwrap();
+    }
+    #[test]
+    fn test_last_covers_tilde_and_later_keys() {
+        let manager = MemoryManager::default();
+        let mut store = manager.create_collection("test", "test").unwrap();
+        Collection::put(&mut store, "a", b"1").unwrap();
+        Collection::put(&mut store, "~", b"2").unwrap();
+        Collection::put(&mut store, "\u{7f}", b"3").unwrap();
+        assert_eq!(
+            store.last().unwrap().map(|(key, _)| key),
+            Some("\u{7f}".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_inverted_ranges_are_empty() {
+        let manager = MemoryManager::default();
+        let mut store = manager.create_collection("test", "test").unwrap();
+        Collection::put(&mut store, "a", b"1").unwrap();
+        let items: Vec<_> = store
+            .iter_range("z", "a", false)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(items.is_empty());
+        store.del_range("z", "a").unwrap();
+        assert_eq!(Collection::get(&store, "a").unwrap(), b"1");
+
+        let mut state = manager.create_state("test", "test").unwrap();
+        State::put(&mut state, b"v").unwrap();
+        assert_eq!(State::get(&state).unwrap(), b"v");
+    }
+
+    #[test]
+    fn test_purge_scopes_keeps_old_handles_connected() {
+        use crate::database::PurgeScope;
+        let manager = MemoryManager::default();
+        let mut events = manager.create_collection("a_events", "gov").unwrap();
+        let mut states = manager.create_state("a_states", "gov").unwrap();
+        Collection::put(&mut events, "0", b"v").unwrap();
+        State::put(&mut states, b"v").unwrap();
+
+        manager
+            .purge_scopes(&[PurgeScope {
+                store: "a",
+                prefix: "gov",
+            }])
+            .unwrap();
+
+        // The old handles must observe the same emptied maps, not a
+        // disconnected snapshot.
+        assert!(Collection::last(&events).unwrap().is_none());
+        assert!(matches!(
+            State::get(&states),
+            Err(Error::EntryNotFound { .. })
+        ));
+        Collection::put(&mut events, "1", b"new").unwrap();
+        assert_eq!(Collection::get(&events, "1").unwrap(), b"new");
     }
 }

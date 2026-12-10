@@ -113,7 +113,8 @@ async fn test_sink_basic_functionality() {
     let sink = actor_ref
         .register_sink("test_sink", None)
         .expect("valid sink");
-    sink.add("sub1", probe.clone());
+    sink.add("sub1", probe.clone())
+        .expect("subscriber registration must succeed");
 
     // Emit some events (sink registration needs no warm-up sleep: sends queue
     // in the sink buffer regardless).
@@ -159,7 +160,8 @@ async fn test_sink_with_failing_subscriber() {
     let sink = actor_ref
         .register_sink("failing_sink", None)
         .expect("valid sink");
-    sink.add("sub1", FailingSubscriber);
+    sink.add("sub1", FailingSubscriber)
+        .expect("subscriber registration must succeed");
 
     // Emit event - this should not crash the system even though
     // subscriber fails

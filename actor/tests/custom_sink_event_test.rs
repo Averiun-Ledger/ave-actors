@@ -73,7 +73,8 @@ async fn test_custom_sink_event() {
     let sink = actor_ref
         .register_sink("notifications", None)
         .expect("valid sink");
-    sink.add("sub1", probe.clone());
+    sink.add("sub1", probe.clone())
+        .expect("subscriber registration must succeed");
 
     actor_ref.ask(()).await.unwrap();
     actor_ref.ask(()).await.unwrap();

@@ -4,8 +4,8 @@
 use async_trait::async_trait;
 use ave_actors_actor::{
     Actor, ActorContext, ActorPath, Error, Event, Handler, Message, Response,
-    RetryPolicy, SinkEntry, Strategy, Subscriber, SupervisionStrategy,
-    TestProbe, TestSystem,
+    RetryPolicy, Router, RoutingStrategy, SinkEntry, Subscriber, TestProbe,
+    TestSystem,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -145,7 +145,8 @@ async fn test_external_sink_registration() {
     let sink = actor_ref
         .register_sink("ext_sink", None)
         .expect("valid sink");
-    sink.add("sub1", probe.clone());
+    sink.add("sub1", probe.clone())
+        .expect("subscriber registration must succeed");
 
     actor_ref.tell(TestMsg::Emit(42)).await.unwrap();
 
@@ -158,7 +159,9 @@ async fn test_external_sink_registration() {
 #[test(tokio::test)]
 async fn test_sink_survives_restart() {
     #[derive(Debug, Clone)]
-    struct FailingEmitter;
+    struct FailingEmitter {
+        restarts: Arc<AtomicU32>,
+    }
 
     impl ave_actors_actor::NotPersistentActor for FailingEmitter {}
 
@@ -178,10 +181,12 @@ async fn test_sink_survives_restart() {
             info_span!("FailingEmitter", id = %id)
         }
 
-        fn supervision_strategy() -> SupervisionStrategy {
-            SupervisionStrategy::Retry(Strategy::NoInterval(
-                ave_actors_actor::NoIntervalStrategy::new(1),
-            ))
+        async fn pre_restart(
+            &mut self,
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            self.restarts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -197,9 +202,18 @@ async fn test_sink_survives_restart() {
                 TestMsg::Emit(id) => {
                     ctx.publish_all(TestEvent { id });
                     if id == 1 {
-                        return Err(Error::Functional {
-                            description: "boom".to_owned(),
-                        });
+                        // A handler `Err` alone does not restart the actor;
+                        // escalate a real fault to the router parent, which
+                        // answers `ChildAction::Restart`.
+                        if let Ok(parent) =
+                            ctx.get_parent::<Router<FailingEmitter>>().await
+                        {
+                            let _ = parent
+                                .emit_fail(Error::Functional {
+                                    description: "boom".to_owned(),
+                                })
+                                .await;
+                        }
                     }
                     Ok(TestResponse)
                 }
@@ -210,9 +224,22 @@ async fn test_sink_survives_restart() {
 
     let harness = TestSystem::start();
     let system = harness.system();
+    let restarts = Arc::new(AtomicU32::new(0));
 
-    let actor_ref = system
-        .create_root_actor("failing_emitter", FailingEmitter)
+    let _router_ref = system
+        .create_root_actor(
+            "failing_emitter",
+            Router::pooled(
+                vec![FailingEmitter {
+                    restarts: Arc::clone(&restarts),
+                }],
+                RoutingStrategy::RoundRobin,
+            ),
+        )
+        .await
+        .unwrap();
+    let actor_ref: ave_actors_actor::ActorRef<FailingEmitter> = system
+        .get_actor(&ActorPath::from("/user/failing_emitter/pool-0"))
         .await
         .unwrap();
 
@@ -220,17 +247,26 @@ async fn test_sink_survives_restart() {
     let sink = actor_ref
         .register_sink("survivor", None)
         .expect("valid sink");
-    sink.add("sub1", probe.clone());
+    sink.add("sub1", probe.clone())
+        .expect("subscriber registration must succeed");
 
-    // First message triggers a failure, actor restarts.
-    let _ = actor_ref.tell(TestMsg::Emit(1)).await;
+    // First message triggers a real fault, so the router restarts the child.
+    actor_ref.tell(TestMsg::Emit(1)).await.unwrap();
 
-    // Second message should still reach the *same* sink.
-    let _ = actor_ref.tell(TestMsg::Emit(2)).await;
+    helpers::assert_eventually(
+        "target restarted exactly once",
+        Duration::from_secs(2),
+        || async { (restarts.load(Ordering::SeqCst) == 1).then_some(()) },
+    )
+    .await;
+
+    // Second message must still reach the *same* sink.
+    actor_ref.tell(TestMsg::Emit(2)).await.unwrap();
 
     let evts = probe.expect_count(2, Duration::from_secs(2)).await.unwrap();
     assert_eq!(evts[0].id, 1);
     assert_eq!(evts[1].id, 2);
+    assert_eq!(restarts.load(Ordering::SeqCst), 1);
 
     harness.shutdown().await;
 }
@@ -248,9 +284,12 @@ async fn test_parallel_dispatch() {
     let sink = actor_ref
         .register_sink("parallel_sink", None)
         .expect("valid sink");
-    sink.add("slow1", SlowSubscriber { delay_ms: 200 });
-    sink.add("slow2", SlowSubscriber { delay_ms: 200 });
-    sink.add("slow3", SlowSubscriber { delay_ms: 200 });
+    sink.add("slow1", SlowSubscriber { delay_ms: 200 })
+        .expect("subscriber registration must succeed");
+    sink.add("slow2", SlowSubscriber { delay_ms: 200 })
+        .expect("subscriber registration must succeed");
+    sink.add("slow3", SlowSubscriber { delay_ms: 200 })
+        .expect("subscriber registration must succeed");
 
     let start = Instant::now();
     actor_ref.tell(TestMsg::Emit(1)).await.unwrap();
@@ -304,7 +343,7 @@ impl Handler<Self> for FilteredActor {
         ctx: &mut ActorContext<Self>,
     ) -> Result<TestResponse, Error> {
         let _ = ctx.publish_filtered(
-            |name: &str| name.starts_with("audit"),
+            |name: &str| name.starts_with("ops"),
             TestEvent { id: 99 },
         );
         Ok(TestResponse)
@@ -321,27 +360,30 @@ async fn test_publish_filtered() {
         .await
         .unwrap();
 
-    let audit_probe = TestProbe::<TestEvent>::new();
+    let ops_probe = TestProbe::<TestEvent>::new();
     let metrics_probe = TestProbe::<TestEvent>::new();
 
-    let audit_sink =
-        actor_ref.register_sink("audit", None).expect("valid sink");
-    audit_sink.add("sub1", audit_probe.clone());
+    let ops_sink = actor_ref.register_sink("ops", None).expect("valid sink");
+    ops_sink
+        .add("sub1", ops_probe.clone())
+        .expect("subscriber registration must succeed");
 
     let metrics_sink = actor_ref
         .register_sink("metrics", None)
         .expect("valid sink");
-    metrics_sink.add("sub1", metrics_probe.clone());
+    metrics_sink
+        .add("sub1", metrics_probe.clone())
+        .expect("subscriber registration must succeed");
 
     actor_ref.tell(FilteredMsg).await.unwrap();
 
-    let audit_evts = audit_probe
+    let ops_evts = ops_probe
         .expect_count(1, Duration::from_secs(2))
         .await
         .unwrap();
 
-    assert_eq!(audit_evts.len(), 1);
-    assert_eq!(audit_evts[0].id, 99);
+    assert_eq!(ops_evts.len(), 1);
+    assert_eq!(ops_evts[0].id, 99);
     metrics_probe
         .expect_no_msg(Duration::from_millis(200))
         .await
@@ -422,11 +464,13 @@ async fn test_sink_entry_filter() {
     let sink = actor_ref
         .register_sink("filter_sink", None)
         .expect("valid sink");
-    sink.add("all", all_probe.clone());
+    sink.add("all", all_probe.clone())
+        .expect("subscriber registration must succeed");
     sink.add_entry(
         SinkEntry::new("high", high_probe.clone())
             .filter(|e: &TestEvent| e.id > 5),
-    );
+    )
+    .expect("subscriber registration must succeed");
 
     actor_ref.tell(TestMsg::Emit(3)).await.unwrap();
     actor_ref.tell(TestMsg::Emit(7)).await.unwrap();
@@ -459,7 +503,8 @@ async fn test_remove_sink() {
 
     let probe = TestProbe::<TestEvent>::new();
     let sink = actor_ref.register_sink("tmp", None).expect("valid sink");
-    sink.add("sub1", probe.clone());
+    sink.add("sub1", probe.clone())
+        .expect("subscriber registration must succeed");
 
     actor_ref.tell(TestMsg::Emit(1)).await.unwrap();
     let first = probe.expect_count(1, Duration::from_secs(2)).await.unwrap();
@@ -500,7 +545,8 @@ async fn test_retry_policy_delivers_after_failures() {
                 backoff: Duration::from_millis(10),
             })
             .expect("valid retry policy"),
-    );
+    )
+    .expect("subscriber registration must succeed");
 
     actor_ref.tell(TestMsg::Emit(100)).await.unwrap();
 
@@ -582,10 +628,14 @@ async fn test_actor_routes_to_named_sink() {
     let sink_b_probe = TestProbe::<TestEvent>::new();
 
     let sink_a = actor_ref.register_sink("sink_a", None).expect("valid sink");
-    sink_a.add("sub", sink_a_probe.clone());
+    sink_a
+        .add("sub", sink_a_probe.clone())
+        .expect("subscriber registration must succeed");
 
     let sink_b = actor_ref.register_sink("sink_b", None).expect("valid sink");
-    sink_b.add("sub", sink_b_probe.clone());
+    sink_b
+        .add("sub", sink_b_probe.clone())
+        .expect("subscriber registration must succeed");
 
     actor_ref
         .tell(RouteMsg {
@@ -639,9 +689,12 @@ async fn test_one_subscriber_fails_others_ok() {
     let sink = actor_ref
         .register_sink("fanout_sink", None)
         .expect("valid sink");
-    sink.add("ok_a", ok_probe_a.clone());
-    sink.add("failing", FailingSubscriber);
-    sink.add("ok_b", ok_probe_b.clone());
+    sink.add("ok_a", ok_probe_a.clone())
+        .expect("subscriber registration must succeed");
+    sink.add("failing", FailingSubscriber)
+        .expect("subscriber registration must succeed");
+    sink.add("ok_b", ok_probe_b.clone())
+        .expect("subscriber registration must succeed");
 
     actor_ref.tell(TestMsg::Emit(77)).await.unwrap();
 
@@ -674,7 +727,8 @@ async fn test_register_sink_with_buffer_delivers_events() {
     let sink = actor_ref
         .register_sink_with_buffer("buffered_sink", None, 8)
         .expect("valid sink");
-    sink.add("sub1", probe.clone());
+    sink.add("sub1", probe.clone())
+        .expect("subscriber registration must succeed");
 
     actor_ref.tell(TestMsg::Emit(7)).await.unwrap();
 
@@ -718,11 +772,13 @@ async fn test_panicking_filter_does_not_kill_sink() {
     let sink = actor_ref
         .register_sink("panic_sink", None)
         .expect("valid sink");
-    sink.add("ok", ok_probe.clone());
+    sink.add("ok", ok_probe.clone())
+        .expect("subscriber registration must succeed");
     sink.add_entry(
         SinkEntry::new("panicker", panicker_probe.clone())
             .filter(|_: &TestEvent| panic!("intentional filter panic")),
-    );
+    )
+    .expect("subscriber registration must succeed");
 
     actor_ref.tell(TestMsg::Emit(1)).await.unwrap();
     actor_ref.tell(TestMsg::Emit(2)).await.unwrap();
@@ -775,8 +831,10 @@ async fn test_slow_subscriber_does_not_block_fast_subscriber() {
             release: Arc::clone(&release),
             armed: Arc::new(AtomicU32::new(0)),
         },
-    );
-    sink.add("fast", fast_probe.clone());
+    )
+    .expect("subscriber registration must succeed");
+    sink.add("fast", fast_probe.clone())
+        .expect("subscriber registration must succeed");
 
     // The blocked subscriber never finishes event 1 during the test; the
     // fast subscriber must still receive every event (no head-of-line
@@ -844,7 +902,8 @@ async fn test_retry_preserves_per_subscriber_order() {
                 backoff: Duration::from_millis(10),
             })
             .expect("valid retry policy"),
-    );
+    )
+    .expect("subscriber registration must succeed");
 
     actor_ref.tell(TestMsg::Emit(1)).await.unwrap();
     actor_ref.tell(TestMsg::Emit(2)).await.unwrap();
@@ -905,7 +964,8 @@ async fn test_add_remove_during_slow_filter() {
                 }
                 true
             },
-        ));
+        ))
+        .expect("subscriber registration must succeed");
     }
 
     actor_ref.tell(TestMsg::Emit(1)).await.unwrap();
@@ -924,7 +984,8 @@ async fn test_add_remove_during_slow_filter() {
     // Management operations must not block behind user filter code.
     tokio::time::timeout(Duration::from_secs(2), async {
         tokio::task::spawn_blocking(move || {
-            sink.add("late", TestProbe::<TestEvent>::new());
+            sink.add("late", TestProbe::<TestEvent>::new())
+                .expect("subscriber registration must succeed");
             sink.remove_entry("slow_filter");
         })
         .await

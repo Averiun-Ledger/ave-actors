@@ -228,7 +228,9 @@ async fn test_garbage_metadata_reports_decode_metadata() {
         .create_root_actor("corrupt-meta", CorruptActor::initial(()))
         .await;
     match result {
-        Err(ActorError::StoreOperation { operation, reason }) => {
+        Err(ActorError::StoreOperation {
+            operation, reason, ..
+        }) => {
             assert_eq!(
                 operation, "store_init",
                 "init must report its own operation"

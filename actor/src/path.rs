@@ -39,8 +39,11 @@ impl<'de> Deserialize<'de> for ActorPath {
     where
         D: serde::Deserializer<'de>,
     {
+        use serde::de::Error as DeError;
         let vec = Vec::<String>::deserialize(deserializer)?;
-        Ok(Self(Arc::from(vec)))
+        let path = Self(Arc::from(vec));
+        path.validate().map_err(D::Error::custom)?;
+        Ok(path)
     }
 }
 
@@ -127,7 +130,7 @@ impl ActorPath {
     /// Validates that `segment` is a legal `ActorPath` component.
     ///
     /// Allowed characters are ASCII alphanumeric, `_` and `-`. The segment
-    /// must be non-empty and no longer than [`MAX_SEGMENT_LENGTH`].
+    /// must be non-empty and no longer than 256 bytes.
     pub fn validate_segment(segment: &str) -> Result<(), Error> {
         if segment.is_empty() {
             return Err(Error::InvalidConfiguration {
@@ -158,7 +161,7 @@ impl ActorPath {
     }
 
     /// Validates the full path: each segment must be legal and the depth must
-    /// not exceed [`MAX_PATH_DEPTH`].
+    /// not exceed 255 segments.
     pub fn validate(&self) -> Result<(), Error> {
         if self.0.len() > MAX_PATH_DEPTH {
             return Err(Error::InvalidConfiguration {
@@ -442,6 +445,38 @@ mod tests {
         let json = serde_json::to_string(&path).unwrap();
         let decoded: ActorPath = serde_json::from_str(&json).unwrap();
         assert_eq!(path, decoded);
+    }
+
+    #[test]
+    fn test_deserialize_rejects_invalid_segments() {
+        for payload in [
+            r#"[""]"#,
+            r#"["a/b"]"#,
+            r#"["with space"]"#,
+            r#"["with.dot"]"#,
+        ] {
+            let result: Result<ActorPath, _> = serde_json::from_str(payload);
+            assert!(
+                result.is_err(),
+                "payload {payload} must be rejected by deserialization"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deserialize_rejects_excessive_depth() {
+        let segments: Vec<String> =
+            (0..256).map(|i| format!("seg{i}")).collect();
+        let payload = serde_json::to_string(&segments).unwrap();
+        let result: Result<ActorPath, _> = serde_json::from_str(&payload);
+        assert!(result.is_err(), "depth 256 must be rejected");
+    }
+
+    #[test]
+    fn test_deserialize_accepts_valid_path() {
+        let payload = r#"["user","a_b","child-1"]"#;
+        let decoded: ActorPath = serde_json::from_str(payload).unwrap();
+        assert_eq!(decoded.to_string(), "/user/a_b/child-1");
     }
 
     #[test]

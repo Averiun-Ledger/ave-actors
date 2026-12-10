@@ -13,7 +13,7 @@ repository = "https://github.com/Averiun-Ledger/ave-actors"
 
 [dependencies]
 ave-actors-actor = { path = "actor", version = "0.6.0" }
-ave-actors-store = { path = "store", version = "0.6.0" }
+ave-actors-store = { path = "store", version = "0.6.0", optional = true }
 ave-actors-rocksdb = { path = "databases/rocksdb_db", version = "0.5.0", optional = true }
 ave-actors-sqlite = { path = "databases/sqlite_db", version = "0.7.0", optional = true }
 prometheus-client = { workspace = true, optional = true }
@@ -21,19 +21,35 @@ tokio-util = { workspace = true, optional = true }
 
 [features]
 default = ["sqlite"]
-rocksdb = ["dep:ave-actors-rocksdb", "ave-actors-rocksdb/rocksdb"]
-export-rocksdb = ["dep:ave-actors-rocksdb", "ave-actors-rocksdb/export-rocksdb"]
-sqlite = ["dep:ave-actors-sqlite", "ave-actors-sqlite/sqlite"]
-export-sqlite = ["dep:ave-actors-sqlite", "ave-actors-sqlite/export-sqlite"]
+rocksdb = [
+    "dep:ave-actors-store",
+    "dep:ave-actors-rocksdb",
+    "ave-actors-rocksdb/rocksdb",
+]
+export-rocksdb = [
+    "rocksdb",
+    "ave-actors-rocksdb/export-rocksdb",
+]
+sqlite = [
+    "dep:ave-actors-store",
+    "dep:ave-actors-sqlite",
+    "ave-actors-sqlite/sqlite",
+]
+export-sqlite = [
+    "sqlite",
+    "ave-actors-sqlite/export-sqlite",
+]
 prometheus = [
     "dep:prometheus-client",
     "dep:tokio-util",
+    "dep:ave-actors-store",
     "ave-actors-actor/prometheus",
     "ave-actors-store/prometheus",
 ]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
+tokio-util = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 
@@ -74,7 +90,9 @@ borsh = { version = "1.8.1", features = ["derive"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 dashmap = "6.2.1"
 fastrand = "2.5.0"
-memsecurity = { version = "4.0.0", features = ["encryption"] }
+# 4.2.0 leaves a decrypted plaintext copy unwiped; the fix is on upstream
+# master but not yet released. Re-check when updating this dependency.
+memsecurity = { version = "4.2.0", features = ["encryption"] }
 prometheus-client = "0.25.1"
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"

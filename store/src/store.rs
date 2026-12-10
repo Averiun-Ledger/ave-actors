@@ -19,7 +19,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
 };
 use getrandom::fill as fill_random;
 
@@ -33,41 +33,122 @@ use std::time::Instant;
 /// Nonce size for XChaCha20-Poly1305 encryption.
 const NONCE_SIZE: usize = 24;
 
-/// Magic prefix marking versioned records: `[b'AVE', 0x00]`.
+/// Magic prefix marking legacy versioned records: `[b'AVE', 0x00]`.
 const RECORD_MAGIC: [u8; 4] = [b'A', b'V', b'E', 0x00];
+
+/// Magic prefix marking AAD-authenticated envelope records: `[b'AVE', 0x01]`.
+const RECORD_MAGIC_AAD: [u8; 4] = [b'A', b'V', b'E', 0x01];
 
 /// Version of the framework-owned metadata record format.
 const METADATA_VERSION: u32 = 1;
 
-/// Wraps `payload` as `[MAGIC | version: u32 LE | payload]`.
+/// Envelope version written for new records.
+const ENVELOPE_VERSION: u32 = 2;
+
+/// Domain separator mixed into every AAD.
+const AAD_DOMAIN: &[u8] = b"ave-actors/envelope/v2";
+
+/// Upper bound for one decoded record payload.
+///
+/// Borsh lengths are attacker-controlled in a corrupted database; a single
+/// `Vec`/`String` length near `u64::MAX` could otherwise trigger a huge
+/// allocation before deserialization fails.
+const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
+const fn record_size_ok(len: usize) -> bool {
+    len <= MAX_RECORD_BYTES
+}
+
+/// Record kind authenticated by the AAD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordKind {
+    Event = 1,
+    Snapshot = 2,
+    Metadata = 3,
+}
+
+impl RecordKind {
+    const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// One decoded stored record.
+struct DecodedRecord<'a> {
+    envelope: u32,
+    version: u32,
+    payload: &'a [u8],
+}
+
+/// Wraps `payload` as `[MAGIC_AAD | version: u32 LE | payload]`.
 ///
 /// The header stays outside encryption on purpose: the store can route
 /// decoding (and future migration tooling can inspect versions) without
-/// the data key.
+/// the data key. Unlike the legacy header, it is also part of the AAD, so
+/// modifying it invalidates the authentication tag.
 fn encode_versioned(version: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
-    out.extend_from_slice(&RECORD_MAGIC);
+    out.extend_from_slice(&RECORD_MAGIC_AAD);
     out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(payload);
     out
 }
 
-/// Splits `(version, payload)` from a stored record.
+/// Splits an envelope header from a stored record.
 ///
-/// Records written before versioning carry no header and are reported as
-/// version 1, which matches the default `EVENT_VERSION`/`STATE_VERSION`:
-/// upgrading the framework never invalidates existing data by itself.
-/// (A legacy ciphertext whose random nonce happens to start with the magic
-/// bytes would misroute; at 1-in-4B odds the resulting version mismatch
-/// still fails loudly instead of decoding fiction.)
-fn decode_versioned(data: &[u8]) -> (u32, &[u8]) {
+/// Records written before the AAD envelope carry `AVE\x00` or no header at
+/// all; both are reported as envelope 1 with domain version 1 when no header
+/// exists. Records written by this version carry `AVE\x01` (envelope 2).
+fn decode_versioned(data: &[u8]) -> DecodedRecord<'_> {
     if data.len() >= 8 && data[..4] == RECORD_MAGIC {
         let mut version = [0u8; 4];
         version.copy_from_slice(&data[4..8]);
-        (u32::from_le_bytes(version), &data[8..])
+        DecodedRecord {
+            envelope: 1,
+            version: u32::from_le_bytes(version),
+            payload: &data[8..],
+        }
+    } else if data.len() >= 8 && data[..4] == RECORD_MAGIC_AAD {
+        let mut version = [0u8; 4];
+        version.copy_from_slice(&data[4..8]);
+        DecodedRecord {
+            envelope: 2,
+            version: u32::from_le_bytes(version),
+            payload: &data[8..],
+        }
     } else {
-        (1, data)
+        DecodedRecord {
+            envelope: 1,
+            version: 1,
+            payload: data,
+        }
     }
+}
+
+/// Canonical, unambiguous AAD for one record.
+///
+/// Length-prefixing every variable field prevents concatenation ambiguity
+/// (`"ab"+"c"` vs `"a"+"bc"`). The envelope version and record kind separate
+/// domains, and the sequence binds an event to its exact log position.
+fn record_aad(
+    store: &str,
+    prefix: &str,
+    kind: RecordKind,
+    version: u32,
+    sequence: u64,
+) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(AAD_DOMAIN.len() + store.len() + prefix.len() + 32);
+    out.extend_from_slice(AAD_DOMAIN);
+    out.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+    out.push(kind.code());
+    out.extend_from_slice(&(store.len() as u32).to_le_bytes());
+    out.extend_from_slice(store.as_bytes());
+    out.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&sequence.to_le_bytes());
+    out
 }
 
 fn store_error(operation: StoreOperation, reason: impl ToString) -> Error {
@@ -99,6 +180,32 @@ fn actor_store_error(
     ActorError::StoreOperation {
         operation: operation.to_string(),
         reason: reason.to_string(),
+        code: None,
+    }
+}
+
+/// Converts a store error to the actor-facing error while preserving the
+/// backend's structured numeric code.
+fn actor_store_error_from(
+    operation: StoreOperation,
+    error: &Error,
+) -> ActorError {
+    match error {
+        Error::Store {
+            reason,
+            code,
+            operation: source_operation,
+            ..
+        } => ActorError::StoreOperation {
+            operation: source_operation.to_string(),
+            reason: reason.clone(),
+            code: *code,
+        },
+        other => ActorError::StoreOperation {
+            operation: operation.to_string(),
+            reason: other.to_string(),
+            code: None,
+        },
     }
 }
 
@@ -198,7 +305,7 @@ where
     /// `snapshot_every` pending events) instead of growing a full
     /// history nobody asked to keep.
     ///
-    /// Off by default: actors that want an audit trail keep it.
+    /// Off by default: actors that want a full event history keep it.
     /// Counters stay monotonic (keys are never reused): only covered
     /// rows are deleted, so a crash mid-prune can only leave garbage
     /// a later prune collects — never a gap.
@@ -218,6 +325,19 @@ where
     /// Version of the serialized `State` snapshot format. See
     /// [`EVENT_VERSION`](PersistentActor::EVENT_VERSION).
     const STATE_VERSION: u32 = 1;
+
+    /// Whether records written by the pre-AAD envelope remain readable.
+    ///
+    /// New records always use the AAD envelope (envelope version 2). This
+    /// switch only controls *reading* legacy records:
+    ///
+    /// - `true` (default): dual-read for a controlled migration window.
+    /// - `false`: require the AAD envelope. A legacy encrypted record fails
+    ///   authentication/decoding instead of being accepted silently. Set it
+    ///   to `false` once the data has been migrated.
+    fn allow_legacy_envelopes() -> bool {
+        true
+    }
 
     /// Migrates a stored event payload from `version` to the current shape.
     ///
@@ -295,6 +415,19 @@ where
     ) -> Arc<Self::State> {
         let _ = live;
         base
+    }
+
+    /// State used as the recovery baseline when a legacy log has events but
+    /// no snapshot.
+    ///
+    /// New stores persist an immutable baseline snapshot at creation, so
+    /// this hook is only needed for data written before that guarantee.
+    /// Returning `None` is the safe default: recovery refuses to replay a
+    /// legacy log onto the live state, which could duplicate non-idempotent
+    /// effects after a restart. Override it with a state that represents
+    /// the actor before event 0.
+    fn recovery_baseline(&self) -> Option<Arc<Self::State>> {
+        None
     }
 
     /// Returns the current actor state.
@@ -396,6 +529,23 @@ where
             });
         }
 
+        // Idempotent restart: a previous `pre_start` may have created the
+        // store and then failed elsewhere. Reuse that child instead of
+        // adopting a new fence and failing with `Exists`.
+        if let Ok(existing) = ctx.get_child::<Store<Self>>("store").await {
+            match existing.ask(StoreCommand::Recover).await? {
+                StoreResponse::State(Some(state)) => self.set_state(state),
+                StoreResponse::State(None) => {}
+                _ => {
+                    return Err(ActorError::UnexpectedResponse {
+                        path: ctx.path().clone() / "store",
+                        expected: "StoreResponse::State".to_owned(),
+                    });
+                }
+            }
+            return Ok(());
+        }
+
         // `String::new` never allocates; the real value is assigned
         // inside the closure on the `None` path only.
         let mut default_prefix = String::new();
@@ -414,19 +564,26 @@ where
                 .get_helper::<Arc<crate::metrics::StoreMetrics>>(
                     crate::metrics::STORE_METRICS_HELPER,
                 );
-            Store::<Self>::new(
+            Store::<Self>::new_with_baseline(
                 name,
                 prefix,
                 manager,
                 key_box,
                 self.state(),
+                self.recovery_baseline(),
                 metrics,
                 Arc::from(ctx.path().to_string()),
             )
         };
         #[cfg(not(feature = "prometheus"))]
-        let store =
-            Store::<Self>::new(name, prefix, manager, key_box, self.state());
+        let store = Store::<Self>::new_with_baseline(
+            name,
+            prefix,
+            manager,
+            key_box,
+            self.state(),
+            self.recovery_baseline(),
+        );
 
         let store = store.map_err(|e| match e {
             Error::InvalidConfiguration { component, reason } => {
@@ -470,6 +627,11 @@ where
     key_box: Option<EncryptedKey>,
     /// Initial state to use when recovering without a snapshot.
     initial_state: Arc<A::State>,
+    /// Explicit baseline for legacy logs that have events but no snapshot.
+    recovery_baseline: Option<Arc<A::State>>,
+    /// Set when a compensation/restore failed and the store must not accept
+    /// further mutations.
+    poisoned: Option<String>,
     /// Fencing generation owned by this store instance (see [`Store::new`]).
     fence_id: u64,
     /// Backend state holding the fencing generation (`{name}_fence`).
@@ -478,6 +640,8 @@ where
     /// guarantees all-or-nothing batches, so multi-write paths skip
     /// compensation; `None` keeps sequential writes with rollback.
     batch: Option<Box<dyn BatchWrite>>,
+    /// Backend store base name (without the `_events`/`_states` suffixes).
+    store_name: String,
     /// Prefix scoping this store's keys, needed to build batches.
     batch_prefix: String,
     /// Backend collection name holding the event log (`{name}_events`).
@@ -486,6 +650,8 @@ where
     batch_states: String,
     /// Backend state name holding log metadata (`{name}_metadata`).
     batch_metadata: String,
+    /// Backend state name holding the fencing generation (`{name}_fence`).
+    batch_fence: String,
     /// Actor path of the persistent actor that owns this store, used as a
     /// Prometheus label.
     #[cfg(feature = "prometheus")]
@@ -626,19 +792,30 @@ fn fresh_generation() -> u64 {
 /// Maximum length of a derived store prefix before the tail is hashed.
 const MAX_DERIVED_PREFIX_LEN: usize = 200;
 
-/// Derives the default store prefix from an actor's full path.
+/// Encodes one path segment injectively for the v2 prefix format.
 ///
-/// Used when [`PersistentActor::start_store`] is called with
-/// `prefix = None`. Every segment contributes, so two actors that share
-/// only their leaf name (e.g. `/user/a/counter` and `/user/b/counter`)
-/// get distinct prefixes (`user__a__counter` vs `user__b__counter`) and
-/// never share backend tables.
+/// `_` is escaped as `_u`, so an encoded segment can never contain the `__`
+/// separator. All other characters allowed in a path segment (`-` and ASCII
+/// alphanumerics) pass through unchanged.
+fn encode_prefix_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        if ch == '_' {
+            out.push_str("_u");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Derives the legacy (ambiguous) store prefix from an actor path.
 ///
-/// Only `[A-Za-z0-9_-]` characters are produced, satisfying
-/// `validate_store_prefix`. Overlong paths keep a head slice plus a
-/// deterministic FNV-1a hash of the full path, so the mapping is stable
-/// across restarts.
-pub fn default_store_prefix(path: &ActorPath) -> String {
+/// Kept for explicit migration tooling only. New stores must not silently
+/// fall back to this format: a path such as `/user/a__b/c` and
+/// `/user/a/b/c` map to the same legacy prefix, so adopting legacy data
+/// without an operator-provided owner can read another actor's records.
+pub fn legacy_store_prefix(path: &ActorPath) -> String {
     let trimmed = path.to_string();
     let trimmed = trimmed.trim_start_matches('/');
     if trimmed.is_empty() {
@@ -653,6 +830,60 @@ pub fn default_store_prefix(path: &ActorPath) -> String {
     prefix
 }
 
+/// Derives the default store prefix from an actor's full path.
+///
+/// Used when [`PersistentActor::start_store`] is called with
+/// `prefix = None`. Every segment contributes, so two actors that share
+/// only their leaf name (e.g. `/user/a/counter` and `/user/b/counter`)
+/// get distinct prefixes (`user__a__counter` vs `user__b__counter`) and
+/// never share backend tables.
+///
+/// # Compatibility
+///
+/// Paths whose segments contain no `_` keep the historical encoding, so
+/// existing stores continue to resolve to the same tables. Paths with `_`
+/// use the injective v2 encoding (`_` is escaped as `_u`), which removes the
+/// old collision (`/user/a__b/c` vs `/user/a/b/c`). The two encodings cannot
+/// collide with each other: a v2 segment containing `_` always encodes it as
+/// `_u`, while legacy segments never contain `_` at all. Data written under
+/// an ambiguous legacy prefix requires an explicit migration; this function
+/// never falls back to it automatically.
+///
+/// Overlong legacy paths keep their historical head slice plus 64-bit
+/// digest. Overlong v2 paths use a 128-bit digest instead, so the mapping is
+/// stable across restarts. Truncated digests cannot be injective in theory;
+/// the wider digest makes accidental collisions negligible.
+pub fn default_store_prefix(path: &ActorPath) -> String {
+    let trimmed = path.to_string();
+    let trimmed = trimmed.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return "root".to_owned();
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    // Without underscores the historical mapping is already injective and
+    // must be kept verbatim, including its overlong-path truncation, so
+    // existing stores are not orphaned.
+    if !segments.iter().any(|segment| segment.contains('_')) {
+        return legacy_store_prefix(path);
+    }
+    let encoded = segments
+        .iter()
+        .map(|segment| encode_prefix_segment(segment))
+        .collect::<Vec<_>>()
+        .join("__");
+    if encoded.len() > MAX_DERIVED_PREFIX_LEN {
+        let hash = fnv1a128_hex(encoded.as_bytes());
+        let keep = MAX_DERIVED_PREFIX_LEN.saturating_sub(33);
+        let mut prefix = encoded;
+        prefix.truncate(keep);
+        prefix.push('_');
+        prefix.push_str(&hash);
+        prefix
+    } else {
+        encoded
+    }
+}
+
 fn fnv1a64(data: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
@@ -664,6 +895,20 @@ fn fnv1a64(data: &[u8]) -> u64 {
     hash
 }
 
+/// Deterministic 128-bit digest (two independently seeded FNV-1a passes).
+fn fnv1a128_hex(data: &[u8]) -> String {
+    const PRIME: u64 = 0x100000001b3;
+    let mut first = 0xcbf29ce484222325u64;
+    let mut second = 0x84222325cbf29ce4u64;
+    for byte in data {
+        first ^= u64::from(*byte);
+        first = first.wrapping_mul(PRIME);
+        second ^= u64::from(*byte).wrapping_add(0x9e3779b97f4a7c15);
+        second = second.wrapping_mul(PRIME);
+    }
+    format!("{first:016x}{second:016x}")
+}
+
 impl<A> Store<A>
 where
     A: PersistentActor,
@@ -671,12 +916,82 @@ where
 {
     /// Creates and initializes the store, opening the three backend stores
     /// (events, state, metadata).
+    ///
+    /// Compatibility constructor: legacy logs need
+    /// [`Store::new_with_baseline`] to supply an explicit recovery baseline.
+    #[allow(clippy::too_many_arguments)]
     pub fn new<C, S>(
         name: &str,
         prefix: &str,
         manager: impl DbManager<C, S>,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
+        #[cfg(feature = "prometheus")] metrics: Option<
+            Arc<crate::metrics::StoreMetrics>,
+        >,
+        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+    ) -> Result<Self, Error>
+    where
+        C: Collection + 'static,
+        S: State + 'static,
+    {
+        Self::new_with_baseline(
+            name,
+            prefix,
+            manager,
+            key_box,
+            initial_state,
+            None,
+            #[cfg(feature = "prometheus")]
+            metrics,
+            #[cfg(feature = "prometheus")]
+            actor_path,
+        )
+    }
+
+    /// Creates and initializes the store with an explicit recovery baseline
+    /// for legacy logs that have events but no snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_baseline<C, S>(
+        name: &str,
+        prefix: &str,
+        manager: impl DbManager<C, S>,
+        key_box: Option<EncryptedKey>,
+        initial_state: Arc<A::State>,
+        recovery_baseline: Option<Arc<A::State>>,
+        #[cfg(feature = "prometheus")] metrics: Option<
+            Arc<crate::metrics::StoreMetrics>,
+        >,
+        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+    ) -> Result<Self, Error>
+    where
+        C: Collection + 'static,
+        S: State + 'static,
+    {
+        Self::new_inner(
+            name,
+            prefix,
+            manager,
+            key_box,
+            initial_state,
+            recovery_baseline,
+            true,
+            #[cfg(feature = "prometheus")]
+            metrics,
+            #[cfg(feature = "prometheus")]
+            actor_path,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner<C, S>(
+        name: &str,
+        prefix: &str,
+        manager: impl DbManager<C, S>,
+        key_box: Option<EncryptedKey>,
+        initial_state: Arc<A::State>,
+        recovery_baseline: Option<Arc<A::State>>,
+        write_baseline: bool,
         #[cfg(feature = "prometheus")] metrics: Option<
             Arc<crate::metrics::StoreMetrics>,
         >,
@@ -703,17 +1018,11 @@ where
         // live Store on the same handles fails its next fenced write
         // instead of interleaving events or purging another owner's state.
         // A missing fence (fresh or pre-fencing database) is adopted
-        // silently. Adoption is best-effort: a backend that cannot persist
-        // the fence will fail its data writes loudly anyway, and startup
-        // must not fail for a store whose reads still work.
+        // atomically. Fencing is part of the store contract: if adoption
+        // fails, startup fails rather than running without isolation.
         let fence_id = fresh_generation();
         let mut fence = fence;
-        if let Err(e) = Self::adopt_fence(&mut fence, fence_id) {
-            error!(
-                error = %e,
-                "Fence adoption failed; continuing without fencing"
-            );
-        }
+        Self::adopt_fence(&mut fence, fence_id)?;
 
         let mut store = Self {
             event_counter: 0,
@@ -723,13 +1032,17 @@ where
             metadata: Box::new(metadata),
             key_box,
             initial_state,
+            recovery_baseline,
+            poisoned: None,
             fence_id,
             fence: Box::new(fence),
             batch,
+            store_name: name.to_owned(),
             batch_prefix: prefix.to_owned(),
             batch_events,
             batch_states,
             batch_metadata,
+            batch_fence: fence_name,
             #[cfg(feature = "prometheus")]
             actor_path,
             #[cfg(feature = "prometheus")]
@@ -756,16 +1069,81 @@ where
             .transpose()?
             .unwrap_or(0);
 
+        let existing_snapshot = store.get_state()?;
         let snapshot_counter =
-            store.get_state()?.map(|s| s.counter).unwrap_or(0);
+            existing_snapshot.as_ref().map(|s| s.counter).unwrap_or(0);
 
         if let Some(metadata) = store.get_metadata()? {
+            // The high-water mark is authoritative. A last key below it means
+            // the suffix was deleted or never made it to disk; accepting the
+            // shorter log would silently reuse sequence numbers.
+            // Events below `state_counter` may have been pruned by design.
+            // Only the retained window `[state_counter, next_event_index)`
+            // must still be present.
+            if metadata.next_event_index > metadata.state_counter
+                && last_event_counter < metadata.next_event_index
+            {
+                return Err(store_error(
+                    StoreOperation::Recover,
+                    format!(
+                        "event log truncated: metadata high-water mark is \
+                         {}, but the last durable key is {}",
+                        metadata.next_event_index,
+                        last_event_counter.saturating_sub(1)
+                    ),
+                ));
+            }
+            if metadata.state_counter > metadata.next_event_index {
+                return Err(store_error(
+                    StoreOperation::Recover,
+                    format!(
+                        "invalid metadata: state_counter {} exceeds \
+                         next_event_index {}",
+                        metadata.state_counter, metadata.next_event_index
+                    ),
+                ));
+            }
             store.event_counter =
                 last_event_counter.max(metadata.next_event_index);
             store.state_counter = metadata.state_counter;
         } else {
+            // Legacy stores had no high-water mark; a fully deleted suffix is
+            // indistinguishable from a shorter log. Keep the old behaviour
+            // for them and document the limitation.
             store.event_counter = last_event_counter.max(snapshot_counter);
             store.state_counter = snapshot_counter;
+        }
+
+        // Metadata claiming snapshot coverage without a snapshot is
+        // corruption: writing a coverage-0 baseline would silently roll the
+        // durable state back.
+        if existing_snapshot.is_none() && store.state_counter > 0 {
+            return Err(store_error(
+                StoreOperation::Recover,
+                format!(
+                    "metadata claims snapshot coverage {} but no snapshot \
+                     exists",
+                    store.state_counter
+                ),
+            ));
+        }
+
+        // New stores persist an immutable coverage-0 baseline. Recovery then
+        // never replays events onto the live state, which would duplicate
+        // non-idempotent effects after a restart. Legacy logs with events but
+        // no snapshot require an explicit baseline from the actor.
+        if write_baseline && existing_snapshot.is_none() {
+            let baseline = if last_event_counter == 0 {
+                Some(Arc::clone(&store.initial_state))
+            } else {
+                store.recovery_baseline.clone()
+            };
+            if let Some(baseline) = baseline {
+                // Required, not best-effort: without it, events persisted
+                // before the next snapshot would make the log unrecoverable
+                // after a crash.
+                store.snapshot_with_counter(baseline.as_ref(), 0)?;
+            }
         }
 
         debug!(
@@ -806,19 +1184,111 @@ where
     {
         #[cfg(feature = "prometheus")]
         {
-            Self::new(
+            Self::new_inner(
                 name,
                 prefix,
                 manager,
                 key_box,
                 initial_state,
                 None,
+                false,
+                None,
                 Arc::from("/test"),
             )
         }
         #[cfg(not(feature = "prometheus"))]
         {
-            Self::new(name, prefix, manager, key_box, initial_state)
+            Self::new_inner(
+                name,
+                prefix,
+                manager,
+                key_box,
+                initial_state,
+                None,
+                false,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_new_with_baseline<C, S>(
+        name: &str,
+        prefix: &str,
+        manager: impl DbManager<C, S>,
+        key_box: Option<EncryptedKey>,
+        initial_state: Arc<A::State>,
+        recovery_baseline: Option<Arc<A::State>>,
+    ) -> Result<Self, Error>
+    where
+        C: Collection + 'static,
+        S: State + 'static,
+    {
+        #[cfg(feature = "prometheus")]
+        {
+            Self::new_with_baseline(
+                name,
+                prefix,
+                manager,
+                key_box,
+                initial_state,
+                recovery_baseline,
+                None,
+                Arc::from("/test"),
+            )
+        }
+        #[cfg(not(feature = "prometheus"))]
+        {
+            Self::new_with_baseline(
+                name,
+                prefix,
+                manager,
+                key_box,
+                initial_state,
+                recovery_baseline,
+            )
+        }
+    }
+
+    /// Test-only constructor for a legacy log: no baseline is written, and
+    /// recovery must replay events from the supplied baseline.
+    #[cfg(test)]
+    pub fn test_new_legacy<C, S>(
+        name: &str,
+        prefix: &str,
+        manager: impl DbManager<C, S>,
+        key_box: Option<EncryptedKey>,
+        initial_state: Arc<A::State>,
+        recovery_baseline: Option<Arc<A::State>>,
+    ) -> Result<Self, Error>
+    where
+        C: Collection + 'static,
+        S: State + 'static,
+    {
+        #[cfg(feature = "prometheus")]
+        {
+            Self::new_inner(
+                name,
+                prefix,
+                manager,
+                key_box,
+                initial_state,
+                recovery_baseline,
+                false,
+                None,
+                Arc::from("/test"),
+            )
+        }
+        #[cfg(not(feature = "prometheus"))]
+        {
+            Self::new_inner(
+                name,
+                prefix,
+                manager,
+                key_box,
+                initial_state,
+                recovery_baseline,
+                false,
+            )
         }
     }
 
@@ -863,15 +1333,31 @@ where
             Err(err) => return Err(err),
         };
 
-        let (version, payload) = decode_versioned(&data);
-        if version != METADATA_VERSION {
-            error!(version, "Unsupported metadata version");
+        let record = decode_versioned(&data);
+        if !record_size_ok(record.payload.len()) {
             return Err(store_error(
                 StoreOperation::DecodeMetadata,
-                format!("unsupported metadata version {version}"),
+                format!(
+                    "metadata payload is too large: {} bytes (limit {})",
+                    record.payload.len(),
+                    MAX_RECORD_BYTES
+                ),
             ));
         }
-        let bytes = self.maybe_decrypt(payload.to_vec())?;
+        if record.version != METADATA_VERSION {
+            error!(version = record.version, "Unsupported metadata version");
+            return Err(store_error(
+                StoreOperation::DecodeMetadata,
+                format!("unsupported metadata version {}", record.version),
+            ));
+        }
+        let bytes = self.maybe_decrypt(
+            record.payload.to_vec(),
+            RecordKind::Metadata,
+            record.version,
+            0,
+            record.envelope,
+        )?;
 
         match borsh::from_slice::<StoreMetadata>(&bytes) {
             Ok(metadata) => Ok(Some(metadata)),
@@ -885,33 +1371,32 @@ where
         }
     }
 
-    fn persist_metadata(&mut self) -> Result<(), Error> {
-        let bytes =
-            self.encode_metadata_bytes(self.event_counter, self.state_counter)?;
-
-        self.metadata.put(&bytes)
-    }
-
     /// Overwrites the fencing generation with `id`, adopting ownership of
     /// the prefix. A missing fence (fresh or pre-fencing database) is
     /// created; any other backend error fails startup loudly.
     fn adopt_fence(fence: &mut impl State, id: u64) -> Result<(), Error> {
-        match fence.get() {
-            Ok(_) | Err(Error::EntryNotFound { .. }) => {}
+        let current = match fence.get() {
+            Ok(bytes) => Some(bytes),
+            Err(Error::EntryNotFound { .. }) => None,
             Err(e) => return Err(e),
-        }
+        };
         let bytes = borsh::to_vec(&id)
             .map_err(|e| store_error(StoreOperation::StoreInit, e))?;
-        fence
-            .put(&bytes)
-            .map_err(|e| store_error(StoreOperation::StoreInit, e))
+        if !fence.compare_and_swap(current.as_deref(), &bytes)? {
+            return Err(store_error(
+                StoreOperation::StoreInit,
+                "lost the fence adoption race: another live store owns \
+                 this prefix",
+            ));
+        }
+        Ok(())
     }
 
     /// Verifies this instance still owns the prefix.
     ///
-    /// Call before every mutating write (but not plain snapshots, whose
-    /// residue is recovery-benign). A missing fence is re-adopted; a
-    /// generation mismatch or corrupt value fails with `operation`.
+    /// Call before every mutating write. A missing fence or a generation
+    /// mismatch fails with `operation`: a running store never re-adopts
+    /// ownership silently.
     fn check_fence(&mut self, operation: StoreOperation) -> Result<(), Error> {
         match self.fence.get() {
             Ok(bytes) => {
@@ -932,24 +1417,41 @@ where
                 }
                 Ok(())
             }
-            Err(Error::EntryNotFound { .. }) => {
-                let bytes = borsh::to_vec(&self.fence_id)
-                    .map_err(|e| store_error(operation, e))?;
-                self.fence
-                    .put(&bytes)
-                    .map_err(|e| store_error(operation, e))
-            }
+            Err(Error::EntryNotFound { .. }) => Err(store_error(
+                operation,
+                "fence row is missing after startup; refusing to re-adopt \
+                 ownership in a running store",
+            )),
             Err(e) => Err(e),
         }
     }
 
-    fn encode_event_bytes(&self, event: &A::Event) -> Result<Vec<u8>, Error> {
+    fn encode_event_bytes(
+        &self,
+        event: &A::Event,
+        sequence: u64,
+    ) -> Result<Vec<u8>, Error> {
         let data = borsh::to_vec(event).map_err(|e| {
             error!("Can't encode event: {}", e);
             store_error(StoreOperation::EncodeEvent, e)
         })?;
 
-        let bytes = self.maybe_encrypt(&data)?;
+        let bytes = self.maybe_encrypt(
+            &data,
+            RecordKind::Event,
+            A::EVENT_VERSION,
+            sequence,
+        )?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(store_error(
+                StoreOperation::EncodeEvent,
+                format!(
+                    "event payload is too large: {} bytes (limit {})",
+                    bytes.len(),
+                    MAX_RECORD_BYTES
+                ),
+            ));
+        }
         Ok(encode_versioned(A::EVENT_VERSION, &bytes))
     }
 
@@ -963,8 +1465,29 @@ where
             store_error(StoreOperation::EncodeActor, e)
         })?;
 
-        let bytes = self.maybe_encrypt(&data)?;
-        Ok(encode_versioned(A::STATE_VERSION, &bytes))
+        let bytes = self.maybe_encrypt(
+            &data,
+            RecordKind::Snapshot,
+            A::STATE_VERSION,
+            counter,
+        )?;
+        // The coverage counter is part of the AAD, so it must be readable
+        // before decryption. It is authenticated by the tag and compared
+        // with the counter embedded in the plaintext on decode.
+        let mut payload = Vec::with_capacity(8 + bytes.len());
+        payload.extend_from_slice(&counter.to_le_bytes());
+        payload.extend_from_slice(&bytes);
+        if payload.len() > MAX_RECORD_BYTES {
+            return Err(store_error(
+                StoreOperation::EncodeActor,
+                format!(
+                    "snapshot payload is too large: {} bytes (limit {})",
+                    payload.len(),
+                    MAX_RECORD_BYTES
+                ),
+            ));
+        }
+        Ok(encode_versioned(A::STATE_VERSION, &payload))
     }
 
     fn encode_metadata_bytes(
@@ -981,8 +1504,56 @@ where
             store_error(StoreOperation::EncodeMetadata, e)
         })?;
 
-        let bytes = self.maybe_encrypt(&data)?;
+        let bytes = self.maybe_encrypt(
+            &data,
+            RecordKind::Metadata,
+            METADATA_VERSION,
+            0,
+        )?;
         Ok(encode_versioned(METADATA_VERSION, &bytes))
+    }
+
+    fn ensure_healthy(&self, operation: StoreOperation) -> Result<(), Error> {
+        match &self.poisoned {
+            Some(reason) => Err(Error::Poisoned {
+                operation,
+                reason: reason.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Marks the store unusable and reports both the original and the
+    /// compensation failure. A poisoned store refuses every mutation,
+    /// including the pre-stop snapshot, so the next recovery sees the real
+    /// durable log instead of a partially applied in-memory state.
+    fn poison(
+        &mut self,
+        operation: StoreOperation,
+        original: &Error,
+        compensation: &Error,
+    ) -> Error {
+        let reason = format!(
+            "compensation failed; original error: {original}; \
+             compensation error: {compensation}"
+        );
+        error!(operation = %operation, reason = %reason, "Poisoning store");
+        self.poisoned = Some(reason.clone());
+        Error::Poisoned { operation, reason }
+    }
+
+    /// Restores the metadata value captured before a sequential write.
+    fn restore_metadata(
+        &mut self,
+        previous: Option<Vec<u8>>,
+    ) -> Result<(), Error> {
+        match previous {
+            Some(bytes) => self.metadata.put(&bytes),
+            None => match self.metadata.del() {
+                Ok(()) | Err(Error::EntryNotFound { .. }) => Ok(()),
+                Err(err) => Err(err),
+            },
+        }
     }
 
     fn persist(&mut self, event: &A::Event) -> Result<(), Error> {
@@ -993,37 +1564,76 @@ where
             "Persisting event"
         );
 
+        self.ensure_healthy(StoreOperation::Persist)?;
         self.check_fence(StoreOperation::Persist)?;
 
-        let bytes = self.encode_event_bytes(event)?;
-
+        // Compute the high-water mark before writing anything: an overflow
+        // must fail without leaving a partial event behind.
         let next_event_number = self.event_counter;
+        let next = self.event_counter.checked_add(1).ok_or_else(|| {
+            store_error(StoreOperation::Persist, "event counter overflow")
+        })?;
+        let key = format!("{next_event_number:020}");
+        let bytes = self.encode_event_bytes(event, next_event_number)?;
+        let metadata_bytes =
+            self.encode_metadata_bytes(next, self.state_counter)?;
 
-        debug!(
-            "Persisting event {} at index {}",
-            std::any::type_name::<A::Event>(),
-            next_event_number
-        );
-
-        let result = self
-            .events
-            .put(&format!("{:020}", next_event_number), &bytes);
-
-        if result.is_ok() {
-            self.event_counter =
-                self.event_counter.checked_add(1).ok_or_else(|| {
-                    store_error(
+        if let Some(batch) = &self.batch {
+            let expected_fence = borsh::to_vec(&self.fence_id)
+                .map_err(|e| store_error(StoreOperation::CheckFence, e))?;
+            batch
+                .write_batch(
+                    &self.batch_prefix,
+                    &[
+                        BatchOp::CheckFence {
+                            store: &self.batch_fence,
+                            expected: &expected_fence,
+                        },
+                        BatchOp::PutEvent {
+                            collection: &self.batch_events,
+                            key: &key,
+                            data: &bytes,
+                        },
+                        BatchOp::PutState {
+                            store: &self.batch_metadata,
+                            data: &metadata_bytes,
+                        },
+                    ],
+                )
+                .map_err(|e| store_error(StoreOperation::Persist, e))?;
+        } else {
+            let previous_metadata = match self.metadata.get() {
+                Ok(bytes) => Some(bytes),
+                Err(Error::EntryNotFound { .. }) => None,
+                Err(err) => return Err(err),
+            };
+            self.events.put(&key, &bytes)?;
+            if let Err(metadata_err) = self.metadata.put(&metadata_bytes) {
+                if let Err(rollback_err) = self.events.del(&key) {
+                    return Err(self.poison(
                         StoreOperation::Persist,
-                        "event counter overflow",
-                    )
-                })?;
-            debug!(
-                "Successfully persisted event, event_counter now: {}",
-                self.event_counter
-            );
+                        &metadata_err,
+                        &rollback_err,
+                    ));
+                }
+                let restore = self.restore_metadata(previous_metadata);
+                if let Err(restore_err) = restore {
+                    return Err(self.poison(
+                        StoreOperation::Persist,
+                        &metadata_err,
+                        &restore_err,
+                    ));
+                }
+                return Err(metadata_err);
+            }
         }
 
-        result
+        self.event_counter = next;
+        debug!(
+            "Successfully persisted event, event_counter now: {}",
+            self.event_counter
+        );
+        Ok(())
     }
 
     fn persist_event_state(
@@ -1032,11 +1642,13 @@ where
         state: &A::State,
         snapshot_every: Option<u64>,
     ) -> Result<(), Error> {
+        self.ensure_healthy(StoreOperation::Persist)?;
+
         // Prospective check: after this event, pending would be
-        // `pending + 1`. Equivalent to the old post-persist check
-        // whenever `event_counter >= state_counter`.
+        // `pending + 1`. `saturating_add` cannot overflow even with corrupt
+        // counters.
         let due = snapshot_every.is_some_and(|every| {
-            self.pending_events_since_snapshot() + 1 >= every
+            self.pending_events_since_snapshot().saturating_add(1) >= every
         });
         if !due {
             return self.persist(event);
@@ -1052,14 +1664,21 @@ where
         // batch. No compensation needed on error: either everything is
         // durable or nothing is, so counters stay untouched.
         if let Some(batch) = &self.batch {
-            let event_bytes = self.encode_event_bytes(event)?;
+            let event_bytes =
+                self.encode_event_bytes(event, self.event_counter)?;
             let snapshot_bytes = self.encode_snapshot_bytes(state, next)?;
             let metadata_bytes = self.encode_metadata_bytes(next, next)?;
             let key = format!("{:020}", self.event_counter);
+            let expected_fence = borsh::to_vec(&self.fence_id)
+                .map_err(|e| store_error(StoreOperation::CheckFence, e))?;
             batch
                 .write_batch(
                     &self.batch_prefix,
                     &[
+                        BatchOp::CheckFence {
+                            store: &self.batch_fence,
+                            expected: &expected_fence,
+                        },
                         BatchOp::PutEvent {
                             collection: &self.batch_events,
                             key: &key,
@@ -1093,6 +1712,11 @@ where
         // it again. Otherwise the log would contain an event the actor
         // never applied to its in-memory state (it only calls `set_state`
         // on success).
+        let previous_metadata = match self.metadata.get() {
+            Ok(bytes) => Some(bytes),
+            Err(Error::EntryNotFound { .. }) => None,
+            Err(err) => return Err(err),
+        };
         self.persist(event)?;
         debug_assert!(self.event_counter > 0);
         let written_index = self.event_counter - 1;
@@ -1101,14 +1725,19 @@ where
             error!(error = %snapshot_err, "Snapshot failed during persistence; rolling back event {written_index}");
             let key = format!("{:020}", written_index);
             if let Err(rollback_err) = self.events.del(&key) {
-                error!(
-                    error = %rollback_err,
-                    "Failed to roll back event {written_index} after \
-                     snapshot failure; event log holds an event the actor \
-                     did not apply"
-                );
-            } else {
-                self.event_counter -= 1;
+                return Err(self.poison(
+                    StoreOperation::Persist,
+                    &snapshot_err,
+                    &rollback_err,
+                ));
+            }
+            self.event_counter = written_index;
+            if let Err(restore_err) = self.restore_metadata(previous_metadata) {
+                return Err(self.poison(
+                    StoreOperation::Persist,
+                    &snapshot_err,
+                    &restore_err,
+                ));
             }
             return Err(snapshot_err);
         }
@@ -1118,23 +1747,49 @@ where
     fn last_event(&self) -> Result<Option<A::Event>, Error> {
         self.events
             .last()?
-            .map(|(_, data)| self.decode_event(data))
+            .map(|(key, data)| {
+                let sequence = key.parse::<u64>().map_err(|e| {
+                    store_error(StoreOperation::ParseEventKey, e)
+                })?;
+                self.decode_event(data, sequence)
+            })
             .transpose()
     }
 
     /// Splits the version header, decrypts (if configured), and migrates
     /// one stored event to the current shape.
     ///
-    /// Order matters: the `[MAGIC | version]` header is stored outside the
-    /// ciphertext so decoding routes without the data key.
-    fn decode_event(&self, data: Vec<u8>) -> Result<A::Event, Error> {
-        let (version, payload) = decode_versioned(&data);
-        let payload = self.maybe_decrypt(payload.to_vec())?;
-        A::upcast_event(version, &payload).map_err(|source| {
-            error!(version, "Can't decode event");
+    /// The `[MAGIC | version]` header is stored outside the ciphertext so
+    /// decoding routes without the data key; the envelope version decides
+    /// whether the AAD (including the sequence) is authenticated.
+    fn decode_event(
+        &self,
+        data: Vec<u8>,
+        sequence: u64,
+    ) -> Result<A::Event, Error> {
+        let record = decode_versioned(&data);
+        if !record_size_ok(record.payload.len()) {
+            return Err(store_error(
+                StoreOperation::DecodeEvent,
+                format!(
+                    "event payload is too large: {} bytes (limit {})",
+                    record.payload.len(),
+                    MAX_RECORD_BYTES
+                ),
+            ));
+        }
+        let payload = self.maybe_decrypt(
+            record.payload.to_vec(),
+            RecordKind::Event,
+            record.version,
+            sequence,
+            record.envelope,
+        )?;
+        A::upcast_event(record.version, &payload).map_err(|source| {
+            error!(version = record.version, "Can't decode event");
             store_error_with_source(
                 StoreOperation::DecodeEvent,
-                format!("cannot decode event version {version}"),
+                format!("cannot decode event version {}", record.version),
                 source,
             )
         })
@@ -1143,16 +1798,59 @@ where
     /// Splits the version header, decrypts, and migrates one stored
     /// snapshot (plus its event counter) to the current shape.
     fn decode_snapshot(&self, data: Vec<u8>) -> Result<(A::State, u64), Error> {
-        let (version, payload) = decode_versioned(&data);
-        let payload = self.maybe_decrypt(payload.to_vec())?;
-        A::upcast_state(version, &payload).map_err(|source| {
-            error!(version, "Can't decode snapshot");
-            store_error_with_source(
+        let record = decode_versioned(&data);
+        if !record_size_ok(record.payload.len()) {
+            return Err(store_error(
                 StoreOperation::DecodeState,
-                format!("cannot decode snapshot version {version}"),
-                source,
-            )
-        })
+                format!(
+                    "snapshot payload is too large: {} bytes (limit {})",
+                    record.payload.len(),
+                    MAX_RECORD_BYTES
+                ),
+            ));
+        }
+        let (counter, payload) = if record.envelope >= 2 {
+            if record.payload.len() < 8 {
+                return Err(store_error(
+                    StoreOperation::DecodeState,
+                    "AAD snapshot is missing its coverage counter",
+                ));
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&record.payload[..8]);
+            (u64::from_le_bytes(raw), record.payload[8..].to_vec())
+        } else {
+            (0, record.payload.to_vec())
+        };
+        let payload = self.maybe_decrypt(
+            payload,
+            RecordKind::Snapshot,
+            record.version,
+            counter,
+            record.envelope,
+        )?;
+        let (state, embedded_counter) =
+            A::upcast_state(record.version, &payload).map_err(|source| {
+                error!(version = record.version, "Can't decode snapshot");
+                store_error_with_source(
+                    StoreOperation::DecodeState,
+                    format!(
+                        "cannot decode snapshot version {}",
+                        record.version
+                    ),
+                    source,
+                )
+            })?;
+        if record.envelope >= 2 && embedded_counter != counter {
+            return Err(store_error(
+                StoreOperation::DecodeState,
+                format!(
+                    "snapshot coverage mismatch: header says {counter}, \
+                     payload says {embedded_counter}"
+                ),
+            ));
+        }
+        Ok((state, embedded_counter))
     }
 
     fn get_state(&self) -> Result<Option<StateSnapshot<A::State>>, Error> {
@@ -1203,11 +1901,29 @@ where
             .iter_range(&from_key, &to_key, false)
             .map_err(|e| store_error(StoreOperation::GetEventsRange, e))?;
 
+        let mut expected_sequence = from;
         for item in iter {
-            let (_, data) = item
+            let (key, data) = item
                 .map_err(|e| store_error(StoreOperation::GetEventsRange, e))?;
-
-            events.push(self.decode_event(data)?);
+            let canonical = format!("{expected_sequence:020}");
+            if key != canonical {
+                return Err(store_error(
+                    StoreOperation::GetEventsRange,
+                    format!(
+                        "event log sequence mismatch: expected key \
+                         '{canonical}' (sequence {expected_sequence}), \
+                         found '{key}'"
+                    ),
+                ));
+            }
+            events.push(self.decode_event(data, expected_sequence)?);
+            expected_sequence =
+                expected_sequence.checked_add(1).ok_or_else(|| {
+                    store_error(
+                        StoreOperation::GetEventsRange,
+                        "event sequence overflow while scanning range",
+                    )
+                })?;
         }
 
         if events.len() != expected {
@@ -1227,6 +1943,27 @@ where
     }
 
     fn query_events(&self, from: u64, to: u64) -> Result<Vec<A::Event>, Error> {
+        // With pruning on, the prefix below coverage is gone by
+        // design, not corruption: start user reads at the snapshot
+        // coverage. Without pruning every event is still there, so
+        // the strict path stays. The gap check inside `events()`
+        // still guards the retained window either way, and replay
+        // (which never asks below coverage) keeps the strict path.
+        let from = if A::prune_events_on_snapshot() {
+            from.max(self.state_counter)
+        } else {
+            from
+        };
+
+        // O(1)-ish emptiness probe: `last()` seeks the end instead of
+        // cloning the whole collection like `iter(false)` does. An empty
+        // or already-exhausted range is empty even when `to` is
+        // `u64::MAX`; check it before the range-size limit.
+        let empty_events = self.events.last()?.is_none();
+        if from > to || from >= self.event_counter || empty_events {
+            return Ok(Vec::new());
+        }
+
         // Bound user-facing range reads: materializing an unbounded range
         // would OOM on large logs. Page with `from`/`to` windows instead.
         // Internal replay (`apply_events`) pages by itself and is exempt.
@@ -1241,77 +1978,94 @@ where
             ));
         }
 
-        // With pruning on, the prefix below coverage is gone by
-        // design, not corruption: start user reads at the snapshot
-        // coverage. Without pruning every event is still there, so
-        // the strict path stays. The gap check inside `events()`
-        // still guards the retained window either way, and replay
-        // (which never asks below coverage) keeps the strict path.
-        let from = if A::prune_events_on_snapshot() {
-            from.max(self.state_counter)
-        } else {
-            from
-        };
-
-        // O(1)-ish emptiness probe: `last()` seeks the end instead of
-        // cloning the whole collection like `iter(false)` does.
-        let empty_events = self.events.last()?.is_none();
-
-        if from > to || from >= self.event_counter || empty_events {
-            return Ok(Vec::new());
-        }
-
         let upper = to.min(self.event_counter.saturating_sub(1));
         self.events(from, upper)
     }
 
     fn snapshot(&mut self, state: &A::State) -> Result<(), Error> {
-        debug!("Snapshotting state");
+        let counter = self.event_counter;
+        self.snapshot_with_counter(state, counter)
+    }
 
-        let next_state_counter = self.event_counter;
+    fn snapshot_with_counter(
+        &mut self,
+        state: &A::State,
+        next_state_counter: u64,
+    ) -> Result<(), Error> {
+        debug!("Snapshotting state");
+        self.ensure_healthy(StoreOperation::Snapshot)?;
+        self.check_fence(StoreOperation::Snapshot)?;
 
         let bytes = self.encode_snapshot_bytes(state, next_state_counter)?;
+        let metadata_bytes =
+            self.encode_metadata_bytes(self.event_counter, next_state_counter)?;
 
-        // Keep the previous snapshot bytes so a later metadata failure
-        // can restore them: without this, a durable snapshot newer than
-        // the event log would survive the rollback below. A real read
-        // error (not absence) aborts here: nothing was written yet, and
-        // mistaking it for "no previous snapshot" could delete data in
-        // the restore path.
-        let prev_bytes = match self.states.get() {
-            Ok(bytes) => Some(bytes),
-            Err(Error::EntryNotFound { .. }) => None,
-            Err(e) => return Err(e),
-        };
+        if let Some(batch) = &self.batch {
+            let expected_fence = borsh::to_vec(&self.fence_id)
+                .map_err(|e| store_error(StoreOperation::CheckFence, e))?;
+            batch
+                .write_batch(
+                    &self.batch_prefix,
+                    &[
+                        BatchOp::CheckFence {
+                            store: &self.batch_fence,
+                            expected: &expected_fence,
+                        },
+                        BatchOp::PutState {
+                            store: &self.batch_states,
+                            data: &bytes,
+                        },
+                        BatchOp::PutState {
+                            store: &self.batch_metadata,
+                            data: &metadata_bytes,
+                        },
+                    ],
+                )
+                .map_err(|e| store_error(StoreOperation::Snapshot, e))?;
+            self.state_counter = next_state_counter;
+        } else {
+            // Keep the previous snapshot bytes so a later metadata failure
+            // can restore them: without this, a durable snapshot newer than
+            // the event log would survive the rollback below. A real read
+            // error (not absence) aborts here: nothing was written yet, and
+            // mistaking it for "no previous snapshot" could delete data in
+            // the restore path.
+            let prev_bytes = match self.states.get() {
+                Ok(bytes) => Some(bytes),
+                Err(Error::EntryNotFound { .. }) => None,
+                Err(e) => return Err(e),
+            };
 
-        self.states.put(&bytes)?;
-        let prev_state_counter = self.state_counter;
-        self.state_counter = next_state_counter;
+            self.states.put(&bytes)?;
+            let prev_state_counter = self.state_counter;
+            self.state_counter = next_state_counter;
+            if let Err(metadata_err) = self.metadata.put(&metadata_bytes) {
+                self.state_counter = prev_state_counter;
+                #[cfg(feature = "prometheus")]
+                self.record_pending_events();
+                let restore = match prev_bytes {
+                    Some(prev) => self.states.put(&prev),
+                    None => self.states.del().or_else(|del_err| {
+                        // No previous snapshot existed; absence is fine.
+                        match del_err {
+                            Error::EntryNotFound { .. } => Ok(()),
+                            other => Err(other),
+                        }
+                    }),
+                };
+                if let Err(restore_err) = restore {
+                    return Err(self.poison(
+                        StoreOperation::Snapshot,
+                        &metadata_err,
+                        &restore_err,
+                    ));
+                }
+                return Err(metadata_err);
+            }
+        }
+
         #[cfg(feature = "prometheus")]
         self.record_pending_events();
-        if let Err(e) = self.persist_metadata() {
-            self.state_counter = prev_state_counter;
-            // Best-effort restore of the previous snapshot bytes.
-            let restore = match prev_bytes {
-                Some(prev) => self.states.put(&prev),
-                None => self.states.del().or_else(|del_err| {
-                    // No previous snapshot existed; absence is also fine.
-                    match del_err {
-                        Error::EntryNotFound { .. } => Ok(()),
-                        other => Err(other),
-                    }
-                }),
-            };
-            if let Err(restore_err) = restore {
-                error!(
-                    error = %restore_err,
-                    "Failed to restore previous snapshot after metadata \
-                     failure; snapshot store may hold a snapshot newer than \
-                     the event log"
-                );
-            }
-            return Err(e);
-        }
         // The snapshot (and its coverage in metadata) is durable at
         // this point: covered events can go. Best-effort by design —
         // replay only ever reads above `state_counter`, so a crash
@@ -1331,8 +2085,44 @@ where
         if self.state_counter == 0 {
             return;
         }
+        let start = format!("{:020}", 0u64);
         let end = format!("{:020}", self.state_counter - 1);
-        if let Err(e) = self.events.del_range("00000000000000000000", &end) {
+        if let Some(batch) = &self.batch {
+            let expected_fence = match borsh::to_vec(&self.fence_id) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    warn!(error = %e, "Event prune skipped: fence encode failed");
+                    return;
+                }
+            };
+            if let Err(e) = batch.write_batch(
+                &self.batch_prefix,
+                &[
+                    BatchOp::CheckFence {
+                        store: &self.batch_fence,
+                        expected: &expected_fence,
+                    },
+                    BatchOp::DeleteEventRange {
+                        collection: &self.batch_events,
+                        start: &start,
+                        end: &end,
+                    },
+                ],
+            ) {
+                warn!(
+                    error = %e,
+                    covered_through = self.state_counter - 1,
+                    "Event prune failed after snapshot; leftovers will be \
+                     retried on the next snapshot"
+                );
+            }
+            return;
+        }
+        if let Err(e) = self.check_fence(StoreOperation::Delete) {
+            warn!(error = %e, "Event prune skipped: fencing check failed");
+            return;
+        }
+        if let Err(e) = self.events.del_range(&start, &end) {
             warn!(
                 error = %e,
                 covered_through = self.state_counter - 1,
@@ -1421,18 +2211,22 @@ where
             .transpose()?
             .unwrap_or(0);
 
-        self.event_counter = self.state_counter.max(last_event_counter);
+        // `Store::new` already reconciled metadata and the last key; only
+        // advance for a stale metadata row (event durable, high-water not).
+        // Never fall below the snapshot coverage: events must be appended
+        // after the covered range, or they would never be replayed.
+        self.event_counter =
+            self.event_counter.max(last_event_counter).max(counter);
 
         debug!(
             "Recovery state: event_counter={}, state_counter={}",
             self.event_counter, self.state_counter
         );
 
-        let mut state = state;
+        // The decoded snapshot may carry placeholder runtime fields; repair
+        // them even when no replay is needed, and do it exactly once.
+        let mut state = A::restore_runtime(state, &self.initial_state);
         if self.event_counter > self.state_counter {
-            // The base may carry placeholder runtime fields (decoded
-            // snapshot); replay must see the live ones.
-            state = A::restore_runtime(state, &self.initial_state);
             warn!(
                 event_counter = self.event_counter,
                 state_counter = self.state_counter,
@@ -1475,21 +2269,28 @@ where
     ) -> Result<Option<Arc<A::State>>, Error> {
         debug!("No snapshot but events found - replaying from beginning");
 
-        self.event_counter = last_key
+        let last_event = last_key
             .parse::<u64>()
             .map_err(|e| store_error(StoreOperation::ParseEventKey, e))?
             .checked_add(1)
             .ok_or_else(|| {
                 store_error(StoreOperation::ParseEventKey, "event key overflow")
             })?;
+        self.event_counter = self.event_counter.max(last_event);
         self.state_counter = 0;
 
         debug!(
-            "Using provided initial state and applying {} events",
+            "Using provided baseline and applying {} events",
             self.event_counter
         );
 
-        let mut state = Arc::clone(&self.initial_state);
+        let mut state = self.recovery_baseline.clone().ok_or_else(|| {
+            store_error(
+                StoreOperation::Recover,
+                "legacy log has events but no snapshot or baseline; \
+                 persist a snapshot or override recovery_baseline()",
+            )
+        })?;
 
         debug!("Replaying events from scratch");
         state = self.apply_events(
@@ -1517,6 +2318,7 @@ where
     }
 
     fn snapshot_if_needed(&mut self) -> Result<(), Error> {
+        self.ensure_healthy(StoreOperation::Snapshot)?;
         if self.event_counter == 0 || self.event_counter <= self.state_counter {
             return Ok(());
         }
@@ -1548,19 +2350,77 @@ where
         result
     }
 
-    /// Deletes all events, snapshots, and metadata, then resets all counters
-    /// to zero.
+    /// Deletes all events, snapshots, and metadata, resets all counters to
+    /// zero, and writes a fresh coverage-0 baseline so the reset prefix stays
+    /// recoverable.
     ///
     /// This is irreversible: there is no confirmation and no backup. Only
     /// purge a prefix that is really abandoned. Purging a prefix still
     /// owned by another live `Store` is refused (fencing).
     pub fn purge(&mut self) -> Result<(), Error> {
-        self.check_fence(StoreOperation::Purge)?;
-        self.events.purge()?;
-        self.states.purge()?;
-        self.metadata.purge()?;
+        self.ensure_healthy(StoreOperation::Purge)?;
+        if let Some(batch) = &self.batch {
+            let expected_fence = borsh::to_vec(&self.fence_id)
+                .map_err(|e| store_error(StoreOperation::CheckFence, e))?;
+            let start = format!("{:020}", 0u64);
+            let end = format!("{:020}", u64::MAX);
+            batch
+                .write_batch(
+                    &self.batch_prefix,
+                    &[
+                        BatchOp::CheckFence {
+                            store: &self.batch_fence,
+                            expected: &expected_fence,
+                        },
+                        BatchOp::DeleteEventRange {
+                            collection: &self.batch_events,
+                            start: &start,
+                            end: &end,
+                        },
+                        BatchOp::DeleteState {
+                            store: &self.batch_states,
+                        },
+                        BatchOp::DeleteState {
+                            store: &self.batch_metadata,
+                        },
+                    ],
+                )
+                .map_err(|e| store_error(StoreOperation::Purge, e))?;
+        } else {
+            self.check_fence(StoreOperation::Purge)?;
+            // No atomic writer: a failure between the three deletes leaves a
+            // partial wipe, so poison the store and refuse further writes.
+            let result = (|| -> Result<(), Error> {
+                self.events.purge()?;
+                self.states.purge()?;
+                self.metadata.purge()?;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                let reason =
+                    format!("purge failed without atomic backend: {err}");
+                self.poisoned = Some(reason);
+                return Err(err);
+            }
+        }
         self.event_counter = 0;
         self.state_counter = 0;
+        // Keep the reset prefix recoverable: without a coverage-0 baseline,
+        // persisting events before the next snapshot would leave a log that
+        // `recover_from_initial_events` must reject (no baseline to replay
+        // onto). The baseline is internal state, not user data.
+        let baseline = Arc::clone(&self.initial_state);
+        if let Err(err) = self.snapshot_with_counter(baseline.as_ref(), 0) {
+            let reason = format!(
+                "purge reset the data but failed to persist the coverage-0 \
+                 baseline: {err}"
+            );
+            self.poisoned = Some(reason.clone());
+            return Err(Error::Poisoned {
+                operation: StoreOperation::Purge,
+                reason,
+            });
+        }
         #[cfg(feature = "prometheus")]
         self.record_pending_events();
         Ok(())
@@ -1570,6 +2430,7 @@ where
         &self,
         key_box: &EncryptedKey,
         bytes: &[u8],
+        aad: &[u8],
     ) -> Result<Vec<u8>, Error> {
         let key = key_box.key().map_err(|_| {
             error!("Failed to decrypt encryption key");
@@ -1601,8 +2462,9 @@ where
             store_error(StoreOperation::EncryptData, e)
         })?;
         let nonce = XNonce::from(nonce_bytes);
-        let ciphertext: Vec<u8> =
-            cipher.encrypt(&nonce, bytes.as_ref()).map_err(|e| {
+        let ciphertext: Vec<u8> = cipher
+            .encrypt(&nonce, Payload { msg: bytes, aad })
+            .map_err(|e| {
                 error!(error = %e, "Encryption failed");
                 store_error(StoreOperation::EncryptData, e)
             })?;
@@ -1617,6 +2479,7 @@ where
         &self,
         key_box: &EncryptedKey,
         ciphertext: &[u8],
+        aad: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
         if ciphertext.len() < NONCE_SIZE + 16 {
             warn!(
@@ -1663,32 +2526,85 @@ where
 
         let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
             .map_err(|e| store_error(StoreOperation::ValidateKeyLength, e))?;
-        let plaintext =
-            cipher.decrypt(&nonce, ciphertext_data).map_err(|e| {
-                warn!(
-                    error = %e,
-                    "Decryption failed, possible tampering or corruption"
-                );
-                store_error(
-                    StoreOperation::DecryptData,
-                    format!("Decryption failed (possible tampering): {}", e),
-                )
-            })?;
+        let plaintext = match aad {
+            Some(aad) => cipher.decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext_data,
+                    aad,
+                },
+            ),
+            None => cipher.decrypt(&nonce, ciphertext_data),
+        }
+        .map_err(|e| {
+            warn!(
+                error = %e,
+                aad = aad.is_some(),
+                "Decryption failed, possible tampering or corruption"
+            );
+            store_error(
+                StoreOperation::DecryptData,
+                format!("Decryption failed (possible tampering): {}", e),
+            )
+        })?;
 
         Ok(plaintext)
     }
 
-    fn maybe_encrypt(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
+    fn maybe_encrypt(
+        &self,
+        data: &[u8],
+        kind: RecordKind,
+        version: u32,
+        sequence: u64,
+    ) -> Result<Vec<u8>, Error> {
         self.key_box.as_ref().map_or_else(
             || Ok(data.to_vec()),
-            |key_box| self.encrypt(key_box, data),
+            |key_box| {
+                let aad = record_aad(
+                    &self.store_name,
+                    &self.batch_prefix,
+                    kind,
+                    version,
+                    sequence,
+                );
+                self.encrypt(key_box, data, &aad)
+            },
         )
     }
 
-    fn maybe_decrypt(&self, data: Vec<u8>) -> Result<Vec<u8>, Error> {
-        match &self.key_box {
-            Some(key_box) => self.decrypt(key_box, &data),
-            None => Ok(data),
+    fn maybe_decrypt(
+        &self,
+        data: Vec<u8>,
+        kind: RecordKind,
+        version: u32,
+        sequence: u64,
+        envelope: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let Some(key_box) = &self.key_box else {
+            return Ok(data);
+        };
+        if envelope >= 2 {
+            let aad = record_aad(
+                &self.store_name,
+                &self.batch_prefix,
+                kind,
+                version,
+                sequence,
+            );
+            self.decrypt(key_box, &data, Some(&aad))
+        } else if A::allow_legacy_envelopes() {
+            self.decrypt(key_box, &data, None)
+        } else {
+            error!(
+                kind = ?kind,
+                "Legacy envelope rejected: allow_legacy_envelopes() is false"
+            );
+            Err(store_error(
+                StoreOperation::DecryptData,
+                "legacy envelope is not accepted by this actor \
+                 (allow_legacy_envelopes() returned false)",
+            ))
         }
     }
 }
@@ -1825,7 +2741,7 @@ where
         _ctx: &mut ActorContext<Self>,
     ) -> Result<(), ActorError> {
         self.snapshot_if_needed()
-            .map_err(|e| actor_store_error(StoreOperation::Snapshot, e))
+            .map_err(|e| actor_store_error_from(StoreOperation::Snapshot, &e))
     }
 }
 
@@ -1873,7 +2789,7 @@ where
                 );
 
                 combined.map_err(|e| {
-                    actor_store_error(StoreOperation::Persist, e)
+                    actor_store_error_from(StoreOperation::Persist, &e)
                 })?;
                 #[cfg(feature = "prometheus")]
                 self.record_pending_events();
@@ -1895,7 +2811,7 @@ where
                     &result.as_ref().map(|_| ()),
                 );
                 result.map_err(|e| {
-                    actor_store_error(StoreOperation::Snapshot, e)
+                    actor_store_error_from(StoreOperation::Snapshot, &e)
                 })?;
                 debug!("Snapshotted state");
                 Ok(StoreResponse::Snapshotted)
@@ -1911,7 +2827,7 @@ where
                     &result.as_ref().map(|_| ()),
                 );
                 let state = result.map_err(|e| {
-                    actor_store_error(StoreOperation::Recover, e)
+                    actor_store_error_from(StoreOperation::Recover, &e)
                 })?;
                 #[cfg(feature = "prometheus")]
                 self.record_pending_events();
@@ -1929,10 +2845,7 @@ where
                     &result.as_ref().map(|_| ()),
                 );
                 let events = result.map_err(|e| {
-                    actor_store_error(
-                        StoreOperation::GetEventsRange,
-                        format!("Unable to get events range: {}", e),
-                    )
+                    actor_store_error_from(StoreOperation::GetEventsRange, &e)
                 })?;
                 Ok(StoreResponse::Events(events))
             }
@@ -1947,7 +2860,7 @@ where
                     &result.as_ref().map(|_| ()),
                 );
                 let event = result.map_err(|e| {
-                    actor_store_error(StoreOperation::LastEvent, e)
+                    actor_store_error_from(StoreOperation::LastEvent, &e)
                 })?;
                 debug!(
                     event_type = std::any::type_name::<A::Event>(),
@@ -1965,8 +2878,9 @@ where
                     "purge",
                     &result.as_ref().map(|_| ()),
                 );
-                result
-                    .map_err(|e| actor_store_error(StoreOperation::Purge, e))?;
+                result.map_err(|e| {
+                    actor_store_error_from(StoreOperation::Purge, &e)
+                })?;
                 debug!("Purged store");
                 Ok(StoreResponse::None)
             }
@@ -1988,10 +2902,7 @@ where
                     &result.as_ref().map(|_| ()),
                 );
                 let events = result.map_err(|e| {
-                    actor_store_error(
-                        StoreOperation::GetLatestEvents,
-                        format!("Unable to get the latest events: {}", e),
-                    )
+                    actor_store_error_from(StoreOperation::GetLatestEvents, &e)
                 })?;
                 Ok(StoreResponse::Events(events))
             }
@@ -2853,6 +3764,8 @@ mod tests {
     struct MetadataFailState {
         inner: MemoryStore,
         fail_puts: bool,
+        fail_reads: Arc<std::sync::atomic::AtomicBool>,
+        is_metadata: bool,
     }
 
     impl State for MetadataFailState {
@@ -2861,11 +3774,26 @@ mod tests {
         }
 
         fn get(&self) -> Result<Vec<u8>, Error> {
+            if self.is_metadata
+                && self.fail_reads.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Error::Store {
+                    operation: StoreOperation::Snapshot,
+                    reason: "injected metadata read failure".to_owned(),
+                    source: None,
+                    code: None,
+                });
+            }
             State::get(&self.inner)
         }
 
         fn put(&mut self, data: &[u8]) -> Result<(), Error> {
-            if self.fail_puts {
+            if self.fail_puts
+                || (self.is_metadata
+                    && self
+                        .fail_reads
+                        .load(std::sync::atomic::Ordering::SeqCst))
+            {
                 return Err(Error::Store {
                     operation: StoreOperation::Snapshot,
                     reason: "injected metadata failure".to_owned(),
@@ -2885,9 +3813,21 @@ mod tests {
         }
     }
 
-    #[derive(Default, Clone)]
+    #[derive(Clone)]
     struct MetadataFailManager {
         inner: MemoryManager,
+        fail_reads: Arc<std::sync::atomic::AtomicBool>,
+        fail_puts: bool,
+    }
+
+    impl Default for MetadataFailManager {
+        fn default() -> Self {
+            Self {
+                inner: MemoryManager::default(),
+                fail_reads: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fail_puts: true,
+            }
+        }
     }
 
     impl DbManager<MemoryStore, MetadataFailState> for MetadataFailManager {
@@ -2904,9 +3844,12 @@ mod tests {
             name: &str,
             prefix: &str,
         ) -> Result<MetadataFailState, Error> {
+            let is_metadata = name.contains("metadata");
             Ok(MetadataFailState {
                 inner: self.inner.create_state(name, prefix)?,
-                fail_puts: name.contains("metadata"),
+                fail_puts: is_metadata && self.fail_puts,
+                fail_reads: Arc::clone(&self.fail_reads),
+                is_metadata,
             })
         }
 
@@ -2935,6 +3878,94 @@ mod tests {
         assert_eq!(store.event_counter, 0);
         assert_eq!(store.state_counter, 0);
         assert_eq!(store.pending_events_since_snapshot(), 0);
+    }
+
+    #[test]
+    fn test_metadata_read_failure_aborts_before_writing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fail_reads = Arc::new(AtomicBool::new(false));
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut store = Store::<CounterActor>::test_new_with_baseline(
+            "store",
+            "test",
+            MetadataFailManager {
+                inner: MemoryManager::default(),
+                fail_reads: Arc::clone(&fail_reads),
+                fail_puts: false,
+            },
+            None,
+            initial,
+            None,
+        )
+        .unwrap();
+        let before = store.get_metadata().unwrap().unwrap();
+
+        fail_reads.store(true, Ordering::SeqCst);
+        assert!(store.persist(&CounterEvent(1)).is_err());
+        fail_reads.store(false, Ordering::SeqCst);
+
+        assert_eq!(store.event_counter, 0);
+        assert!(store.events.last().unwrap().is_none());
+        let after = store.get_metadata().unwrap().unwrap();
+        assert_eq!(after.next_event_index, before.next_event_index);
+        assert_eq!(after.state_counter, before.state_counter);
+    }
+
+    #[test]
+    fn test_legacy_events_without_snapshot_replay_from_baseline() {
+        let manager = MemoryManager::default();
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut store = Store::<CounterActor>::test_new_legacy(
+            "store",
+            "test",
+            manager.clone(),
+            None,
+            Arc::clone(&initial),
+            Some(Arc::clone(&initial)),
+        )
+        .unwrap();
+        store.persist(&CounterEvent(7)).unwrap();
+        drop(store);
+
+        let mut recovered = Store::<CounterActor>::test_new_legacy(
+            "store",
+            "test",
+            manager,
+            None,
+            initial,
+            Some(Arc::new(CounterState { value: 0 })),
+        )
+        .unwrap();
+        let state = recovered.recover().unwrap().expect("recovered state");
+        assert_eq!(state.value, 7);
+    }
+
+    #[test]
+    fn test_purged_store_remains_recoverable_before_next_snapshot() {
+        let manager = MemoryManager::default();
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut store = Store::<CounterActor>::test_new_with_baseline(
+            "store",
+            "test",
+            manager.clone(),
+            None,
+            Arc::clone(&initial),
+            None,
+        )
+        .unwrap();
+
+        store.persist(&CounterEvent(7)).unwrap();
+        store.purge().unwrap();
+        store.persist(&CounterEvent(3)).unwrap();
+        drop(store);
+
+        let mut recovered = Store::<CounterActor>::test_new_with_baseline(
+            "store", "test", manager, None, initial, None,
+        )
+        .unwrap();
+        let state = recovered.recover().unwrap().expect("recovered state");
+        assert_eq!(state.value, 3);
     }
 
     #[test]
@@ -2967,6 +3998,11 @@ mod tests {
         let first = default_store_prefix(&path);
         let second = default_store_prefix(&path);
         assert_eq!(first, second, "mapping must be stable across calls");
+        assert_eq!(
+            first,
+            legacy_store_prefix(&path),
+            "no-underscore paths must keep the historical mapping"
+        );
         assert!(
             first.len() <= MAX_DERIVED_PREFIX_LEN,
             "derived prefix must be bounded, got {} chars",
@@ -2979,6 +4015,71 @@ mod tests {
             format!("{path}/other").as_str(),
         ));
         assert_ne!(first, other);
+    }
+
+    #[test]
+    fn test_default_store_prefix_is_injective_for_underscores() {
+        use ave_actors_actor::ActorPath;
+
+        let ambiguous =
+            default_store_prefix(&ActorPath::from("/user/a__b/counter"));
+        let nested =
+            default_store_prefix(&ActorPath::from("/user/a/b/counter"));
+        assert_ne!(
+            ambiguous, nested,
+            "segments containing '__' must not collide with nested paths"
+        );
+        assert_eq!(nested, "user__a__b__counter");
+        assert_eq!(ambiguous, "user__a_u_ub__counter");
+        validate_store_prefix(&ambiguous).unwrap();
+        validate_store_prefix(&nested).unwrap();
+    }
+
+    #[test]
+    fn test_default_store_prefix_exhaustive_small_matrix() {
+        use ave_actors_actor::ActorPath;
+        use std::collections::HashMap;
+
+        let segments = ["a", "b", "a_b", "a__b", "_", "__", "a-b"];
+        let mut seen: HashMap<String, ActorPath> = HashMap::new();
+        for len in 1..=3usize {
+            let total = segments.len().pow(len as u32);
+            for mut n in 0..total {
+                let mut parts = Vec::with_capacity(len);
+                for _ in 0..len {
+                    parts.push(segments[n % segments.len()]);
+                    n /= segments.len();
+                }
+                parts.reverse();
+                let path =
+                    ActorPath::try_from_str(&format!("/{}", parts.join("/")))
+                        .expect("valid path");
+                let prefix = default_store_prefix(&path);
+                if let Some(previous) = seen.get(&prefix) {
+                    assert_eq!(
+                        previous, &path,
+                        "prefix {prefix} collides for {previous:?} and {path:?}"
+                    );
+                }
+                seen.insert(prefix, path);
+            }
+        }
+    }
+
+    #[test]
+    fn test_prefix_formats_do_not_collide_across_legacy_and_v2() {
+        use ave_actors_actor::ActorPath;
+
+        // A v2 path with `_` can never equal a legacy path without `_`:
+        // the v2 segment encodes `_` as `_u`, while legacy segments contain
+        // no `_` at all.
+        let v2 = default_store_prefix(&ActorPath::from("/user/a_b/c"));
+        let legacy = legacy_store_prefix(&ActorPath::from("/user/a/b/c"));
+        assert_ne!(v2, legacy);
+
+        // Paths without `_` keep the historical prefix exactly.
+        let plain = ActorPath::from("/user/a/b/c");
+        assert_eq!(default_store_prefix(&plain), legacy_store_prefix(&plain));
     }
 
     #[test]
@@ -3008,12 +4109,13 @@ mod tests {
     #[test]
     fn test_persistence_replays_events_on_recovery() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new(
+        let mut store = Store::<SnapshotCounterActor>::test_new_with_baseline(
             "store",
             "test",
             MemoryManager::default(),
             None,
             initial,
+            None,
         )
         .unwrap();
 
@@ -3027,12 +4129,13 @@ mod tests {
     #[test]
     fn test_persistence_replays_many_windows_on_recovery() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new(
+        let mut store = Store::<SnapshotCounterActor>::test_new_with_baseline(
             "store",
             "test",
             MemoryManager::default(),
             None,
             initial,
+            None,
         )
         .unwrap();
 
@@ -3181,16 +4284,22 @@ mod tests {
         .unwrap();
 
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store =
-            Store::<V2Actor>::test_new("store", "test", manager, None, initial)
-                .unwrap();
+        let mut store = Store::<V2Actor>::test_new_with_baseline(
+            "store",
+            "test",
+            manager,
+            None,
+            Arc::clone(&initial),
+            Some(initial),
+        )
+        .unwrap();
 
         let recovered = store.recover().unwrap().expect("state expected");
         assert_eq!(recovered.value, 8);
         // New writes use the v2 envelope.
         store.persist(&V2Event { delta: 1, tag: 9 }).unwrap();
         let (_, raw) = store.events.last().unwrap().expect("event expected");
-        assert_eq!(&raw[..4], b"AVE\x00");
+        assert_eq!(&raw[..4], b"AVE\x01");
         assert_eq!(&raw[4..8], &2u32.to_le_bytes());
     }
 
@@ -3248,6 +4357,13 @@ mod tests {
                 state_counter: 2,
             })
             .unwrap(),
+        )
+        .unwrap();
+        // Metadata coverage must have a matching snapshot.
+        let mut states = manager.create_state("store_states", "test").unwrap();
+        State::put(
+            &mut states,
+            &borsh::to_vec(&(CounterState { value: 2 }, 2u64)).unwrap(),
         )
         .unwrap();
 
@@ -3493,12 +4609,13 @@ mod tests {
     #[test]
     fn test_persistence_recovery_with_snapshot_and_events() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new(
+        let mut store = Store::<SnapshotCounterActor>::test_new_with_baseline(
             "store",
             "test",
             MemoryManager::default(),
             None,
             initial,
+            None,
         )
         .unwrap();
 
@@ -3626,7 +4743,14 @@ mod tests {
                 .ask(StoreCommand::Recover)
                 .await
                 .expect("recover command should succeed");
-            assert!(matches!(response, StoreResponse::State(None)));
+            match response {
+                StoreResponse::State(Some(state)) => {
+                    // New stores persist an immutable coverage-0 baseline.
+                    assert_eq!(state.value, 0);
+                }
+                StoreResponse::State(None) => {}
+                other => panic!("unexpected recover response: {other:?}"),
+            }
 
             let buf = encode_registry(&registry);
             assert!(
@@ -3672,5 +4796,412 @@ mod tests {
             let buf = encode_registry(&registry);
             assert_eq!(pending_events_value(&buf, &path), Some(1));
         }
+    }
+    #[test]
+    fn test_aad_binds_event_to_store_prefix() {
+        let manager = MemoryManager::default();
+        let key = EncryptedKey::new(&[9u8; 32]).unwrap();
+        let mut a = Store::<CounterActor>::test_new(
+            "store",
+            "a",
+            manager.clone(),
+            Some(key.clone()),
+            Arc::new(CounterState::default()),
+        )
+        .unwrap();
+        a.persist(&CounterEvent(1)).unwrap();
+        let raw = a.events.last().unwrap().expect("event").1;
+
+        let mut b = Store::<CounterActor>::test_new(
+            "store",
+            "b",
+            manager,
+            Some(key),
+            Arc::new(CounterState::default()),
+        )
+        .unwrap();
+        b.events.put(&format!("{:020}", 0), &raw).unwrap();
+        assert!(matches!(
+            b.last_event(),
+            Err(Error::Store {
+                operation: StoreOperation::DecryptData,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_aad_binds_event_to_sequence() {
+        let manager = MemoryManager::default();
+        let key = EncryptedKey::new(&[10u8; 32]).unwrap();
+        let mut store = Store::<CounterActor>::test_new(
+            "store",
+            "seq",
+            manager,
+            Some(key),
+            Arc::new(CounterState::default()),
+        )
+        .unwrap();
+        store.persist(&CounterEvent(1)).unwrap();
+        let raw = store.events.last().unwrap().expect("event").1;
+        store.events.put(&format!("{:020}", 1), &raw).unwrap();
+
+        // Reading key 1 authenticates it as sequence 1, but the ciphertext
+        // was produced for sequence 0.
+        assert!(matches!(
+            store.events(1, 1),
+            Err(Error::Store {
+                operation: StoreOperation::DecryptData,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_aad_authenticates_envelope_version() {
+        let manager = MemoryManager::default();
+        let key = EncryptedKey::new(&[11u8; 32]).unwrap();
+        let mut store = Store::<CounterActor>::test_new(
+            "store",
+            "version",
+            manager,
+            Some(key),
+            Arc::new(CounterState::default()),
+        )
+        .unwrap();
+        store.persist(&CounterEvent(1)).unwrap();
+        let mut raw = store.events.last().unwrap().expect("event").1;
+        // Flip the domain version in the clear header. The AAD includes it,
+        // so the tag must fail before `upcast_event` runs.
+        raw[4..8].copy_from_slice(&2u32.to_le_bytes());
+        store.events.put(&format!("{:020}", 0), &raw).unwrap();
+        assert!(matches!(
+            store.last_event(),
+            Err(Error::Store {
+                operation: StoreOperation::DecryptData,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_aad_separates_event_snapshot_and_metadata_domains() {
+        let manager = MemoryManager::default();
+        let key = EncryptedKey::new(&[12u8; 32]).unwrap();
+        let mut store = Store::<CounterActor>::test_new(
+            "store",
+            "domain",
+            manager,
+            Some(key),
+            Arc::new(CounterState::default()),
+        )
+        .unwrap();
+        store.persist(&CounterEvent(1)).unwrap();
+        let raw = store.events.last().unwrap().expect("event").1;
+
+        store.states.put(&raw).unwrap();
+        assert!(matches!(store.get_state(), Err(Error::Store { .. })));
+        store.metadata.put(&raw).unwrap();
+        assert!(matches!(store.get_metadata(), Err(Error::Store { .. })));
+    }
+
+    #[test]
+    fn test_snapshot_aad_binds_coverage_counter() {
+        let manager = MemoryManager::default();
+        let key = EncryptedKey::new(&[13u8; 32]).unwrap();
+        let mut store = Store::<CounterActor>::test_new(
+            "store",
+            "coverage",
+            manager,
+            Some(key),
+            Arc::new(CounterState::default()),
+        )
+        .unwrap();
+        store.persist(&CounterEvent(1)).unwrap();
+        let state = CounterState { value: 1 };
+        store.snapshot(&state).unwrap();
+        let mut raw = store.states.get().unwrap();
+        // The coverage prefix is the first 8 bytes of the payload. Changing
+        // it changes the AAD, so the tag must fail even though the embedded
+        // counter is still authentic.
+        raw[8..16].copy_from_slice(&99u64.to_le_bytes());
+        store.states.put(&raw).unwrap();
+        assert!(matches!(
+            store.get_state(),
+            Err(Error::Store {
+                operation: StoreOperation::DecryptData,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_event_counter_overflow_fails_before_writing() {
+        let manager = MemoryManager::default();
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut store = Store::<CounterActor>::test_new(
+            "store",
+            "overflow",
+            manager.clone(),
+            None,
+            initial,
+        )
+        .unwrap();
+        store.event_counter = u64::MAX;
+        let err = store.persist(&CounterEvent(1)).unwrap_err();
+        assert!(matches!(err, Error::Store { .. }));
+        assert_eq!(store.event_counter, u64::MAX);
+        let collection = manager
+            .create_collection("store_events", "overflow")
+            .unwrap();
+        assert!(
+            Collection::last(&collection).unwrap().is_none(),
+            "no partial event"
+        );
+    }
+
+    #[test]
+    fn test_high_water_mark_detects_deleted_suffix() {
+        let manager = MemoryManager::default();
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut store = Store::<CounterActor>::test_new(
+            "store",
+            "highwater",
+            manager.clone(),
+            None,
+            Arc::clone(&initial),
+        )
+        .unwrap();
+        store.persist(&CounterEvent(1)).unwrap();
+        store.persist(&CounterEvent(2)).unwrap();
+        store.snapshot(&CounterState { value: 3 }).unwrap();
+        store.persist(&CounterEvent(3)).unwrap();
+        store.persist(&CounterEvent(4)).unwrap();
+        assert_eq!(store.event_counter, 4);
+
+        let mut events = manager
+            .create_collection("store_events", "highwater")
+            .unwrap();
+        Collection::del(&mut events, &format!("{:020}", 2)).unwrap();
+        Collection::del(&mut events, &format!("{:020}", 3)).unwrap();
+
+        let err = match Store::<CounterActor>::test_new(
+            "store",
+            "highwater",
+            manager,
+            None,
+            initial,
+        ) {
+            Ok(_) => panic!("a deleted suffix must not reopen as a valid log"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Store { .. }));
+    }
+
+    #[test]
+    fn test_recovery_uses_persisted_baseline_not_live_state() {
+        let manager = MemoryManager::default();
+        let baseline = Arc::new(CounterState { value: 0 });
+        let mut store = Store::<CounterActor>::test_new_with_baseline(
+            "store",
+            "baseline",
+            manager.clone(),
+            None,
+            Arc::clone(&baseline),
+            Some(Arc::clone(&baseline)),
+        )
+        .unwrap();
+        store.persist(&CounterEvent(10)).unwrap();
+        assert_eq!(store.event_counter, 1);
+
+        // Simulate a restart where the live actor already holds state 10:
+        // recovery must replay from the coverage-0 baseline, not from 10.
+        let live = Arc::new(CounterState { value: 10 });
+        let mut restarted = Store::<CounterActor>::test_new_with_baseline(
+            "store",
+            "baseline",
+            manager,
+            None,
+            live,
+            Some(baseline),
+        )
+        .unwrap();
+        let recovered = restarted.recover().unwrap().expect("state");
+        assert_eq!(recovered.value, 10, "event must be applied exactly once");
+        assert_eq!(restarted.event_counter, 1);
+    }
+
+    #[test]
+    fn test_poisoned_store_rejects_mutations() {
+        let manager = MemoryManager::default();
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut store = Store::<CounterActor>::test_new(
+            "store", "poison", manager, None, initial,
+        )
+        .unwrap();
+        store.poisoned = Some("injected compensation failure".to_owned());
+        assert!(matches!(
+            store.persist(&CounterEvent(1)),
+            Err(Error::Poisoned { .. })
+        ));
+        assert!(matches!(
+            store.snapshot(&CounterState { value: 1 }),
+            Err(Error::Poisoned { .. })
+        ));
+        assert!(matches!(store.purge(), Err(Error::Poisoned { .. })));
+        assert!(matches!(
+            store.snapshot_if_needed(),
+            Err(Error::Poisoned { .. })
+        ));
+    }
+
+    #[test]
+    fn test_non_canonical_event_key_is_rejected() {
+        let manager = MemoryManager::default();
+        let initial = Arc::new(CounterState { value: 0 });
+        let store = Store::<CounterActor>::test_new(
+            "store",
+            "canonical",
+            manager.clone(),
+            None,
+            initial,
+        )
+        .unwrap();
+        let mut events = manager
+            .create_collection("store_events", "canonical")
+            .unwrap();
+        // 19 zeros and 21 zeros: neither is the canonical 20-digit key.
+        Collection::put(&mut events, "0000000000000000000", &[1u8]).unwrap();
+        Collection::put(&mut events, "000000000000000000000", &[2u8]).unwrap();
+        assert!(matches!(
+            store.events(0, 1),
+            Err(Error::Store {
+                operation: StoreOperation::GetEventsRange,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_record_size_limit_is_enforced() {
+        assert!(record_size_ok(0));
+        assert!(record_size_ok(MAX_RECORD_BYTES));
+        assert!(!record_size_ok(MAX_RECORD_BYTES + 1));
+    }
+
+    #[test]
+    fn test_displaced_store_cannot_snapshot_or_prune() {
+        let manager = MemoryManager::default();
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut old = Store::<CounterActor>::test_new(
+            "store",
+            "fenced",
+            manager.clone(),
+            None,
+            Arc::clone(&initial),
+        )
+        .unwrap();
+        old.persist(&CounterEvent(1)).unwrap();
+
+        // A second store on the same prefix adopts a newer fence.
+        let mut new = Store::<CounterActor>::test_new(
+            "store", "fenced", manager, None, initial,
+        )
+        .unwrap();
+        new.persist(&CounterEvent(2)).unwrap();
+
+        assert!(matches!(
+            old.snapshot(&CounterState { value: 1 }),
+            Err(Error::Store { .. })
+        ));
+        old.state_counter = 1;
+        old.prune_covered_events();
+        // The new owner's event survives the displaced writer's prune.
+        assert_eq!(new.event_counter, 2);
+        assert_eq!(new.events(1, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_purge_is_all_or_nothing_with_batch() {
+        let manager = MemoryManager::default();
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut store = Store::<CounterActor>::test_new(
+            "store",
+            "purge",
+            manager.clone(),
+            None,
+            Arc::clone(&initial),
+        )
+        .unwrap();
+        store.persist(&CounterEvent(5)).unwrap();
+        store.snapshot(&CounterState { value: 5 }).unwrap();
+        store.purge().unwrap();
+        assert_eq!(store.event_counter, 0);
+        assert_eq!(store.state_counter, 0);
+
+        let mut reopened = Store::<CounterActor>::test_new(
+            "store", "purge", manager, None, initial,
+        )
+        .unwrap();
+        let state = reopened.recover().unwrap().expect("purge baseline");
+        assert_eq!(state.value, 0);
+        assert_eq!(reopened.event_counter, 0);
+    }
+    #[test]
+    fn test_metadata_without_snapshot_fails_instead_of_rolling_back() {
+        let manager = MemoryManager::default();
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut store = Store::<CounterActor>::test_new(
+            "store",
+            "missing_snapshot",
+            manager.clone(),
+            None,
+            Arc::clone(&initial),
+        )
+        .unwrap();
+        store.persist(&CounterEvent(1)).unwrap();
+        store.snapshot(&CounterState { value: 1 }).unwrap();
+        let mut states = manager
+            .create_state("store_states", "missing_snapshot")
+            .unwrap();
+        State::del(&mut states).unwrap();
+
+        assert!(matches!(
+            Store::<CounterActor>::test_new(
+                "store",
+                "missing_snapshot",
+                manager,
+                None,
+                initial,
+            ),
+            Err(Error::Store {
+                operation: StoreOperation::Recover,
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn test_state_compare_and_swap_has_one_winner() {
+        let manager = MemoryManager::default();
+        let state = manager.create_state("cas_state", "p").unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for value in [b"a".as_slice(), b"b".as_slice()] {
+            let mut state = state.clone();
+            let barrier = Arc::clone(&barrier);
+            let value = value.to_vec();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                state.compare_and_swap(None, &value).unwrap()
+            }));
+        }
+        barrier.wait();
+        let mut wins = 0;
+        for handle in handles {
+            if handle.join().expect("thread") {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1, "exactly one compare-and-swap may create the row");
     }
 }

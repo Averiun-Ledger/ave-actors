@@ -108,6 +108,26 @@ pub fn resolve_spec(spec: Option<MachineSpec>) -> Result<ResolvedSpec, Error> {
             cpu_cores: p.cpu_cores(),
         }),
         Some(MachineSpec::Custom { ram_mb, cpu_cores }) => {
+            const MAX_RAM_MB: u64 = 1_048_576; // 1 TiB
+            const MAX_CPU_CORES: usize = 4096;
+            if ram_mb > MAX_RAM_MB {
+                return Err(Error::InvalidConfiguration {
+                    component: "MachineSpec".to_owned(),
+                    reason: format!(
+                        "custom ram_mb {ram_mb} exceeds the maximum \
+                         {MAX_RAM_MB}"
+                    ),
+                });
+            }
+            if cpu_cores > MAX_CPU_CORES {
+                return Err(Error::InvalidConfiguration {
+                    component: "MachineSpec".to_owned(),
+                    reason: format!(
+                        "custom cpu_cores {cpu_cores} exceeds the maximum \
+                         {MAX_CPU_CORES}"
+                    ),
+                });
+            }
             if ram_mb == 0 {
                 return Err(Error::InvalidConfiguration {
                     component: "MachineSpec".to_owned(),
@@ -123,8 +143,8 @@ pub fn resolve_spec(spec: Option<MachineSpec>) -> Result<ResolvedSpec, Error> {
             Ok(ResolvedSpec { ram_mb, cpu_cores })
         }
         None => Ok(ResolvedSpec {
-            ram_mb: detect_total_memory_mb().unwrap_or(4096),
-            cpu_cores: detect_cpu_cores(),
+            ram_mb: detect_total_memory_mb().unwrap_or(4096).max(1),
+            cpu_cores: detect_cpu_cores().max(1),
         }),
     }
 }
@@ -168,8 +188,26 @@ pub(crate) fn detect_total_memory_mb() -> Option<u64> {
 /// then v1 (`/sys/fs/cgroup/memory/memory.limit_in_bytes`, values near
 /// `u64::MAX` mean unlimited). Returns `None` when unlimited or unreadable.
 #[cfg(target_os = "linux")]
+fn cgroup_v2_path() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    raw.lines().find_map(|line| {
+        line.strip_prefix("0::").map(|path| path.trim().to_owned())
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn cgroup_memory_limit_mb() -> Option<u64> {
     use std::fs;
+    // Prefer the process's actual cgroup (which may be nested) over the
+    // mount root, which only reflects the top-level limit.
+    if let Some(path) = cgroup_v2_path() {
+        let file = format!("/sys/fs/cgroup{path}/memory.max");
+        if let Ok(raw) = fs::read_to_string(&file)
+            && let Some(mb) = parse_cgroup_v2_max(&raw)
+        {
+            return Some(mb);
+        }
+    }
     if let Ok(raw) = fs::read_to_string("/sys/fs/cgroup/memory.max") {
         if let Some(mb) = parse_cgroup_v2_max(&raw) {
             return Some(mb);
@@ -191,7 +229,9 @@ fn parse_cgroup_v2_max(raw: &str) -> Option<u64> {
     if raw == "max" {
         return None;
     }
-    raw.parse::<u64>().ok().map(|bytes| bytes / 1024 / 1024)
+    raw.parse::<u64>()
+        .ok()
+        .map(|bytes| (bytes / 1024 / 1024).max(1))
 }
 
 /// Reads and parses the cgroup v1 limit file, if it carries a sane value.
@@ -213,16 +253,48 @@ fn parse_cgroup_v1_limit(raw: &str) -> Option<u64> {
     if bytes >= 1 << 60 {
         return None;
     }
-    Some(bytes / 1024 / 1024)
+    Some((bytes / 1024 / 1024).max(1))
 }
 
 /// Returns the number of logical CPU cores available to the process.
 ///
 /// Falls back to `1` if the value cannot be determined.
 pub(crate) fn detect_cpu_cores() -> usize {
-    std::thread::available_parallelism()
+    let available = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(1)
+        .unwrap_or(1);
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(quota) = cgroup_cpu_quota() {
+            return available.min(quota).max(1);
+        }
+    }
+    available.max(1)
+}
+
+/// Reads the cgroup v2 CPU quota (`cpu.max`: `"max 100000"` or
+/// `"quota period"`) and converts it to whole cores.
+#[cfg(target_os = "linux")]
+fn cgroup_cpu_quota() -> Option<usize> {
+    let path = cgroup_v2_path()?;
+    let file = format!("/sys/fs/cgroup{path}/cpu.max");
+    let raw = std::fs::read_to_string(file).ok()?;
+    parse_cpu_max(&raw)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cpu_max(raw: &str) -> Option<usize> {
+    let mut parts = raw.split_whitespace();
+    let quota = parts.next()?;
+    if quota == "max" {
+        return None;
+    }
+    let quota: u64 = quota.parse().ok()?;
+    let period: u64 = parts.next()?.parse().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    Some(quota.div_ceil(period) as usize)
 }
 
 #[cfg(test)]
@@ -305,5 +377,38 @@ mod tests {
         // v1 reports ~2^63 on unlimited hosts: must not be trusted.
         assert_eq!(parse_cgroup_v1_limit("9223372036854771712\n"), None);
         assert_eq!(parse_cgroup_v1_limit("garbage"), None);
+    }
+    #[test]
+    fn test_resolve_spec_rejects_unbounded_values() {
+        for spec in [
+            MachineSpec::Custom {
+                ram_mb: u64::MAX,
+                cpu_cores: 2,
+            },
+            MachineSpec::Custom {
+                ram_mb: 1024,
+                cpu_cores: usize::MAX,
+            },
+        ] {
+            assert!(matches!(
+                resolve_spec(Some(spec)),
+                Err(Error::InvalidConfiguration { .. })
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_tiny_cgroup_limit_is_at_least_one_mb() {
+        assert_eq!(parse_cgroup_v2_max("1\n"), Some(1));
+        assert_eq!(parse_cgroup_v1_limit("1\n"), Some(1));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_parse_cpu_max() {
+        assert_eq!(parse_cpu_max("200000 100000\n"), Some(2));
+        assert_eq!(parse_cpu_max("150000 100000\n"), Some(2));
+        assert_eq!(parse_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_cpu_max("garbage"), None);
     }
 }

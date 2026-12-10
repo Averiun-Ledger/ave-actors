@@ -90,11 +90,12 @@ tracing = "0.1"
 The root crate re-exports the actor API, so you can start with a simple actor without importing subcrates directly.
 
 > With `default-features = false` there is no persistence API (`Store`,
-> `DbManager`, backends): add `features = ["sqlite"]` and/or
-> `features = ["rocksdb"]` for event sourcing. `prometheus` alone adds
-> actor metrics but no store.
+> `DbManager`, backends) and `ave-actors-store` is not compiled. Add
+> `features = ["sqlite"]` and/or `features = ["rocksdb"]` for event
+> sourcing. `prometheus` alone compiles the store dependency for its metrics
+> helper but does not re-export persistence APIs.
 
-```rust,ignore
+```rust,no_run
 use ave_actors::{
     Actor, ActorContext, ActorPath, ActorRef, ActorSystem, Handler, Message,
     NotPersistentActor, Response,
@@ -120,7 +121,10 @@ impl NotPersistentActor for MyActor {}
 impl Actor for MyActor {
     type Message = Ping;
     type Event = ();
+    type SinkEvent = ();
     type Response = Pong;
+    type ChildError = ave_actors::ActorError;
+    type ChildFault = ave_actors::ActorError;
 
     fn get_span(id: &str, _parent: Option<tracing::Span>) -> tracing::Span {
         tracing::info_span!("MyActor", id)

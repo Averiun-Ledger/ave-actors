@@ -127,15 +127,11 @@ impl Default for Strategy {
 /// Applies ±25% jitter to a duration.
 fn apply_jitter(duration: Duration) -> Duration {
     let base_us = duration.as_micros().min(u64::MAX as u128) as u64;
-    let jitter_range = base_us / 4;
-    let jitter = fastrand::u64(0..=jitter_range * 2) as i64;
-    let offset = jitter - jitter_range as i64;
-    let result_us = if offset >= 0 {
-        base_us.saturating_add(offset as u64)
-    } else {
-        base_us.saturating_sub((-offset) as u64)
-    };
-    Duration::from_micros(result_us.max(1))
+    let jitter_range = (base_us / 4).max(1);
+    let span = jitter_range.saturating_mul(2);
+    let jitter = fastrand::u64(0..=span);
+    let result = base_us as i128 + jitter as i128 - jitter_range as i128;
+    Duration::from_micros(result.clamp(1, u64::MAX as i128) as u64)
 }
 
 /// Retries startup immediately with no delay between attempts, up to `max_retries` times.
@@ -271,7 +267,7 @@ impl RetryStrategy for IntervalStrategy {
 
     fn next_backoff(&mut self) -> Option<Duration> {
         if self.jitter {
-            Some(apply_jitter(self.duration))
+            Some(apply_jitter(self.duration).min(MAX_RETRY_DELAY))
         } else {
             Some(self.duration)
         }
@@ -406,16 +402,17 @@ impl RetryStrategy for ExponentialBackoffStrategy {
     }
 
     fn next_backoff(&mut self) -> Option<Duration> {
-        let base_ms = self.base.as_millis() as u64;
-        let multiplier = self.multiplier as u64;
-        let delay_ms =
-            base_ms.saturating_mul(multiplier.saturating_pow(self.attempt));
-        let delay = Duration::from_millis(delay_ms).min(self.max);
-        self.attempt += 1;
+        let base_us = self.base.as_micros().min(u64::MAX as u128) as u64;
+        let factor = u64::from(self.multiplier).saturating_pow(self.attempt);
+        let delay_us = base_us.saturating_mul(factor);
+        let max_us = self.max.as_micros().min(u64::MAX as u128) as u64;
+        let min_us = MIN_RETRY_DELAY.as_micros().min(u64::MAX as u128) as u64;
+        let capped = Duration::from_micros(delay_us.min(max_us).max(min_us));
+        self.attempt = self.attempt.saturating_add(1);
         if self.jitter {
-            Some(apply_jitter(delay))
+            Some(apply_jitter(capped).min(self.max))
         } else {
-            Some(delay)
+            Some(capped)
         }
     }
 }
@@ -609,6 +606,52 @@ mod tests {
             assert!(
                 jittered <= Duration::from_micros(125),
                 "jittered {jittered:?} exceeds +25% of 100µs"
+            );
+        }
+    }
+
+    #[test]
+    fn test_exponential_backoff_uses_microseconds() {
+        let mut strategy = ExponentialBackoffStrategy::new(
+            5,
+            Duration::from_micros(100),
+            Duration::from_millis(1),
+            2,
+        );
+        assert_eq!(strategy.next_backoff(), Some(Duration::from_micros(100)));
+        assert_eq!(strategy.next_backoff(), Some(Duration::from_micros(200)));
+        assert_eq!(strategy.next_backoff(), Some(Duration::from_micros(400)));
+        assert_eq!(strategy.next_backoff(), Some(Duration::from_micros(800)));
+        assert_eq!(strategy.next_backoff(), Some(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn test_jitter_never_exceeds_max() {
+        for _ in 0..1_000 {
+            let mut strategy = ExponentialBackoffStrategy::with_jitter(
+                3,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                2,
+            );
+            for _ in 0..3 {
+                let delay = strategy.next_backoff().expect("backoff");
+                assert!(
+                    delay <= Duration::from_secs(1),
+                    "jittered delay {delay:?} exceeds max"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_interval_jitter_never_exceeds_global_max() {
+        let mut strategy = IntervalStrategy::with_jitter(1, MAX_RETRY_DELAY);
+        for _ in 0..1_000 {
+            let delay = strategy.next_backoff().expect("backoff");
+            assert!(
+                delay <= MAX_RETRY_DELAY,
+                "jittered interval {delay:?} exceeds max"
             );
         }
     }

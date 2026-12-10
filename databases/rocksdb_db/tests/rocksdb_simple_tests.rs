@@ -6,8 +6,23 @@ use ave_actors_store::{
     config::MachineSpec,
     database::{Collection, DbManager, Durability, State},
 };
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
+
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("Uid:"))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .map(|uid| uid == "0")
+        })
+        .unwrap_or(false)
+}
 
 #[test]
 fn test_rocksdb_manager_edge_cases() {
@@ -399,8 +414,12 @@ fn test_rocksdb_machine_specs() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn test_rocksdb_new_dir_creation_fails() {
+    if running_as_root() {
+        return;
+    }
     let temp_dir = tempdir().unwrap();
     let parent = temp_dir.path().join("no_write");
     std::fs::create_dir(&parent).unwrap();
