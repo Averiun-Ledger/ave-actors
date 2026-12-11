@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ave_actors_actor::{
-    Actor, ActorContext, ActorPath, ActorRef, ChildAction, Error, Event,
-    Handler, IntervalStrategy, Message, NoIntervalStrategy, NotPersistentActor,
-    Response, Router, RoutingStrategy, Strategy, SupervisionStrategy,
-    TestSystem,
+    Actor, ActorContext, ActorPath, ActorRef, ActorSystemConfig, ChildAction,
+    Error, Event, Handler, IntervalStrategy, Message, NoIntervalStrategy,
+    NotPersistentActor, Response, Router, RoutingStrategy, Strategy,
+    SupervisionStrategy, TestSystem,
 };
 use serde::{Deserialize, Serialize};
 use test_log::test;
@@ -265,7 +265,7 @@ async fn test_recreated_watcher_gets_only_its_own_termination() {
         .await
         .unwrap();
     old_watcher
-        .tell(WatchMsg::Watch(target.clone()))
+        .ask(WatchMsg::Watch(target.clone()))
         .await
         .unwrap();
     old_watcher.ask_stop().await.unwrap();
@@ -281,7 +281,7 @@ async fn test_recreated_watcher_gets_only_its_own_termination() {
         .await
         .unwrap();
     new_watcher
-        .tell(WatchMsg::Watch(target.clone()))
+        .ask(WatchMsg::Watch(target.clone()))
         .await
         .unwrap();
 
@@ -308,6 +308,81 @@ async fn test_recreated_watcher_gets_only_its_own_termination() {
         old_notifications.lock().unwrap().is_empty(),
         "the terminated incarnation must not receive the new notification"
     );
+
+    harness.shutdown().await;
+}
+
+#[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn test_watch_rechecks_termination_before_completion() {
+    let mut config = ActorSystemConfig::default();
+    config.max_watchers_per_actor = 1;
+    let harness = TestSystem::start_with_config(config).unwrap();
+    let system = harness.system();
+    let target = system
+        .create_root_actor("watch-gap-target", TargetActor)
+        .await
+        .unwrap();
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    let watcher = system
+        .create_root_actor(
+            "watch-gap-watcher",
+            WatchActor {
+                notifications: Arc::clone(&notifications),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Stop with no watchers registered, then install the watch after
+    // notify_watchers but before completion.cancel().
+    let failpoint = target.arm_termination_failpoint_for_tests();
+    let stopping = target.clone();
+    let stop_task = tokio::spawn(async move { stopping.ask_stop().await });
+    failpoint.wait().expect("termination failpoint");
+    assert!(!target.is_closed());
+    watcher.ask(WatchMsg::Watch(target.clone())).await.unwrap();
+    failpoint.release();
+    stop_task.await.unwrap().unwrap();
+    target.closed().await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while notifications.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("watch registered during termination must be notified");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(notifications.lock().unwrap().as_slice(), &[target.path()]);
+
+    // With room for only one watcher, another courtesy watch succeeds only if
+    // the first recheck removed its entry instead of leaving stale residue.
+    let second_notifications = Arc::new(Mutex::new(Vec::new()));
+    let second_watcher = system
+        .create_root_actor(
+            "watch-gap-second-watcher",
+            WatchActor {
+                notifications: Arc::clone(&second_notifications),
+            },
+        )
+        .await
+        .unwrap();
+    second_watcher
+        .ask(WatchMsg::Watch(target.clone()))
+        .await
+        .expect("the first watch must not leave an index entry");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while second_notifications.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("second courtesy notification must arrive");
+    assert_eq!(
+        second_notifications.lock().unwrap().as_slice(),
+        &[target.path()]
+    );
+    assert_eq!(notifications.lock().unwrap().len(), 1);
 
     harness.shutdown().await;
 }

@@ -15,6 +15,18 @@
 //! `prometheus` alone adds metrics but does not expose persistence. Backend
 //! tests are skipped (0 tests, green) when their feature is off.
 
+#[cfg(all(feature = "export-sqlite", not(feature = "sqlite")))]
+/// ```compile_fail
+/// use ave_actors::{PersistentActor, SqliteManager};
+/// ```
+pub struct ExportSqliteDoesNotExposePersistence;
+
+#[cfg(all(feature = "export-rocksdb", not(feature = "rocksdb")))]
+/// ```compile_fail
+/// use ave_actors::{PersistentActor, RocksDbManager};
+/// ```
+pub struct ExportRocksdbDoesNotExposePersistence;
+
 pub use ave_actors_actor::{
     Actor, ActorContext, ActorInstanceId, ActorPath, ActorRef, ActorSelection,
     ActorSystem, ActorSystemConfig, ActorTreeNode, ChildAction,
@@ -22,10 +34,11 @@ pub use ave_actors_actor::{
     ExponentialBackoffStrategy, Handler, Intercept, Interceptor,
     IntervalStrategy, IntoActor, Message, MessageMetadata, NoIntervalStrategy,
     NotPersistentActor, OverflowStrategy, ParentRef, ProbeActor, Response,
-    RetryActor, RetryMessage, RetryPolicy, RetryStrategy, Router, RouterMsg,
-    RouterResponse, RoutingStrategy, ShutdownReason, Sink, SinkEntry, Strategy,
-    Subscriber, SupervisionStrategy, SystemEvent, SystemRef, SystemRunner,
-    TestProbe, TestSystem, TimerKey, format_tree, pipe_to,
+    RetryActor, RetryCompletion, RetryMessage, RetryOutcome, RetryPolicy,
+    RetryStrategy, Router, RouterMsg, RouterResponse, RoutingStrategy,
+    ShutdownReason, Sink, SinkEntry, Strategy, Subscriber, SupervisionStrategy,
+    SystemEvent, SystemRef, SystemRunner, TestProbe, TestSystem, TimerKey,
+    format_tree, pipe_to,
 };
 
 #[cfg(any(feature = "rocksdb", feature = "sqlite"))]

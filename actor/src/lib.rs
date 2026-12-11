@@ -21,6 +21,8 @@ mod testkit;
 mod timer;
 mod tree;
 
+#[doc(hidden)]
+pub use actor::SpawnedTasks;
 pub use actor::{
     Actor, ActorContext, ActorRef, ChildAction, Event, Handler, Message,
     OverflowStrategy, Response,
@@ -36,7 +38,10 @@ pub use pipe::pipe_to;
 pub use helpers::encrypted_key::EncryptedKey;
 pub use sink::{RetryPolicy, Sink, SinkEntry, Subscriber};
 
-pub use retries::{RetryActor, RetryMessage};
+pub use retries::{
+    DEFAULT_COMPLETION_ACK_TIMEOUT, DEFAULT_TARGET_ACK_TIMEOUT, RetryActor,
+    RetryCompletion, RetryMessage, RetryOutcome,
+};
 pub use router::{Router, RouterMsg, RouterResponse, RoutingStrategy};
 pub use selection::ActorSelection;
 pub use supervision::{

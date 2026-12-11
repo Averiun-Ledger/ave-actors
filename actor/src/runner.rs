@@ -11,7 +11,7 @@ use crate::{
     actor::{
         Actor, ActorContext, ActorLifecycle, ActorRef, ChildAction, ChildError,
         ChildErrorReceiver, ChildErrorSender, Handler, OverflowStrategy,
-        validate_mailbox_capacity, validate_max_timers,
+        SpawnedTasks, validate_mailbox_capacity, validate_max_timers,
         validate_optional_timeout, validate_timeout,
     },
     handler::{Envelope, HandleHelper, MailboxReceiver, catch_panic, mailbox},
@@ -26,7 +26,10 @@ use dashmap::DashMap;
 use std::{
     any::Any,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -61,39 +64,120 @@ const fn strategy_label(strategy: &SupervisionStrategy) -> &'static str {
     }
 }
 
-/// Signal received through the actor's stop channel.
+/// Control signal used by the runner and supervision loop.
+///
+/// The bounded channel only carries [`StopSignal::Fault`]; normal stop is
+/// an idempotent cancellation token so repeated `tell_stop` calls cannot
+/// queue unbounded work. `Stop` remains as the supervision-interrupt marker.
 pub enum StopSignal {
-    /// Normal stop request.
+    /// Normal stop request (never sent through the fault channel).
     Stop,
     /// Stop caused by a fatal fault reported to the parent.
     Fault(Box<dyn Any + Send + Sync>),
 }
 
-pub type StopReceiver = mpsc::UnboundedReceiver<StopSignal>;
+pub type StopReceiver = mpsc::Receiver<StopSignal>;
 
-/// Cloneable stop channel handle plus the incarnation completion token.
+struct ArmedTerminationFailpoint {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+/// A deterministic pause between watcher notification and completion.
 ///
-/// The completion token is cancelled only after the runner has removed the
-/// actor from the registry, shut down timers and spawned tasks, notified
-/// watchers and finished `post_stop`. `closed()` and every `ask_stop` wait on
-/// it, so they cannot observe a half-terminated actor.
+/// This is test infrastructure exposed through `ActorRef`, but hidden from
+/// the public documentation. Dropping the guard releases the runner.
+#[doc(hidden)]
+pub struct TerminationFailpoint {
+    entered: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl TerminationFailpoint {
+    /// Waits until the runner has notified watchers.
+    pub fn wait(&self) -> Result<(), Error> {
+        self.entered
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| Error::Timeout {
+                duration: Duration::from_secs(2),
+            })
+    }
+
+    /// Allows the runner to finish its cleanup.
+    pub fn release(self) {
+        let _ = self.release.send(());
+    }
+}
+
+impl Drop for TerminationFailpoint {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+    }
+}
+
+/// Cloneable stop channel handle plus the incarnation lifecycle tokens.
+///
+/// `termination_started` fires before watcher notification so `watch` can
+/// close the registration race. The completion token is cancelled only after
+/// the runner has removed the actor from the registry, shut down timers and
+/// spawned tasks, notified watchers and finished `post_stop`. `closed()` and
+/// every `ask_stop` wait on it, so they cannot observe a half-terminated actor.
 #[derive(Clone)]
 pub struct StopSender {
-    sender: mpsc::UnboundedSender<StopSignal>,
+    fault_sender: mpsc::Sender<StopSignal>,
+    stop_requested: CancellationToken,
+    termination_started: CancellationToken,
     completion: CancellationToken,
+    shutdown_incomplete: Arc<AtomicBool>,
+    termination_failpoint: Arc<Mutex<Option<ArmedTerminationFailpoint>>>,
     abort: Arc<Mutex<Option<AbortHandle>>>,
 }
 
 impl StopSender {
     fn new(
-        sender: mpsc::UnboundedSender<StopSignal>,
+        fault_sender: mpsc::Sender<StopSignal>,
+        stop_requested: CancellationToken,
+        termination_started: CancellationToken,
         completion: CancellationToken,
     ) -> Self {
         Self {
-            sender,
+            fault_sender,
+            stop_requested,
+            termination_started,
             completion,
+            shutdown_incomplete: Arc::new(AtomicBool::new(false)),
+            termination_failpoint: Arc::new(Mutex::new(None)),
             abort: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn termination_started(&self) -> bool {
+        self.termination_started.is_cancelled()
+    }
+
+    pub(crate) fn mark_incomplete(&self) {
+        self.shutdown_incomplete.store(true, Ordering::SeqCst);
+    }
+
+    fn is_incomplete(&self) -> bool {
+        self.shutdown_incomplete.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn arm_termination_failpoint(&self) -> TerminationFailpoint {
+        let (entered_sender, entered) = std::sync::mpsc::channel();
+        let (release, release_receiver) = std::sync::mpsc::channel();
+        let mut failpoint = self
+            .termination_failpoint
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if failpoint.is_some() {
+            warn!("Replacing an already armed termination failpoint");
+        }
+        *failpoint = Some(ArmedTerminationFailpoint {
+            entered: entered_sender,
+            release: release_receiver,
+        });
+        TerminationFailpoint { entered, release }
     }
 
     pub(crate) fn set_abort(&self, handle: AbortHandle) {
@@ -116,20 +200,24 @@ impl StopSender {
         }
     }
 
-    /// Requests a stop without blocking. Returns `false` when the runner is
-    /// already gone.
-    pub(crate) fn request_stop(&self) -> bool {
-        self.sender.send(StopSignal::Stop).is_ok()
+    /// Requests a stop without blocking. Repeating it is a no-op.
+    pub(crate) fn request_stop(&self) {
+        self.stop_requested.cancel();
     }
 
-    /// Reports a fatal fault. Faults are never coalesced or dropped.
+    /// Reports a fatal fault without blocking. The bounded fault channel
+    /// surfaces a full queue as [`Error::MailboxFull`]; the caller can retry
+    /// rather than losing the fault silently.
     pub(crate) fn send_fault(
         &self,
         fault: Box<dyn Any + Send + Sync>,
     ) -> Result<(), Error> {
-        self.sender
-            .send(StopSignal::Fault(fault))
-            .map_err(|_| Error::ActorStopped)
+        self.fault_sender
+            .try_send(StopSignal::Fault(fault))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => Error::MailboxFull,
+                mpsc::error::TrySendError::Closed(_) => Error::ActorStopped,
+            })
     }
 
     /// Waits for the incarnation's complete cleanup.
@@ -179,7 +267,7 @@ impl StopHandle {
     ///
     /// Returns `true` when cleanup completed within the deadline.
     pub(crate) async fn stop_and_wait(&self) -> bool {
-        let _ = self.sender.request_stop();
+        self.sender.request_stop();
         let clean = match self.timeout {
             Some(timeout) => {
                 match tokio::time::timeout(timeout, self.sender.closed()).await
@@ -194,7 +282,7 @@ impl StopHandle {
             }
         };
         if clean {
-            return true;
+            return !self.sender.is_incomplete();
         }
 
         warn!(
@@ -244,6 +332,7 @@ pub struct ActorRunner<A: Actor> {
     receiver: MailboxReceiver<A>,
 
     // Root actors are stopped by operators/system shutdown; children by their parent.
+    stop_requested: CancellationToken,
     stop_receiver: StopReceiver,
     // Shared with children so they can report errors/faults back to this actor.
     error_sender: ChildErrorSender<A::ChildError, A::ChildFault>,
@@ -288,61 +377,166 @@ enum SupervisionOutcome {
     Interrupted(StopSignal),
 }
 
-/// Guarantees cleanup when `init` returns, panics or is aborted.
-///
-/// Aborting a Tokio task drops its future without running the `Terminated`
-/// branch. Without this guard, timers, spawned tasks, registry entries and
-/// watchers would leak and the completion token would never fire.
-struct RunnerCleanup<A: Actor + Handler<A>> {
+/// Resources whose asynchronous cleanup must finish before completion.
+struct CleanupResources<A: Actor + Handler<A>> {
     path: ActorPath,
     instance: ActorInstanceId,
     system: SystemRef,
     timers: TimerScheduler<A>,
-    spawned: Arc<Mutex<Vec<AbortHandle>>>,
+    spawned: Arc<SpawnedTasks>,
+    sinks: Arc<DashMap<String, Sink<A::SinkEvent>>>,
+    event_drain_timeout: Duration,
+    termination_started: CancellationToken,
     completion: CancellationToken,
+    shutdown_incomplete: Arc<AtomicBool>,
+    termination_failpoint: Arc<Mutex<Option<ArmedTerminationFailpoint>>>,
+}
+
+/// Guarantees cleanup when `init` returns, panics or is aborted.
+///
+/// Dropping the guard only starts cleanup. The completion token is cancelled
+/// by `run_cleanup` after every join and registry update has finished.
+struct RunnerCleanup<A: Actor + Handler<A>> {
+    resources: Option<CleanupResources<A>>,
+}
+
+impl<A: Actor + Handler<A>> RunnerCleanup<A> {
+    /// Starts cleanup on an independent task. Aborting the runner can cancel
+    /// the wait in `finish`, but it cannot cancel the cleanup itself.
+    fn spawn(
+        resources: CleanupResources<A>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        resources.timers.shutdown();
+        resources.spawned.abort_all();
+        let path = resources.path.clone();
+        let incomplete = Arc::clone(&resources.shutdown_incomplete);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            incomplete.store(true, Ordering::SeqCst);
+            error!(path = %path, "No Tokio runtime for actor cleanup");
+            return None;
+        };
+        // Spawning from a Drop guard must not panic if the runtime is already
+        // shutting down. If cleanup cannot start, the actor remains registered
+        // and its completion remains pending instead of reporting a false end.
+        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime.spawn(run_cleanup(resources))
+        })) {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                incomplete.store(true, Ordering::SeqCst);
+                error!(path = %path, "Could not spawn actor cleanup task");
+                None
+            }
+        }
+    }
+
+    async fn finish(mut self) {
+        let Some(resources) = self.resources.take() else {
+            return;
+        };
+        let path = resources.path.clone();
+        let incomplete = Arc::clone(&resources.shutdown_incomplete);
+        if let Some(handle) = Self::spawn(resources)
+            && let Err(error) = handle.await
+        {
+            incomplete.store(true, Ordering::SeqCst);
+            error!(path = %path, %error, "Actor cleanup task failed");
+        }
+    }
 }
 
 impl<A: Actor + Handler<A>> Drop for RunnerCleanup<A> {
     fn drop(&mut self) {
-        self.timers.shutdown();
-        let tasks: Vec<AbortHandle> = {
-            let mut tasks = self
-                .spawned
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            tasks.drain(..).collect()
-        };
-        for task in tasks {
-            task.abort();
+        if let Some(resources) = self.resources.take() {
+            drop(Self::spawn(resources));
         }
-        // An aborted runner never reaches the cooperative child-stop
-        // pipeline. Signal the descendants so responsive children can shut
-        // down through their own pipeline; a child stuck in synchronous code
-        // is force-aborted after a short grace period.
-        let descendants = self
-            .system
-            .request_descendant_stop(&self.path, self.instance);
-        if !descendants.is_empty()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            // Spawning from a Drop guard must not panic if the runtime is
-            // already shutting down.
-            let _ =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    runtime.spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        for child in descendants {
-                            if !child.is_closed() {
-                                child.abort();
-                            }
-                        }
-                    });
-                }));
-        }
-        self.system.remove_actor(&self.path, self.instance);
-        self.system.notify_watchers(&self.path, self.instance);
-        self.completion.cancel();
     }
+}
+
+async fn run_cleanup<A: Actor + Handler<A>>(resources: CleanupResources<A>) {
+    let CleanupResources {
+        path,
+        instance,
+        system,
+        timers,
+        spawned,
+        sinks,
+        event_drain_timeout,
+        termination_started,
+        completion,
+        shutdown_incomplete,
+        termination_failpoint,
+    } = resources;
+
+    // Signal every resource before waiting for any one of them.
+    timers.shutdown();
+    spawned.abort_all();
+    let descendants = system.request_descendant_stop(&path, instance);
+    let sink_values: Vec<Sink<A::SinkEvent>> =
+        sinks.iter().map(|entry| entry.value().clone()).collect();
+
+    spawned.abort_and_wait().await;
+    if !timers.shutdown_and_wait().await {
+        shutdown_incomplete.store(true, Ordering::SeqCst);
+    }
+
+    let mut children = tokio::task::JoinSet::new();
+    for handle in descendants {
+        children.spawn(async move {
+            let clean = handle.stop_and_wait().await;
+            if !clean {
+                // A missed deadline is reported as Incomplete, but it never
+                // makes completion fire while the descendant is still alive.
+                handle.sender().closed().await;
+            }
+            clean
+        });
+    }
+    while let Some(result) = children.join_next().await {
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                shutdown_incomplete.store(true, Ordering::SeqCst);
+            }
+            Err(error) => {
+                shutdown_incomplete.store(true, Ordering::SeqCst);
+                error!(path = %path, %error, "Descendant cleanup task failed");
+            }
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + event_drain_timeout;
+    let mut draining = tokio::task::JoinSet::new();
+    for sink in sink_values {
+        draining.spawn(async move { sink.shutdown(deadline).await });
+    }
+    while let Some(result) = draining.join_next().await {
+        match result {
+            Ok(true) | Ok(false) => {
+                // A sink can report failed event delivery or a bounded drain
+                // after its workers were already aborted and joined. That is
+                // observable through Sink::shutdown, not an incomplete actor
+                // runner. Only an actual cleanup JoinError affects the system.
+            }
+            Err(error) => {
+                shutdown_incomplete.store(true, Ordering::SeqCst);
+                error!(path = %path, %error, "Sink cleanup task failed");
+            }
+        }
+    }
+
+    system.remove_actor(&path, instance);
+    termination_started.cancel();
+    system.notify_watchers(&path, instance);
+    let failpoint = termination_failpoint
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(failpoint) = failpoint {
+        let _ = failpoint.entered.send(());
+        let _ = failpoint.release.recv();
+    }
+    completion.cancel();
 }
 
 impl<A> ActorRunner<A>
@@ -390,6 +584,7 @@ where
         config.supervision_strategy.validate()?;
 
         let instance = ActorInstanceId::next();
+        let termination_started = CancellationToken::new();
         let completion = CancellationToken::new();
 
         #[cfg(feature = "prometheus")]
@@ -398,8 +593,15 @@ where
         let scope = Arc::from(path.scope_key());
 
         let (sender, receiver) = mailbox(config.mailbox_capacity);
-        let (stop_sender_raw, stop_receiver) = mpsc::unbounded_channel();
-        let stop_sender = StopSender::new(stop_sender_raw, completion.clone());
+        let stop_requested = CancellationToken::new();
+        let (stop_sender_raw, stop_receiver) =
+            mpsc::channel(stop_channel_size.max(1));
+        let stop_sender = StopSender::new(
+            stop_sender_raw,
+            stop_requested.clone(),
+            termination_started,
+            completion.clone(),
+        );
         let (error_sender, error_receiver) =
             crate::parent_ref::child_error_channel(stop_channel_size);
         let helper = HandleHelper::new(
@@ -446,6 +648,7 @@ where
             ever_started: false,
             restart_mode: RestartMode::Normal,
             receiver,
+            stop_requested,
             stop_receiver,
             error_sender,
             parent_info,
@@ -493,7 +696,11 @@ where
             self.config.max_timers,
         );
         self.interceptors = system.interceptors_snapshot();
-        let spawned_tasks = Arc::new(Mutex::new(Vec::new()));
+        let spawned_tasks = Arc::new(SpawnedTasks::new());
+        let termination_started = stop_sender.termination_started.clone();
+        let shutdown_incomplete = Arc::clone(&stop_sender.shutdown_incomplete);
+        let termination_failpoint =
+            Arc::clone(&stop_sender.termination_failpoint);
 
         // Create the actor context.
         let mut ctx: ActorContext<A> =
@@ -513,12 +720,19 @@ where
         // Declared after `ctx` so it drops first, guaranteeing cleanup before
         // the context (and its channel handles) disappear.
         let _cleanup = RunnerCleanup {
-            path: self.path.clone(),
-            instance: self.instance,
-            system,
-            timers: timer_scheduler,
-            spawned: spawned_tasks,
-            completion: self.completion.clone(),
+            resources: Some(CleanupResources {
+                path: self.path.clone(),
+                instance: self.instance,
+                system,
+                timers: timer_scheduler,
+                spawned: spawned_tasks,
+                sinks: self.sinks.clone(),
+                event_drain_timeout: self.config.event_drain_timeout,
+                termination_started,
+                completion: self.completion.clone(),
+                shutdown_incomplete,
+                termination_failpoint,
+            }),
         };
 
         // Main loop of the actor.
@@ -539,6 +753,7 @@ where
                                 "Actor panicked in pre_start"
                             );
                             self.record_startup_failure("pre_start");
+                            self.cleanup_failed_attempt(&mut ctx).await;
                             self.lifecycle = ActorLifecycle::Failed;
                             ctx.set_startup_error(Error::FunctionalCritical {
                                 description: "pre_start panicked".to_owned(),
@@ -552,6 +767,7 @@ where
                         Ok(Err(err)) => {
                             error!(error = %err, "Actor failed to start");
                             self.record_startup_failure("pre_start");
+                            self.cleanup_failed_attempt(&mut ctx).await;
                             ctx.set_startup_error(err);
                             self.lifecycle = ActorLifecycle::Failed;
                         }
@@ -668,7 +884,7 @@ where
                 // State: TERMINATED
                 ActorLifecycle::Terminated => {
                     debug!("Actor terminated");
-                    ctx.timer_scheduler.shutdown_and_wait().await;
+                    ctx.timer_scheduler.shutdown();
                     ctx.abort_spawned_tasks();
                     let init_err = ctx.startup_error().unwrap_or_else(|| {
                         Error::FunctionalCritical {
@@ -689,6 +905,7 @@ where
             }
         }
         self.receiver.close();
+        _cleanup.finish().await;
     }
 
     /// Runs the actor event loop until a stop signal wins the select.
@@ -706,6 +923,10 @@ where
             select! {
                 biased;
 
+                _ = self.stop_requested.cancelled() => {
+                    self.begin_shutdown(ctx, false).await;
+                    return false;
+                }
                 stop = self.stop_receiver.recv() => {
                     match stop {
                         Some(StopSignal::Stop) => {
@@ -820,7 +1041,7 @@ where
         let observed = !self.interceptors.is_empty();
         let route_kind = if observed {
             match &*envelope {
-                Envelope::Tell { .. } => "tell",
+                Envelope::Tell { .. } | Envelope::Timer { .. } => "tell",
                 Envelope::Ask { .. } => "ask",
             }
         } else {
@@ -849,7 +1070,7 @@ where
         let intercept_start = observed.then(std::time::Instant::now);
         #[cfg(feature = "prometheus")]
         let kind = match &*envelope {
-            Envelope::Tell { .. } => "tell",
+            Envelope::Tell { .. } | Envelope::Timer { .. } => "tell",
             Envelope::Ask { .. } => "ask",
         };
         #[cfg(feature = "prometheus")]
@@ -928,6 +1149,22 @@ where
                 handles.wait(kind, critical).observe(wait_seconds);
             }
         }
+    }
+
+    /// Releases resources created by a failed startup/restart attempt before
+    /// the supervision loop installs the next one.
+    ///
+    /// Own hooks (`pre_stop`/`post_stop`) are not run here: the attempt never
+    /// completed `pre_start`/`pre_restart`. Children, timers, spawned tasks
+    /// and sinks are still cleaned so the next attempt does not hit `Exists`
+    /// or keep an old fence alive.
+    async fn cleanup_failed_attempt(&mut self, ctx: &mut ActorContext<A>) {
+        ctx.timer_scheduler.cancel_all();
+        ctx.abort_and_wait_spawned_tasks().await;
+        ctx.stop_children().await;
+        self.drain_sinks().await;
+        self.sinks.clear();
+        ctx.clear_current_metadata();
     }
 
     /// Common beginning of every shutdown path.
@@ -1173,6 +1410,7 @@ where
                 Ok(()) => SupervisionOutcome::Restarted,
                 Err(err) => {
                     error!(error = %err, "Forced restart failed");
+                    self.cleanup_failed_attempt(ctx).await;
                     ctx.set_startup_error(err);
                     // Fall through to the local strategy on the next turn.
                     self.lifecycle = ActorLifecycle::Failed;
@@ -1203,7 +1441,8 @@ where
                         retries = *retries,
                         "Max retries exceeded, stopping actor"
                     );
-                    self.supervision_strategy = A::supervision_strategy();
+                    self.supervision_strategy =
+                        self.config.supervision_strategy.clone();
                     if self.parent_info.is_none()
                         && A::crash_system_on_failure()
                     {
@@ -1223,8 +1462,12 @@ where
                         "Waiting before retry"
                     );
                     let interrupted = tokio::select! {
-                        () = tokio::time::sleep(duration) => None,
+                        biased;
+                        _ = self.stop_requested.cancelled() => {
+                            Some(StopSignal::Stop)
+                        }
                         stop = self.stop_receiver.recv() => stop,
+                        () = tokio::time::sleep(duration) => None,
                     };
                     if let Some(signal) = interrupted {
                         self.supervision_strategy =
@@ -1246,11 +1489,13 @@ where
                         self.pending_fault = None;
                         ctx.clean_startup_error();
                         *retries = 0;
-                        self.supervision_strategy = A::supervision_strategy();
+                        self.supervision_strategy =
+                            self.config.supervision_strategy.clone();
                         SupervisionOutcome::Restarted
                     }
                     Err(err) => {
                         error!(error = %err, "Actor failed to restart");
+                        self.cleanup_failed_attempt(ctx).await;
                         self.record_startup_failure("pre_restart");
                         ctx.set_startup_error(err);
                         self.supervision_strategy =

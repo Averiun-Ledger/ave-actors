@@ -18,10 +18,46 @@ use std::{
     any::Any,
     collections::{HashMap, HashSet},
     sync::{
-        Arc, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
+
+struct ArmedSystemPause {
+    key: String,
+    instance: Option<ActorInstanceId>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+/// A one-shot pause used to exercise registry interleavings deterministically.
+#[doc(hidden)]
+pub struct SystemPause {
+    entered: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl SystemPause {
+    /// Waits until the selected registry operation reaches the pause.
+    pub fn wait(&self) -> Result<(), Error> {
+        self.entered
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| Error::Timeout {
+                duration: std::time::Duration::from_secs(2),
+            })
+    }
+
+    /// Allows the paused operation to finish.
+    pub fn release(self) {
+        let _ = self.release.send(());
+    }
+}
+
+impl Drop for SystemPause {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+    }
+}
 
 /// Registry entry for one live actor incarnation.
 struct ActorEntry {
@@ -33,6 +69,13 @@ struct ActorEntry {
 struct TypeEntry {
     instance: ActorInstanceId,
     name: &'static str,
+}
+
+/// Child-index entry tied to the exact incarnation that owns the path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IndexedChild {
+    path: ActorPath,
+    instance: ActorInstanceId,
 }
 
 /// Entry in the watch-index for a target actor incarnation.
@@ -66,7 +109,8 @@ struct NameEntry {
 pub struct ActorSystemConfig {
     /// Buffer size of the broadcast channel used for system-level events.
     pub system_event_buffer_size: usize,
-    /// Buffer size of the stop signal channel created for every actor.
+    /// Capacity of each actor's bounded fault/error control channel. Normal
+    /// stop requests use an idempotent token and do not consume this capacity.
     pub actor_stop_channel_size: usize,
     /// Maximum number of watchers that can observe a single target actor.
     pub max_watchers_per_actor: usize,
@@ -129,14 +173,17 @@ pub enum ShutdownReason {
     Graceful,
     /// System stopped due to an unrecoverable actor failure; exit with a non-zero code.
     Crash,
+    /// At least one runner did not finish within its shutdown deadline.
+    Incomplete,
 }
 
 impl ShutdownReason {
-    /// Returns `0` for a graceful shutdown or `1` for a crash.
+    /// Returns `0` for graceful, `1` for crash and `2` for incomplete cleanup.
     pub const fn exit_code(&self) -> i32 {
         match self {
             Self::Graceful => 0,
             Self::Crash => 1,
+            Self::Incomplete => 2,
         }
     }
 }
@@ -221,8 +268,10 @@ pub struct SystemRef {
     /// Registry of all actors in the system, indexed by their paths.
     /// Uses type erasure (Any) to store heterogeneous actor types.
     actors: Arc<DashMap<ActorPath, ActorEntry>>,
-    /// Direct-children index to avoid scanning the full actor registry on lookups.
-    child_index: Arc<DashMap<ActorPath, HashSet<ActorPath>>>,
+    /// Direct-children index to avoid scanning the full actor registry on
+    /// lookups. Each entry carries the child incarnation so late cleanup
+    /// from an old actor cannot remove its successor.
+    child_index: Arc<DashMap<ActorPath, HashSet<IndexedChild>>>,
     /// Actor type name per live path (`std::any::type_name`). The
     /// registry itself is type-erased, so this side index is what
     /// makes the supervision tree printable for debugging.
@@ -251,6 +300,10 @@ pub struct SystemRef {
     /// restart re-points the name. Stale entries are pruned lazily on
     /// resolve and eagerly when actors are removed.
     names: Arc<DashMap<String, NameEntry>>,
+
+    /// One-shot pauses for deterministic registry interleavings in tests.
+    registry_cleanup_pause: Arc<Mutex<Option<ArmedSystemPause>>>,
+    name_resolution_pause: Arc<Mutex<Option<ArmedSystemPause>>>,
 
     /// System configuration validated at creation time.
     config: ActorSystemConfig,
@@ -299,14 +352,12 @@ impl SystemRef {
         tokio::spawn(async move {
             // Crash wins when both tokens are cancelled: choose the reason
             // once and share it with the event and the runner return value.
-            let reason = tokio::select! {
+            let mut reason = tokio::select! {
                 biased;
                 _ = crash_clone.cancelled()   => ShutdownReason::Crash,
                 _ = graceful_clone.cancelled() => ShutdownReason::Graceful,
             };
-            let _ = reason_cell_clone.set(reason.clone());
             shutting_down_clone.store(true, Ordering::SeqCst);
-            debug!(reason = ?reason, "Stopping actor system");
             let root_senders = {
                 let mut root_senders = root_sender_clone
                     .write()
@@ -327,10 +378,21 @@ impl SystemRef {
                             "Root actor did not stop within its deadline; \
                              runner aborted"
                         );
+                        false
+                    } else {
+                        true
                     }
                 });
             }
-            while set.join_next().await.is_some() {}
+            let mut all_clean = true;
+            while let Some(outcome) = set.join_next().await {
+                all_clean &= outcome.unwrap_or(false);
+            }
+            if !all_clean && reason != ShutdownReason::Crash {
+                reason = ShutdownReason::Incomplete;
+            }
+            let _ = reason_cell_clone.set(reason.clone());
+            debug!(reason = ?reason, "Actor system stopped");
 
             let _ =
                 system_event_sender_clone.send(SystemEvent::StopSystem(reason));
@@ -350,6 +412,8 @@ impl SystemRef {
                 system_event_sender,
                 watchers,
                 names: Arc::new(DashMap::new()),
+                registry_cleanup_pause: Arc::new(Mutex::new(None)),
+                name_resolution_pause: Arc::new(Mutex::new(None)),
                 config,
                 shutting_down,
                 #[cfg(feature = "prometheus")]
@@ -390,18 +454,25 @@ impl SystemRef {
         self.system_event_sender.subscribe()
     }
 
-    fn index_actor(&self, path: &ActorPath) {
+    fn index_actor(&self, path: &ActorPath, instance: ActorInstanceId) {
         let parent = path.parent();
         self.child_index
             .entry(parent)
             .or_default()
-            .insert(path.clone());
+            .insert(IndexedChild {
+                path: path.clone(),
+                instance,
+            });
     }
 
-    fn deindex_actor(&self, path: &ActorPath) {
+    fn deindex_actor(&self, path: &ActorPath, instance: ActorInstanceId) {
         let parent = path.parent();
+        let indexed = IndexedChild {
+            path: path.clone(),
+            instance,
+        };
         if let Some(mut children) = self.child_index.get_mut(&parent) {
-            children.remove(path);
+            children.remove(&indexed);
             if children.is_empty() {
                 drop(children);
                 self.child_index.remove(&parent);
@@ -512,7 +583,7 @@ impl SystemRef {
                 );
             }
         }
-        self.index_actor(&path);
+        self.index_actor(&path, instance);
         self.stop_senders
             .insert(path.clone(), (instance, stop_handle.clone()));
 
@@ -558,36 +629,47 @@ impl SystemRef {
             }
             Ok(Ok(Err(err))) => {
                 error!(path = %path, error = %err, "Actor runner failed to initialize");
-                self.cleanup_failed_actor_init(&path, instance).await;
+                // The runner has already entered its terminal path. Its guard
+                // owns descendant/resource cleanup and releases the path last.
+                stop_handle.sender().closed().await;
                 Err(err)
             }
             Ok(Err(e)) => {
                 error!(path = %path, error = %e, "Failed to receive initialization signal");
-                self.cleanup_failed_actor_init(&path, instance).await;
+                stop_handle.sender().closed().await;
                 Err(Error::FunctionalCritical {
                     description: e.to_string(),
                 })
             }
             Err(timeout) => {
                 init_handle.abort();
-                // Wait for the abort to drop the future (and run its cleanup
-                // guard) before allowing the path to be reused. Bound the
-                // wait: synchronous user code cannot be interrupted by
-                // `abort` and must not hang the caller forever.
-                if tokio::time::timeout(
+                // A synchronous pre_start cannot be interrupted by Tokio. In
+                // that case return Timeout without removing the registry: the
+                // path remains occupied until Drop can run and async cleanup
+                // finishes. Responsive runners normally complete both waits
+                // immediately, so callers can recreate the path at once.
+                let aborted = tokio::time::timeout(
                     std::time::Duration::from_secs(1),
                     init_handle,
+                )
+                .await;
+                if aborted.is_err() {
+                    warn!(
+                        path = %path,
+                        "Actor startup is still blocked; path remains reserved"
+                    );
+                } else if tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    stop_handle.sender().closed(),
                 )
                 .await
                 .is_err()
                 {
                     warn!(
                         path = %path,
-                        "Actor startup abort did not finish within 1s; \
-                         continuing cleanup"
+                        "Actor startup cleanup is pending; path remains reserved"
                     );
                 }
-                self.cleanup_failed_actor_init(&path, instance).await;
                 Err(Error::Timeout { duration: timeout })
             }
         }
@@ -622,6 +704,74 @@ impl SystemRef {
         Ok(actor_ref)
     }
 
+    fn arm_pause(
+        slot: &Arc<Mutex<Option<ArmedSystemPause>>>,
+        key: String,
+        instance: Option<ActorInstanceId>,
+    ) -> SystemPause {
+        let (entered_sender, entered) = std::sync::mpsc::channel();
+        let (release, release_receiver) = std::sync::mpsc::channel();
+        let mut armed =
+            slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if armed.is_some() {
+            warn!("Replacing an already armed registry pause");
+        }
+        *armed = Some(ArmedSystemPause {
+            key,
+            instance,
+            entered: entered_sender,
+            release: release_receiver,
+        });
+        SystemPause { entered, release }
+    }
+
+    fn pause(
+        slot: &Arc<Mutex<Option<ArmedSystemPause>>>,
+        key: &str,
+        instance: Option<ActorInstanceId>,
+    ) {
+        let pause = {
+            let mut armed =
+                slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if armed.as_ref().is_some_and(|pause| {
+                pause.key == key && pause.instance == instance
+            }) {
+                armed.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.recv();
+        }
+    }
+
+    /// Pauses one cleanup after removing its actor entry and before updating
+    /// the hierarchical indexes.
+    #[doc(hidden)]
+    pub fn arm_registry_cleanup_pause_for_tests(
+        &self,
+        path: &ActorPath,
+        instance: ActorInstanceId,
+    ) -> SystemPause {
+        Self::arm_pause(
+            &self.registry_cleanup_pause,
+            path.to_string(),
+            Some(instance),
+        )
+    }
+
+    /// Pauses one stale-name resolution between its liveness check and the
+    /// conditional removal of that entry.
+    #[doc(hidden)]
+    pub fn arm_name_resolution_pause_for_tests(
+        &self,
+        name: &str,
+    ) -> SystemPause {
+        Self::arm_pause(&self.name_resolution_pause, name.to_owned(), None)
+    }
+
     /// Removes the registry entry only when `instance` still owns `path`.
     ///
     /// Late cleanup from a terminated incarnation is a no-op once a new actor
@@ -643,7 +793,12 @@ impl SystemRef {
         if !removed {
             return;
         }
-        self.deindex_actor(path);
+        Self::pause(
+            &self.registry_cleanup_pause,
+            &path.to_string(),
+            Some(instance),
+        );
+        self.deindex_actor(path, instance);
         self.actor_types
             .remove_if(path, |_, value| value.instance == instance);
         self.stop_senders
@@ -768,6 +923,7 @@ impl SystemRef {
         if live {
             Some(entry.path)
         } else {
+            Self::pause(&self.name_resolution_pause, name, None);
             // Compare-and-remove: a concurrent re-registration with a newer
             // incarnation survives this stale cleanup.
             self.names.remove_if(name, |_, value| {
@@ -891,54 +1047,9 @@ impl SystemRef {
         }
     }
 
-    async fn cleanup_failed_actor_init(
-        &self,
-        path: &ActorPath,
-        instance: ActorInstanceId,
-    ) {
-        // Collect descendants first: children created before the failure
-        // (e.g. an aborted `pre_start`) are live but parented to a dead
-        // path, so stop them explicitly instead of leaking their tasks.
-        let mut stack = self.children(path);
-        let mut descendants = Vec::new();
-        while let Some(child) = stack.pop() {
-            stack.extend(self.children(&child));
-            if let Some(id) = self.instance_at(&child) {
-                descendants.push((child, id));
-            }
-        }
-        self.remove_actor(path, instance);
-
-        // Signal every descendant first, then wait for all of them in
-        // parallel: waiting one by one would add up their stop timeouts.
-        let mut pending = Vec::with_capacity(descendants.len());
-        for (child, id) in descendants {
-            let handle = self.stop_senders.get(&child).and_then(|entry| {
-                (entry.value().0 == id).then(|| entry.value().1.clone())
-            });
-            if let Some(handle) = handle {
-                let _ = handle.sender().request_stop();
-                pending.push((child, id, handle));
-            } else {
-                self.remove_actor(&child, id);
-            }
-        }
-
-        let mut set = tokio::task::JoinSet::new();
-        for (child, id, handle) in pending {
-            set.spawn(async move {
-                let _ = handle.stop_and_wait().await;
-                (child, id)
-            });
-        }
-        while let Some(outcome) = set.join_next().await {
-            if let Ok((child, id)) = outcome {
-                self.remove_actor(&child, id);
-            }
-        }
-    }
-
-    /// Initiates graceful shutdown, stopping all root actors and causing [`SystemRunner::run`] to return [`ShutdownReason::Graceful`].
+    /// Initiates graceful shutdown, stopping all root actors.
+    /// [`SystemRunner::run`] returns [`ShutdownReason::Graceful`], or
+    /// [`ShutdownReason::Incomplete`] if a runner misses its stop deadline.
     pub fn stop_system(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.graceful_token.cancel();
@@ -977,7 +1088,7 @@ impl SystemRef {
                 && entry.value().0 == child_instance
             {
                 let handle = entry.value().1.clone();
-                let _ = handle.sender().request_stop();
+                handle.sender().request_stop();
                 handles.push(handle);
             }
         }
@@ -988,7 +1099,12 @@ impl SystemRef {
     pub fn children(&self, path: &ActorPath) -> Vec<ActorPath> {
         self.child_index
             .get(path)
-            .map(|children| children.iter().cloned().collect::<Vec<_>>())
+            .map(|children| {
+                children
+                    .iter()
+                    .map(|child| child.path.clone())
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default()
     }
 
@@ -1113,7 +1229,7 @@ impl SystemRunner {
         self.shutdown_reason
             .get()
             .cloned()
-            .unwrap_or(ShutdownReason::Graceful)
+            .unwrap_or(ShutdownReason::Incomplete)
     }
 }
 #[cfg(test)]
@@ -1121,6 +1237,35 @@ mod tests {
 
     use super::*;
     use test_log::test;
+
+    #[test]
+    fn test_shutdown_reason_exit_codes() {
+        assert_eq!(ShutdownReason::Graceful.exit_code(), 0);
+        assert_eq!(ShutdownReason::Crash.exit_code(), 1);
+        assert_eq!(ShutdownReason::Incomplete.exit_code(), 2);
+    }
+
+    #[test(tokio::test)]
+    async fn test_child_index_is_scoped_to_incarnation() {
+        let (system, _) = ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        let parent = ActorPath::from("/user/parent");
+        let child = parent.clone() / "child";
+        let first = ActorInstanceId::next();
+        let second = ActorInstanceId::next();
+
+        system.index_actor(&child, first);
+        assert_eq!(system.children(&parent), vec![child.clone()]);
+
+        // A late deindex from another incarnation is a no-op.
+        system.deindex_actor(&child, second);
+        assert_eq!(system.children(&parent), vec![child.clone()]);
+
+        system.deindex_actor(&child, first);
+        assert!(system.children(&parent).is_empty());
+    }
 
     #[test(tokio::test)]
     async fn test_helpers() {

@@ -16,6 +16,46 @@ use std::{
 type MemoryMap = Arc<RwLock<BTreeMap<String, Vec<u8>>>>;
 type MemoryData = Arc<RwLock<HashMap<(String, String), MemoryMap>>>;
 
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct MemoryTestGates {
+    purge_discovered: Option<Arc<TestGate>>,
+    batch_locked: Option<Arc<TestGate>>,
+}
+
+#[cfg(test)]
+struct TestGate {
+    entered: std::sync::Barrier,
+    release: std::sync::Barrier,
+}
+
+#[cfg(test)]
+impl TestGate {
+    fn new() -> Self {
+        Self {
+            entered: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+        }
+    }
+
+    fn pause(&self) {
+        self.entered.wait();
+        self.release.wait();
+    }
+}
+
+/// Shared lock order for every multi-store operation.
+///
+/// Both batch writes and scoped purges must acquire the same maps in the
+/// same `(name, prefix)` order; pointer order is not a valid substitute.
+fn ordered_store_keys(
+    mut stores: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    stores.sort();
+    stores.dedup();
+    stores
+}
+
 /// In-memory database manager backed by a shared `Arc<RwLock<...>>`.
 ///
 /// All collections and state stores created by the same `MemoryManager` instance
@@ -24,6 +64,8 @@ type MemoryData = Arc<RwLock<HashMap<(String, String), MemoryMap>>>;
 #[derive(Default, Clone)]
 pub struct MemoryManager {
     data: MemoryData,
+    #[cfg(test)]
+    test_gates: MemoryTestGates,
 }
 
 impl MemoryManager {
@@ -84,33 +126,40 @@ impl DbManager<MemoryStore, MemoryStore> for MemoryManager {
         for scope in scopes {
             validate_key_prefix(scope.prefix)?;
         }
-        // Collect the inner maps under the manager lock, then release it:
-        // clearing in place keeps existing handles connected (unlike
-        // removing the entries, which would split-brain old handles).
-        let maps: Vec<MemoryMap> = {
-            let data = self.data.read().map_err(|e| Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::LockManagerData,
-                reason: e.to_string(),
-            })?;
-            let mut maps = Vec::new();
-            for scope in scopes {
-                for suffix in ["_events", "_states", "_metadata"] {
-                    if let Some(inner) = data.get(&(
-                        format!("{}{}", scope.store, suffix),
-                        scope.prefix.to_owned(),
-                    )) {
-                        maps.push(Arc::clone(inner));
-                    }
-                }
-            }
-            maps
-        };
-        // Deterministic order by pointer value; all maps are independent.
-        let mut maps = maps;
-        maps.sort_by_key(|map| Arc::as_ptr(map) as usize);
-        maps.dedup_by_key(|map| Arc::as_ptr(map) as usize);
+        // Clearing in place keeps existing handles connected (unlike removing
+        // the entries, which would split-brain old handles). Keep the manager
+        // write lock until every inner map has been cleared so a batch cannot
+        // create another map halfway through discovery and clearing.
+        let keys = ordered_store_keys(
+            scopes
+                .iter()
+                .flat_map(|scope| {
+                    ["_events", "_states", "_metadata"].into_iter().map(
+                        move |suffix| {
+                            (
+                                format!("{}{}", scope.store, suffix),
+                                scope.prefix.to_owned(),
+                            )
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let data = self.data.write().map_err(|e| Error::Store {
+            source: None,
+            code: None,
+            operation: StoreOperation::LockManagerData,
+            reason: e.to_string(),
+        })?;
+        let maps: Vec<MemoryMap> = keys
+            .iter()
+            .filter_map(|key| data.get(key).map(Arc::clone))
+            .collect();
+
+        #[cfg(test)]
+        if let Some(gate) = &self.test_gates.purge_discovered {
+            gate.pause();
+        }
 
         // Acquire every lock before clearing anything: a lock failure must
         // leave all scopes untouched (the trait promises all-or-nothing).
@@ -126,6 +175,8 @@ impl DbManager<MemoryStore, MemoryStore> for MemoryManager {
         for guard in &mut guards {
             guard.clear();
         }
+        drop(guards);
+        drop(data);
         Ok(())
     }
 }
@@ -148,22 +199,21 @@ impl BatchWrite for MemoryBatchWriter {
     ) -> Result<(), Error> {
         validate_key_prefix(prefix)?;
         // Unique (name, prefix) stores touched, in deterministic lock order.
-        let mut stores: Vec<(String, String)> = ops
-            .iter()
-            .map(|op| match op {
-                BatchOp::PutEvent { collection, .. }
-                | BatchOp::DeleteEventRange { collection, .. } => {
-                    ((*collection).to_owned(), prefix.to_owned())
-                }
-                BatchOp::PutState { store, .. }
-                | BatchOp::DeleteState { store }
-                | BatchOp::CheckFence { store, .. } => {
-                    ((*store).to_owned(), prefix.to_owned())
-                }
-            })
-            .collect();
-        stores.sort();
-        stores.dedup();
+        let stores = ordered_store_keys(
+            ops.iter()
+                .map(|op| match op {
+                    BatchOp::PutEvent { collection, .. }
+                    | BatchOp::DeleteEventRange { collection, .. } => {
+                        ((*collection).to_owned(), prefix.to_owned())
+                    }
+                    BatchOp::PutState { store, .. }
+                    | BatchOp::DeleteState { store }
+                    | BatchOp::CheckFence { store, .. } => {
+                        ((*store).to_owned(), prefix.to_owned())
+                    }
+                })
+                .collect(),
+        );
 
         let mut owned = Vec::with_capacity(stores.len());
         for (name, store_prefix) in &stores {
@@ -178,6 +228,11 @@ impl BatchWrite for MemoryBatchWriter {
                     operation: StoreOperation::LockData,
                     reason: e.to_string(),
                 })?);
+            }
+
+            #[cfg(test)]
+            if let Some(gate) = &self.manager.test_gates.batch_locked {
+                gate.pause();
             }
 
             let index: std::collections::HashMap<&str, usize> = stores
@@ -582,6 +637,24 @@ mod tests {
     }
 
     #[test]
+    fn test_multi_store_keys_have_one_shared_order() {
+        let keys = ordered_store_keys(vec![
+            ("b_states".to_owned(), "p".to_owned()),
+            ("a_events".to_owned(), "p".to_owned()),
+            ("a_events".to_owned(), "p".to_owned()),
+            ("a_states".to_owned(), "p".to_owned()),
+        ]);
+        assert_eq!(
+            keys,
+            vec![
+                ("a_events".to_owned(), "p".to_owned()),
+                ("a_states".to_owned(), "p".to_owned()),
+                ("b_states".to_owned(), "p".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
     fn test_purge_scopes_wipes_only_listed_prefixes() {
         use crate::database::PurgeScope;
         // Table names mirror Store::new: `{store}_events` and friends.
@@ -593,10 +666,12 @@ mod tests {
                 .create_collection(&format!("{store}_events"), prefix)
                 .unwrap();
             Collection::put(&mut events, "0", b"v").unwrap();
-            let mut states = manager
-                .create_state(&format!("{store}_states"), prefix)
-                .unwrap();
-            State::put(&mut states, b"v").unwrap();
+            for suffix in ["_states", "_metadata", "_fence"] {
+                let mut state = manager
+                    .create_state(&format!("{store}{suffix}"), prefix)
+                    .unwrap();
+                State::put(&mut state, b"v").unwrap();
+            }
         }
         manager
             .purge_scopes(&[
@@ -616,20 +691,32 @@ mod tests {
                 .create_collection(&format!("{store}_events"), "gov")
                 .unwrap();
             assert!(Collection::last(&events).unwrap().is_none());
-            let states = manager
-                .create_state(&format!("{store}_states"), "gov")
+            for suffix in ["_states", "_metadata"] {
+                let state = manager
+                    .create_state(&format!("{store}{suffix}"), "gov")
+                    .unwrap();
+                assert!(matches!(
+                    State::get(&state),
+                    Err(Error::EntryNotFound { .. })
+                ));
+            }
+            let fence = manager
+                .create_state(&format!("{store}_fence"), "gov")
                 .unwrap();
-            assert!(matches!(
-                State::get(&states),
-                Err(Error::EntryNotFound { .. })
-            ));
+            assert_eq!(State::get(&fence).unwrap(), b"v");
         }
-        // Unlisted scopes are untouched.
+        // Unlisted scopes are untouched, including snapshots and metadata.
         for store in ["a", "b"] {
             let events = manager
                 .create_collection(&format!("{store}_events"), "other")
                 .unwrap();
             assert!(Collection::last(&events).unwrap().is_some());
+            for suffix in ["_states", "_metadata", "_fence"] {
+                let state = manager
+                    .create_state(&format!("{store}{suffix}"), "other")
+                    .unwrap();
+                assert_eq!(State::get(&state).unwrap(), b"v");
+            }
         }
         // Unknown scopes are a no-op, never an error.
         manager
@@ -671,14 +758,176 @@ mod tests {
         assert_eq!(State::get(&state).unwrap(), b"v");
     }
 
+    fn write_race_batch(manager: &MemoryManager, stores: &[&str]) {
+        use crate::database::BatchOp;
+
+        let names: Vec<(String, String, String, String)> = stores
+            .iter()
+            .map(|store| {
+                (
+                    format!("{store}_events"),
+                    format!("{store}_states"),
+                    format!("{store}_metadata"),
+                    format!("{store}_fence"),
+                )
+            })
+            .collect();
+        let mut ops = Vec::new();
+        for (events, states, metadata, fence) in &names {
+            ops.push(BatchOp::PutEvent {
+                collection: events,
+                key: "0",
+                data: b"value",
+            });
+            ops.push(BatchOp::PutState {
+                store: states,
+                data: b"value",
+            });
+            ops.push(BatchOp::PutState {
+                store: metadata,
+                data: b"value",
+            });
+            ops.push(BatchOp::PutState {
+                store: fence,
+                data: b"fence",
+            });
+        }
+        manager
+            .batch_writer()
+            .unwrap()
+            .write_batch("p", &ops)
+            .unwrap();
+    }
+
+    fn purge_race_scopes(manager: &MemoryManager, stores: &[&str]) {
+        use crate::database::PurgeScope;
+
+        let scopes: Vec<_> = stores
+            .iter()
+            .map(|store| PurgeScope { store, prefix: "p" })
+            .collect();
+        manager.purge_scopes(&scopes).unwrap();
+    }
+
+    fn assert_race_data(
+        manager: &MemoryManager,
+        stores: &[&str],
+        present: bool,
+    ) {
+        for store in stores {
+            let events = manager
+                .create_collection(&format!("{store}_events"), "p")
+                .unwrap();
+            let states = manager
+                .create_state(&format!("{store}_states"), "p")
+                .unwrap();
+            let metadata = manager
+                .create_state(&format!("{store}_metadata"), "p")
+                .unwrap();
+            let fence = manager
+                .create_state(&format!("{store}_fence"), "p")
+                .unwrap();
+            if present {
+                assert_eq!(Collection::get(&events, "0").unwrap(), b"value");
+                assert_eq!(State::get(&states).unwrap(), b"value");
+                assert_eq!(State::get(&metadata).unwrap(), b"value");
+            } else {
+                assert!(matches!(
+                    Collection::get(&events, "0"),
+                    Err(Error::EntryNotFound { .. })
+                ));
+                assert!(matches!(
+                    State::get(&states),
+                    Err(Error::EntryNotFound { .. })
+                ));
+                assert!(matches!(
+                    State::get(&metadata),
+                    Err(Error::EntryNotFound { .. })
+                ));
+            }
+            assert_eq!(State::get(&fence).unwrap(), b"fence");
+        }
+    }
+
+    #[test]
+    fn test_purge_discovery_excludes_batch_until_purge_commits() {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+
+        let stores = ["s00", "s01"];
+        let mut manager = MemoryManager::default();
+        let gate = Arc::new(TestGate::new());
+        manager.test_gates.purge_discovered = Some(Arc::clone(&gate));
+        let purge = {
+            let manager = manager.clone();
+            std::thread::spawn(move || purge_race_scopes(&manager, &stores))
+        };
+        gate.entered.wait();
+
+        let (batch_done, batch_finished) = std::sync::mpsc::channel();
+        let batch = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                write_race_batch(&manager, &stores);
+                batch_done.send(()).unwrap();
+            })
+        };
+        assert!(matches!(
+            batch_finished.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        gate.release.wait();
+        purge.join().unwrap();
+        batch.join().unwrap();
+        assert_race_data(&manager, &stores, true);
+    }
+
+    #[test]
+    fn test_batch_locks_exclude_purge_until_batch_commits() {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+
+        let stores = ["s00", "s01"];
+        let mut manager = MemoryManager::default();
+        let gate = Arc::new(TestGate::new());
+        manager.test_gates.batch_locked = Some(Arc::clone(&gate));
+        let batch = {
+            let manager = manager.clone();
+            std::thread::spawn(move || write_race_batch(&manager, &stores))
+        };
+        gate.entered.wait();
+
+        let (purge_done, purge_finished) = std::sync::mpsc::channel();
+        let purge = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                purge_race_scopes(&manager, &stores);
+                purge_done.send(()).unwrap();
+            })
+        };
+        assert!(matches!(
+            purge_finished.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        gate.release.wait();
+        batch.join().unwrap();
+        purge.join().unwrap();
+        assert_race_data(&manager, &stores, false);
+    }
+
     #[test]
     fn test_purge_scopes_keeps_old_handles_connected() {
-        use crate::database::PurgeScope;
+        use crate::database::{BatchOp, PurgeScope};
         let manager = MemoryManager::default();
         let mut events = manager.create_collection("a_events", "gov").unwrap();
         let mut states = manager.create_state("a_states", "gov").unwrap();
+        let mut metadata = manager.create_state("a_metadata", "gov").unwrap();
+        let mut fence = manager.create_state("a_fence", "gov").unwrap();
+        let batch = manager.batch_writer().unwrap();
         Collection::put(&mut events, "0", b"v").unwrap();
         State::put(&mut states, b"v").unwrap();
+        State::put(&mut metadata, b"v").unwrap();
+        State::put(&mut fence, b"fence").unwrap();
 
         manager
             .purge_scopes(&[PurgeScope {
@@ -687,14 +936,113 @@ mod tests {
             }])
             .unwrap();
 
-        // The old handles must observe the same emptied maps, not a
-        // disconnected snapshot.
+        // Old and new handles observe the same emptied maps, never a
+        // disconnected snapshot. The fence is deliberately outside a wipe.
         assert!(Collection::last(&events).unwrap().is_none());
-        assert!(matches!(
-            State::get(&states),
-            Err(Error::EntryNotFound { .. })
-        ));
-        Collection::put(&mut events, "1", b"new").unwrap();
+        for state in [&states, &metadata] {
+            assert!(matches!(
+                State::get(state),
+                Err(Error::EntryNotFound { .. })
+            ));
+        }
+        assert_eq!(State::get(&fence).unwrap(), b"fence");
+
+        batch
+            .write_batch(
+                "gov",
+                &[
+                    BatchOp::PutEvent {
+                        collection: "a_events",
+                        key: "1",
+                        data: b"new",
+                    },
+                    BatchOp::PutState {
+                        store: "a_states",
+                        data: b"new",
+                    },
+                    BatchOp::PutState {
+                        store: "a_metadata",
+                        data: b"new",
+                    },
+                ],
+            )
+            .unwrap();
         assert_eq!(Collection::get(&events, "1").unwrap(), b"new");
+        assert_eq!(State::get(&states).unwrap(), b"new");
+        assert_eq!(State::get(&metadata).unwrap(), b"new");
+        let fresh = manager.create_collection("a_events", "gov").unwrap();
+        assert_eq!(Collection::get(&fresh, "1").unwrap(), b"new");
+    }
+
+    #[test]
+    fn test_nul_and_unicode_collection_keys_can_be_retried() {
+        let manager = MemoryManager::default();
+        let mut collection =
+            manager.create_collection("keys", "prefix").unwrap();
+        for key in ["nul\0key", "clave-ñ-ü"] {
+            Collection::put(&mut collection, key, b"first").unwrap();
+            assert_eq!(Collection::get(&collection, key).unwrap(), b"first");
+            Collection::del(&mut collection, key).unwrap();
+            assert!(matches!(
+                Collection::get(&collection, key),
+                Err(Error::EntryNotFound { .. })
+            ));
+            Collection::put(&mut collection, key, b"retry").unwrap();
+            assert_eq!(Collection::get(&collection, key).unwrap(), b"retry");
+        }
+    }
+
+    #[test]
+    fn test_purge_scopes_intermediate_lock_failure_changes_nothing() {
+        use crate::database::PurgeScope;
+
+        let manager = MemoryManager::default();
+        for store in ["a", "b"] {
+            let mut events = manager
+                .create_collection(&format!("{store}_events"), "gov")
+                .unwrap();
+            Collection::put(&mut events, "0", b"event").unwrap();
+            for suffix in ["_states", "_metadata", "_fence"] {
+                let mut state = manager
+                    .create_state(&format!("{store}{suffix}"), "gov")
+                    .unwrap();
+                State::put(&mut state, b"value").unwrap();
+            }
+        }
+
+        let poisoned = manager.create_state("b_states", "gov").unwrap();
+        let data = Arc::clone(&poisoned.data);
+        std::thread::spawn(move || {
+            let _guard = data.write().unwrap();
+            panic!("poison the second scope lock");
+        })
+        .join()
+        .unwrap_err();
+
+        let result = manager.purge_scopes(&[
+            PurgeScope {
+                store: "a",
+                prefix: "gov",
+            },
+            PurgeScope {
+                store: "b",
+                prefix: "gov",
+            },
+        ]);
+        assert!(result.is_err());
+        for store in ["a", "b"] {
+            let events = manager
+                .create_collection(&format!("{store}_events"), "gov")
+                .unwrap();
+            assert_eq!(Collection::get(&events, "0").unwrap(), b"event");
+            for suffix in ["_metadata", "_fence"] {
+                let state = manager
+                    .create_state(&format!("{store}{suffix}"), "gov")
+                    .unwrap();
+                assert_eq!(State::get(&state).unwrap(), b"value");
+            }
+        }
+        let a_states = manager.create_state("a_states", "gov").unwrap();
+        assert_eq!(State::get(&a_states).unwrap(), b"value");
     }
 }

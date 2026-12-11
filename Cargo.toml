@@ -27,7 +27,7 @@ rocksdb = [
     "ave-actors-rocksdb/rocksdb",
 ]
 export-rocksdb = [
-    "rocksdb",
+    "dep:ave-actors-rocksdb",
     "ave-actors-rocksdb/export-rocksdb",
 ]
 sqlite = [
@@ -36,7 +36,7 @@ sqlite = [
     "ave-actors-sqlite/sqlite",
 ]
 export-sqlite = [
-    "sqlite",
+    "dep:ave-actors-sqlite",
     "ave-actors-sqlite/export-sqlite",
 ]
 prometheus = [
@@ -90,9 +90,9 @@ borsh = { version = "1.8.1", features = ["derive"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 dashmap = "6.2.1"
 fastrand = "2.5.0"
-# 4.2.0 leaves a decrypted plaintext copy unwiped; the fix is on upstream
-# master but not yet released. Re-check when updating this dependency.
-memsecurity = { version = "4.2.0", features = ["encryption"] }
+# Pinned to the upstream commit that decrypts directly into `Zeroizing`
+# buffers and wipes the KEK/hasher state. crates.io still ships the defect.
+memsecurity = { git = "https://github.com/448-OG/MEMSECURITY", rev = "775bd2f7dfa9f2b577c0f4d8a6c537318100d7db", features = ["encryption"] }
 prometheus-client = "0.25.1"
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"

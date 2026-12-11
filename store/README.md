@@ -214,13 +214,37 @@ events right after each snapshot: storage stays flat (one snapshot
 plus at most N pending events) instead of keeping history. Recovery
 replays from the snapshot, so pruning never loses state.
 
+New stores write an immutable coverage-0 baseline. Logs with events but no
+snapshot must provide `recovery_baseline()`: replay never starts from the
+live actor state. Metadata records a durable high-water mark and recovery
+rejects truncated suffixes or gaps in the retained range. `purge` rewrites a
+fresh coverage-0 baseline so the reset prefix remains recoverable.
+
+---
+
+## Envelope and AAD
+
+Every record uses the versioned `AVE\x01` envelope and an AAD binding the
+record kind, store name, prefix, version and event sequence (snapshot
+coverage for snapshots). Records without this envelope are rejected instead
+of being decoded as unversioned payloads. Store prefixes are injective
+(`_` is escaped as `_u`), so there is no prefix fallback and no automatic
+adoption of data written under a different mapping.
+
+**Compatibility break:** pre-`AVE\x01` records and legacy prefix mappings are
+not migrated or dual-read. Start with a fresh database/prefix, or export and
+replay the domain data yourself before upgrading. An existing log at the
+current prefix with missing/legacy metadata fails startup; it is never
+accepted as an empty store. Data under an old, non-current prefix is not
+adopted automatically.
+
 ---
 
 ## Event and state versioning
 
 Stored records carry a version header (`EVENT_VERSION` / `STATE_VERSION`,
 default 1). When you change an event or state shape, bump the version and
-implement `upcast_event` / `upcast_state` to migrate older records on read:
+implement `upcast_event` / `upcast_state` to convert stored records on read:
 
 ```rust,ignore
 const EVENT_VERSION: u32 = 2;
@@ -240,9 +264,9 @@ fn upcast_event(version: u32, bytes: &[u8]) -> Result<Self::Event, ActorError> {
 }
 ```
 
-Records written before versioning have no header and read as version 1, so
-upgrading the framework never invalidates existing data by itself. Unknown
-versions fail loudly instead of decoding fiction.
+Unknown versions fail loudly instead of decoding fiction. The current
+version defaults to 1; only versions explicitly handled by the actor's
+converters are accepted.
 
 ---
 
@@ -253,6 +277,11 @@ writes a unique generation on startup and verifies it on every mutating
 write. A displaced (older) store fails fast with a fencing error instead of
 interleaving events or purging somebody else's log. Restarting an actor
 re-adopts the prefix normally, so rolling restarts keep working.
+
+Concurrent stores require an atomic `BatchWrite` implementation (including
+`CheckFence`, deletes and range deletes) and an atomic `State::compare_and_swap`.
+Custom backends without both are rejected at startup; the low-level
+`Store::new` is the explicit single-writer constructor for tests.
 
 ---
 
@@ -299,9 +328,19 @@ use ave_actors_store::database::{DbManager, Collection, State};
 struct MyManager { /* ... */ }
 struct MyStore   { /* ... */ }
 
+use ave_actors_store::database::PurgeScope;
+
 impl DbManager<MyStore, MyStore> for MyManager {
     fn create_collection(&self, name: &str, prefix: &str) -> Result<MyStore, Error> { /* ... */ }
     fn create_state(&self, name: &str, prefix: &str)      -> Result<MyStore, Error> { /* ... */ }
+    fn purge_scopes(&self, scopes: &[PurgeScope<'_>]) -> Result<(), Error> {
+        // Atomically wipe events, snapshots and metadata for every scope;
+        // the fence row stays so ownership is not silently transferred.
+        for scope in scopes {
+            self.wipe_scope(scope.store, scope.prefix)?;
+        }
+        Ok(())
+    }
 }
 
 impl Collection for MyStore { /* ... */ }

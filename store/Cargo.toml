@@ -20,12 +20,14 @@ getrandom = "0.4"
 prometheus-client = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing = { workspace = true }
 
 [features]
 prometheus = ["dep:prometheus-client", "ave-actors-actor/prometheus"]
 
 [dev-dependencies]
+ave-actors-rocksdb = { path = "../databases/rocksdb_db", features = ["rocksdb"] }
 ave-actors-sqlite = { path = "../databases/sqlite_db", features = ["sqlite"] }
 criterion = { workspace = true }
 tempfile = { workspace = true }

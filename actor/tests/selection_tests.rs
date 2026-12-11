@@ -374,6 +374,63 @@ impl Handler<Self> for TinyActor {
     }
 }
 
+/// Same handler as [`TinyActor`], but `tell` waits for mailbox capacity
+/// instead of failing immediately. This is what lets `tell_timeout` observe
+/// an actual blocked destination rather than a fast `MailboxFull` rejection.
+#[derive(Clone)]
+struct BackpressureTinyActor {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    blocks: Option<Arc<AtomicUsize>>,
+}
+
+impl NotPersistentActor for BackpressureTinyActor {}
+
+#[async_trait]
+impl Actor for BackpressureTinyActor {
+    type Message = SelMsg;
+    type Response = SelResp;
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("BackpressureTinyActor", id = %id)
+    }
+
+    fn mailbox_capacity() -> usize {
+        1
+    }
+
+    fn mailbox_overflow_strategy() -> ave_actors_actor::OverflowStrategy {
+        ave_actors_actor::OverflowStrategy::Backpressure
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for BackpressureTinyActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: SelMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<SelResp, Error> {
+        if matches!(msg, SelMsg::Ping)
+            && let Some(blocks) = &self.blocks
+        {
+            blocks.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.notified().await;
+            return Ok(SelResp::Pong);
+        }
+        Ok(SelResp::Hits(0))
+    }
+}
+
 #[test(tokio::test)]
 async fn test_selection_tell_reports_partial_delivery() {
     let harness = TestSystem::start();
@@ -438,6 +495,71 @@ async fn test_selection_tell_reports_partial_delivery() {
         || async { (blocks.load(Ordering::SeqCst) == 2).then_some(()) },
     )
     .await;
+    release.notify_one();
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn test_selection_tell_timeout_fans_out_while_one_is_blocked() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    for name in ["ok1", "ok2"] {
+        system
+            .create_root_actor(
+                name,
+                BackpressureTinyActor {
+                    entered: Arc::new(tokio::sync::Notify::new()),
+                    release: Arc::new(tokio::sync::Notify::new()),
+                    blocks: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let blocks = Arc::new(AtomicUsize::new(0));
+    let tiny = system
+        .create_root_actor(
+            "aaa_tiny",
+            BackpressureTinyActor {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                blocks: Some(Arc::clone(&blocks)),
+            },
+        )
+        .await
+        .unwrap();
+    tiny.tell(SelMsg::Ping).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("tiny handler must start");
+    tiny.tell(SelMsg::Ping).await.unwrap();
+
+    let selection = system.select_pattern("/user/*");
+    let result = selection
+        .tell_timeout::<BackpressureTinyActor>(
+            SelMsg::Ping,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+    match result {
+        Err(Error::PartialDelivery { delivered, failed }) => {
+            assert_eq!(delivered.len(), 2);
+            assert!(delivered.contains(&ActorPath::from("/user/ok1")));
+            assert!(delivered.contains(&ActorPath::from("/user/ok2")));
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].0, ActorPath::from("/user/aaa_tiny"));
+            assert!(
+                failed[0].1.contains("timed out"),
+                "expected a timeout while the destination is blocked, got: {}",
+                failed[0].1
+            );
+        }
+        other => panic!("expected PartialDelivery, got {other:?}"),
+    }
+
+    release.notify_one();
     release.notify_one();
     harness.shutdown().await;
 }

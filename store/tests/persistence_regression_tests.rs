@@ -7,7 +7,7 @@ use ave_actors_actor::{
 };
 use ave_actors_store::{
     Error as StoreError, StoreOperation,
-    database::{Collection, DbManager, PurgeScope, State},
+    database::{BatchOp, BatchWrite, Collection, DbManager, PurgeScope, State},
     memory::{MemoryManager, MemoryStore},
     store::{PersistentActor, Store, StoreCommand, StoreResponse},
 };
@@ -78,6 +78,84 @@ impl State for FailingStateStore {
     fn purge(&mut self) -> Result<(), StoreError> {
         Ok(())
     }
+
+    fn compare_and_swap(
+        &mut self,
+        old: Option<&[u8]>,
+        new: &[u8],
+    ) -> Result<bool, StoreError> {
+        if !self.name.ends_with("_fence") {
+            return Err(StoreError::Store {
+                operation: StoreOperation::CheckFence,
+                reason: "only the fence supports CAS".to_owned(),
+                source: None,
+                code: None,
+            });
+        }
+        let mut fence = self.fence.lock().unwrap();
+        let matches = match (fence.as_deref(), old) {
+            (None, None) => true,
+            (Some(current), Some(expected)) => current == expected,
+            _ => false,
+        };
+        if matches {
+            *fence = Some(new.to_vec());
+        }
+        Ok(matches)
+    }
+}
+
+struct FailingBatchWriter {
+    fence: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BatchWrite for FailingBatchWriter {
+    fn write_batch(
+        &self,
+        _prefix: &str,
+        ops: &[BatchOp<'_>],
+    ) -> Result<(), StoreError> {
+        for op in ops {
+            match op {
+                BatchOp::CheckFence { expected, .. } => {
+                    let current = self.fence.lock().unwrap();
+                    if current.as_deref() != Some(*expected) {
+                        return Err(StoreError::Store {
+                            operation: StoreOperation::CheckFence,
+                            reason: "fence mismatch".to_owned(),
+                            source: None,
+                            code: None,
+                        });
+                    }
+                }
+                BatchOp::PutEvent { .. } => {
+                    return Err(StoreError::Store {
+                        operation: StoreOperation::Insert,
+                        reason: "forced event failure".to_owned(),
+                        source: None,
+                        code: None,
+                    });
+                }
+                BatchOp::PutState { .. } => {
+                    let write = self
+                        .writes
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if write >= 2 {
+                        return Err(StoreError::Store {
+                            operation: StoreOperation::Snapshot,
+                            reason: "forced snapshot failure".to_owned(),
+                            source: None,
+                            code: None,
+                        });
+                    }
+                }
+                BatchOp::DeleteState { .. }
+                | BatchOp::DeleteEventRange { .. } => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DbManager<MemoryStore, FailingStateStore> for FailingStateManager {
@@ -103,6 +181,13 @@ impl DbManager<MemoryStore, FailingStateStore> for FailingStateManager {
 
     fn stop(self) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    fn batch_writer(&self) -> Option<Box<dyn BatchWrite>> {
+        Some(Box::new(FailingBatchWriter {
+            fence: Arc::clone(&self.fence),
+            writes: Arc::clone(&self.writes),
+        }))
     }
 
     fn purge_scopes(
@@ -624,7 +709,7 @@ fn test_store_new_propagates_collection_last_error() {
 }
 
 #[test(tokio::test)]
-async fn test_recover_falls_back_when_metadata_state_is_missing() {
+async fn test_recover_fails_when_metadata_state_is_missing() {
     let manager = MemoryManager::default();
 
     let harness = TestSystem::start();
@@ -661,9 +746,6 @@ async fn test_recover_falls_back_when_metadata_state_is_missing() {
         .unwrap();
     State::purge(&mut metadata).unwrap();
 
-    let harness2 = TestSystem::start();
-    let system2 = harness2.system();
-
     let restarted = store_new!(
         GapActor,
         "metadata_fallback_store",
@@ -671,19 +753,14 @@ async fn test_recover_falls_back_when_metadata_state_is_missing() {
         manager,
         None,
         Arc::new(GapActorState::default()),
-    )
-    .unwrap();
-    let restarted_ref: ActorRef<Store<GapActor>> = system2
-        .create_root_actor("metadata-fallback-store-2", restarted)
-        .await
-        .unwrap();
+    );
+    assert!(
+        restarted.is_err(),
+        "an existing log without metadata must fail recovery instead of \
+         inferring counters"
+    );
 
-    match restarted_ref.ask(StoreCommand::Recover).await.unwrap() {
-        StoreResponse::State(Some(state)) => assert_eq!(state.value, 4),
-        _ => panic!("expected recovery via snapshot fallback without metadata"),
-    }
     harness.shutdown().await;
-    harness2.shutdown().await;
 }
 
 #[test(tokio::test)]

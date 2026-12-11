@@ -5,7 +5,14 @@
 //! every send, so callers never hold stale [`ActorRef`]s across restarts.
 //! Re-register the same name in `pre_start` and selections keep working.
 
-use crate::{Actor, ActorPath, ActorRef, Error, Handler, SystemRef};
+use crate::{
+    Actor, ActorPath, ActorRef, Error, Handler, SystemRef,
+    actor::validate_timeout,
+};
+use std::time::Duration;
+
+const FANOUT_LIMIT: usize = 16;
+const DEFAULT_TELL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Matches one path segment against a glob-lite pattern.
 ///
@@ -127,21 +134,72 @@ impl ActorSelection {
     where
         A: Actor + Handler<A>,
     {
+        self.tell_timeout::<A>(message, DEFAULT_TELL_TIMEOUT).await
+    }
+
+    /// Like [`tell`](Self::tell), with a per-destination timeout.
+    ///
+    /// Destinations are attempted concurrently with a bounded fanout. A slow
+    /// or blocked destination cannot prevent the remaining actors from being
+    /// attempted; the returned [`Error::PartialDelivery`] lists successes,
+    /// failures and timeouts deterministically by path.
+    pub async fn tell_timeout<A>(
+        &self,
+        message: A::Message,
+        timeout: Duration,
+    ) -> Result<(), Error>
+    where
+        A: Actor + Handler<A>,
+    {
+        validate_timeout("Selection::tell_timeout", timeout)?;
         let refs = self.resolve::<A>().await;
         if refs.is_empty() {
             return Err(Error::NotFound {
                 path: ActorPath::from("/"),
             });
         }
-        let mut delivered = Vec::with_capacity(refs.len());
+
+        let mut pending = refs.into_iter();
+        let mut set = tokio::task::JoinSet::new();
+        let mut delivered = Vec::new();
         let mut failed = Vec::new();
-        for actor_ref in refs {
-            let path = actor_ref.path();
-            match actor_ref.tell(message.clone()).await {
-                Ok(()) => delivered.push(path),
-                Err(err) => failed.push((path, err.to_string())),
+
+        loop {
+            while set.len() < FANOUT_LIMIT {
+                let Some(actor_ref) = pending.next() else {
+                    break;
+                };
+                let message = message.clone();
+                set.spawn(async move {
+                    let path = actor_ref.path();
+                    match tokio::time::timeout(timeout, actor_ref.tell(message))
+                        .await
+                    {
+                        Ok(Ok(())) => Ok(path),
+                        Ok(Err(error)) => Err((path, error.to_string())),
+                        Err(_) => Err((
+                            path,
+                            Error::Timeout { duration: timeout }.to_string(),
+                        )),
+                    }
+                });
+            }
+
+            let Some(outcome) = set.join_next().await else {
+                break;
+            };
+            match outcome {
+                Ok(Ok(path)) => delivered.push(path),
+                Ok(Err(failure)) => failed.push(failure),
+                Err(join_error) => failed.push((
+                    ActorPath::from("/"),
+                    format!("selection task failed: {join_error}"),
+                )),
             }
         }
+
+        delivered.sort();
+        failed.sort_by(|a, b| a.0.cmp(&b.0));
         if failed.is_empty() {
             Ok(())
         } else {

@@ -1,5 +1,5 @@
 use crate::{
-    ActorPath, Error, OverflowStrategy,
+    ActorInstanceId, ActorPath, Error, OverflowStrategy, TimerKey,
     actor::{Actor, ActorContext, Handler, Message},
     middleware::MessageMetadata,
 };
@@ -10,8 +10,71 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use tracing::error;
+
+/// Identity of one timer delivery, checked again by the receiving runner.
+#[derive(Clone, Debug)]
+pub(crate) struct TimerDelivery {
+    pub(crate) instance: ActorInstanceId,
+    pub(crate) epoch: u64,
+    pub(crate) key: TimerKey,
+    pub(crate) active:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<TimerKey>>>,
+    pub(crate) running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) current_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) key_cancels: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<TimerKey, CancellationToken>,
+        >,
+    >,
+    pub(crate) one_shot: bool,
+}
+
+impl TimerDelivery {
+    pub(crate) fn finish(&self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
+        self.key_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
+    }
+
+    /// Releases capacity after a one-shot delivery. Periodic timers retain
+    /// their key for the next occurrence.
+    pub(crate) fn complete(&self) {
+        if self.one_shot {
+            self.finish();
+        }
+    }
+
+    fn is_active(&self, actor_instance: ActorInstanceId) -> bool {
+        self.instance == actor_instance
+            && self.running.load(std::sync::atomic::Ordering::SeqCst)
+            && self.current_epoch.load(std::sync::atomic::Ordering::SeqCst)
+                == self.epoch
+            && self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&self.key)
+    }
+}
+
+/// Releases one-shot timer capacity when handling ends or is cancelled.
+struct TimerDeliveryCompletion {
+    delivery: TimerDelivery,
+}
+
+impl Drop for TimerDeliveryCompletion {
+    fn drop(&mut self) {
+        self.delivery.complete();
+    }
+}
 
 /// Internal message envelope delivered to an actor's mailbox.
 ///
@@ -29,6 +92,20 @@ pub enum Envelope<A: Actor + Handler<A>> {
         queued_at: Instant,
         /// Envelope metadata: unique id, correlation chain, send time.
         metadata: MessageMetadata,
+    },
+    /// Message emitted by an actor's timer scheduler.
+    Timer {
+        /// The actual message to be processed by the actor.
+        message: A::Message,
+        /// The path of the actor that sent this message.
+        sender: ActorPath,
+        /// Time when the envelope was placed in the mailbox.
+        #[cfg(feature = "prometheus")]
+        queued_at: Instant,
+        /// Envelope metadata: unique id, correlation chain, send time.
+        metadata: MessageMetadata,
+        /// Incarnation, scheduler epoch and timer key to revalidate.
+        delivery: TimerDelivery,
     },
     /// Request-response message.
     Ask {
@@ -61,6 +138,22 @@ impl<A: Actor + Handler<A>> Envelope<A> {
         }
     }
 
+    pub(crate) fn timer(
+        message: A::Message,
+        sender: ActorPath,
+        metadata: MessageMetadata,
+        delivery: TimerDelivery,
+    ) -> Self {
+        Self::Timer {
+            message,
+            sender,
+            #[cfg(feature = "prometheus")]
+            queued_at: metadata.sent_at,
+            metadata,
+            delivery,
+        }
+    }
+
     pub const fn ask(
         message: A::Message,
         sender: ActorPath,
@@ -80,26 +173,32 @@ impl<A: Actor + Handler<A>> Envelope<A> {
     /// Envelope metadata (id, correlation chain, send time).
     pub const fn metadata(&self) -> MessageMetadata {
         match self {
-            Self::Tell { metadata, .. } | Self::Ask { metadata, .. } => {
-                *metadata
-            }
+            Self::Tell { metadata, .. }
+            | Self::Timer { metadata, .. }
+            | Self::Ask { metadata, .. } => *metadata,
         }
     }
 
     #[cfg(feature = "prometheus")]
     pub const fn queued_at(&self) -> Instant {
         match self {
-            Self::Tell { queued_at, .. } | Self::Ask { queued_at, .. } => {
-                *queued_at
-            }
+            Self::Tell { queued_at, .. }
+            | Self::Timer { queued_at, .. }
+            | Self::Ask { queued_at, .. } => *queued_at,
         }
     }
 
     pub fn is_critical(&self) -> bool {
         match self {
-            Self::Tell { message, .. } | Self::Ask { message, .. } => {
-                message.is_critical()
-            }
+            Self::Tell { message, .. }
+            | Self::Timer { message, .. }
+            | Self::Ask { message, .. } => message.is_critical(),
+        }
+    }
+
+    fn complete_dropped_timer(&self) {
+        if let Self::Timer { delivery, .. } = self {
+            delivery.complete();
         }
     }
 
@@ -133,6 +232,22 @@ impl<A: Actor + Handler<A>> Envelope<A> {
         ctx: &mut ActorContext<A>,
     ) -> Result<(), Error> {
         match self {
+            Self::Timer {
+                message,
+                sender,
+                delivery,
+                ..
+            } => {
+                if !delivery.is_active(ctx.instance_id()) {
+                    return Ok(());
+                }
+                let _completion = TimerDeliveryCompletion {
+                    delivery: delivery.clone(),
+                };
+                let message = message.clone();
+                let sender = sender.clone();
+                actor.handle_message(sender, message, ctx).await.map(|_| ())
+            }
             Self::Tell {
                 message, sender, ..
             } => {
@@ -265,7 +380,7 @@ where
         sender: ActorPath,
         message: A::Message,
     ) -> Result<(), Error> {
-        self.tell_inner(sender, message, None).await
+        self.tell_inner(sender, message, None, None).await
     }
 
     /// Like [`tell`](Self::tell), but continues the `correlation_id`
@@ -276,7 +391,26 @@ where
         message: A::Message,
         correlation_id: u64,
     ) -> Result<(), Error> {
-        self.tell_inner(sender, message, Some(correlation_id)).await
+        self.tell_inner(sender, message, Some(correlation_id), None)
+            .await
+    }
+
+    /// Sends a timer with cancellation tied to its epoch and key.
+    pub(crate) async fn tell_timer(
+        &self,
+        sender: ActorPath,
+        message: A::Message,
+        delivery: TimerDelivery,
+        epoch_cancel: CancellationToken,
+        key_cancel: CancellationToken,
+    ) -> Result<(), Error> {
+        self.tell_inner(
+            sender,
+            message,
+            None,
+            Some((delivery, epoch_cancel, key_cancel)),
+        )
+        .await
     }
 
     async fn tell_inner(
@@ -284,16 +418,39 @@ where
         sender: ActorPath,
         message: A::Message,
         correlation_id: Option<u64>,
+        timer: Option<(TimerDelivery, CancellationToken, CancellationToken)>,
     ) -> Result<(), Error> {
         let metadata = || match correlation_id {
             Some(id) => MessageMetadata::correlated(id),
             None => MessageMetadata::root(),
         };
+        let cancelled = || {
+            timer.as_ref().is_some_and(|(_, epoch, key)| {
+                epoch.is_cancelled() || key.is_cancelled()
+            })
+        };
+        if cancelled() {
+            return Err(Error::ActorStopped);
+        }
         match self.strategy {
             OverflowStrategy::Backpressure => {
                 // Reserve capacity first: the timestamp must mark the real
                 // enqueue, not the time spent waiting behind backpressure.
-                let permit = match self.sender.reserve().await {
+                let permit = if let Some((_, epoch_cancel, key_cancel)) = &timer
+                {
+                    tokio::select! {
+                        result = self.sender.reserve() => result,
+                        _ = epoch_cancel.cancelled() => {
+                            return Err(Error::ActorStopped);
+                        }
+                        _ = key_cancel.cancelled() => {
+                            return Err(Error::ActorStopped);
+                        }
+                    }
+                } else {
+                    self.sender.reserve().await
+                };
+                let permit = match permit {
                     Ok(permit) => permit,
                     Err(_) => {
                         #[cfg(feature = "prometheus")]
@@ -312,17 +469,38 @@ where
                         return Err(Error::ActorStopped);
                     }
                 };
-                permit.send(Envelope::tell(message, sender, metadata()));
+                if cancelled() {
+                    return Err(Error::ActorStopped);
+                }
+                match timer {
+                    Some((delivery, ..)) => {
+                        permit.send(Envelope::timer(
+                            message,
+                            sender,
+                            metadata(),
+                            delivery,
+                        ));
+                    }
+                    None => {
+                        permit.send(Envelope::tell(
+                            message,
+                            sender,
+                            metadata(),
+                        ));
+                    }
+                }
                 Ok(())
             }
             OverflowStrategy::DropNewest => {
-                match self.sender.try_send(Envelope::tell(
-                    message,
-                    sender,
-                    metadata(),
-                )) {
+                match self.sender.try_send(match timer {
+                    Some((delivery, ..)) => {
+                        Envelope::timer(message, sender, metadata(), delivery)
+                    }
+                    None => Envelope::tell(message, sender, metadata()),
+                }) {
                     Ok(()) => Ok(()),
-                    Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(mpsc::error::TrySendError::Full(envelope)) => {
+                        envelope.complete_dropped_timer();
                         #[cfg(feature = "prometheus")]
                         if let Some(m) = &self.metrics {
                             m.inc_mailbox_dropped(
@@ -362,13 +540,15 @@ where
                 }
             }
             OverflowStrategy::Fail => {
-                match self.sender.try_send(Envelope::tell(
-                    message,
-                    sender,
-                    metadata(),
-                )) {
+                match self.sender.try_send(match timer {
+                    Some((delivery, ..)) => {
+                        Envelope::timer(message, sender, metadata(), delivery)
+                    }
+                    None => Envelope::tell(message, sender, metadata()),
+                }) {
                     Ok(()) => Ok(()),
-                    Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(mpsc::error::TrySendError::Full(envelope)) => {
+                        envelope.complete_dropped_timer();
                         #[cfg(feature = "prometheus")]
                         if let Some(m) = &self.metrics {
                             m.inc_mailbox_full(
@@ -482,7 +662,8 @@ where
                     metadata(),
                 )) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(mpsc::error::TrySendError::Full(envelope)) => {
+                        envelope.complete_dropped_timer();
                         #[cfg(feature = "prometheus")]
                         if let Some(m) = &self.metrics {
                             m.inc_mailbox_full(

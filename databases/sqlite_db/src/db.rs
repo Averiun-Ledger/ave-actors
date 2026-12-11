@@ -638,6 +638,8 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
         );
 
         {
+            #[cfg(test)]
+            pause_before_admin_lock_for_tests();
             let conn = self.admin_conn.lock().map_err(|e| {
                 error!(error = %e, "Failed to acquire connection lock for state creation");
                 Error::Store {
@@ -648,6 +650,14 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                 }
             })?;
 
+            if self.pool.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::CreateStore {
+                    reason: "SQLite manager is shutting down; state creation \
+                             refused after acquiring the admin lock"
+                        .to_owned(),
+                });
+            }
+
             conn.execute(stmt.as_str(), ()).map_err(|e| {
                 error!(table = identifier, error = %e, "Failed to create state table");
                 Error::CreateStore { reason: format!("fail SQLite create table: {}", e) }
@@ -657,6 +667,13 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                 identifier,
                 &[("prefix", "TEXT", 1), ("value", "BLOB", 0)],
             )?;
+            if self.pool.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::CreateStore {
+                    reason: "SQLite manager is shutting down; state creation \
+                             refused before returning the handle"
+                        .to_owned(),
+                });
+            }
         }
 
         debug!(table = identifier, prefix = prefix, "State table created");
@@ -684,6 +701,8 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
         );
 
         {
+            #[cfg(test)]
+            pause_before_admin_lock_for_tests();
             let conn = self.admin_conn.lock().map_err(|e| {
                 error!(error = %e, "Failed to acquire connection lock for collection creation");
                 Error::Store {
@@ -693,6 +712,14 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                     reason: format!("{}", e),
                 }
             })?;
+
+            if self.pool.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::CreateStore {
+                    reason: "SQLite manager is shutting down; collection \
+                             creation refused after acquiring the admin lock"
+                        .to_owned(),
+                });
+            }
 
             conn.execute(stmt.as_str(), ()).map_err(|e| {
                 error!(table = identifier, error = %e, "Failed to create collection table");
@@ -707,6 +734,13 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                     ("value", "BLOB", 0),
                 ],
             )?;
+            if self.pool.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::CreateStore {
+                    reason: "SQLite manager is shutting down; collection \
+                             creation refused before returning the handle"
+                        .to_owned(),
+                });
+            }
         }
 
         debug!(
@@ -865,11 +899,106 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
 // so parallel tests cannot consume each other's failpoint. The production
 // build has no branch: the wrappers call `execute_batch` directly.
 #[cfg(test)]
+#[derive(Clone, Copy)]
+enum PragmaOutcomeForTests {
+    DatabaseBusy,
+    SucceedAfterDeadline,
+}
+
+#[cfg(test)]
 thread_local! {
     static FAIL_COMMIT_FOR_TESTS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     static FAIL_ROLLBACK_FOR_TESTS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static ADMIN_LOCK_BARRIER_FOR_TESTS: std::cell::RefCell<
+        Option<Arc<std::sync::Barrier>>,
+    > = const { std::cell::RefCell::new(None) };
+    static COMMIT_BARRIER_FOR_TESTS: std::cell::RefCell<
+        Option<Arc<std::sync::Barrier>>,
+    > = const { std::cell::RefCell::new(None) };
+    static PRAGMA_OUTCOME_FOR_TESTS: std::cell::Cell<
+        Option<PragmaOutcomeForTests>,
+    > = const { std::cell::Cell::new(None) };
+    static PRAGMA_CALLS_FOR_TESTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn arm_admin_lock_barrier_for_tests(barrier: Arc<std::sync::Barrier>) {
+    ADMIN_LOCK_BARRIER_FOR_TESTS.with(|slot| {
+        *slot.borrow_mut() = Some(barrier);
+    });
+}
+
+#[cfg(test)]
+fn pause_before_admin_lock_for_tests() {
+    let barrier =
+        ADMIN_LOCK_BARRIER_FOR_TESTS.with(|slot| slot.borrow_mut().take());
+    if let Some(barrier) = barrier {
+        // The first rendezvous proves that the factory is before the admin
+        // lock. The second releases it only after stop has completed.
+        barrier.wait();
+        barrier.wait();
+    }
+}
+
+#[cfg(test)]
+fn arm_commit_barrier_for_tests(barrier: Arc<std::sync::Barrier>) {
+    COMMIT_BARRIER_FOR_TESTS.with(|slot| {
+        *slot.borrow_mut() = Some(barrier);
+    });
+}
+
+#[cfg(test)]
+fn wait_at_commit_barrier_for_tests() {
+    let barrier =
+        COMMIT_BARRIER_FOR_TESTS.with(|slot| slot.borrow_mut().take());
+    if let Some(barrier) = barrier {
+        barrier.wait();
+    }
+}
+
+#[cfg(test)]
+fn arm_pragma_outcome_for_tests(outcome: PragmaOutcomeForTests) {
+    PRAGMA_CALLS_FOR_TESTS.with(|calls| calls.set(0));
+    PRAGMA_OUTCOME_FOR_TESTS.with(|slot| slot.set(Some(outcome)));
+}
+
+#[cfg(test)]
+fn clear_pragma_outcome_for_tests() {
+    PRAGMA_OUTCOME_FOR_TESTS.with(|slot| slot.set(None));
+}
+
+#[cfg(test)]
+fn pragma_calls_for_tests() -> usize {
+    PRAGMA_CALLS_FOR_TESTS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn pragma_outcome_for_tests(
+    deadline: Instant,
+) -> Option<Result<(), SqliteError>> {
+    let outcome = PRAGMA_OUTCOME_FOR_TESTS.with(std::cell::Cell::get)?;
+    PRAGMA_CALLS_FOR_TESTS.with(|calls| {
+        calls.set(calls.get().saturating_add(1));
+    });
+    match outcome {
+        PragmaOutcomeForTests::DatabaseBusy => {
+            Some(Err(SqliteError::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ffi::ErrorCode::DatabaseBusy,
+                    extended_code: rusqlite::ffi::SQLITE_BUSY,
+                },
+                Some("injected DatabaseBusy".to_owned()),
+            )))
+        }
+        PragmaOutcomeForTests::SucceedAfterDeadline => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining + Duration::from_millis(1));
+            Some(Ok(()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -895,8 +1024,11 @@ fn arm_fail_rollback_for_tests() {
 /// Runs COMMIT, optionally failing once for a test.
 fn commit_transaction(conn: &Connection) -> Result<(), SqliteError> {
     #[cfg(test)]
-    if fail_commit_for_tests() {
-        return Err(SqliteError::ExecuteReturnedResults);
+    {
+        wait_at_commit_barrier_for_tests();
+        if fail_commit_for_tests() {
+            return Err(SqliteError::ExecuteReturnedResults);
+        }
     }
     conn.execute_batch("COMMIT")
 }
@@ -1110,6 +1242,27 @@ impl BatchWrite for SqliteBatchWriter {
 /// - `sn` is the sequence number (for events)
 /// - `value` is the serialized data
 ///
+/// # Construction outside this crate
+///
+/// Handles must come from [`SqliteManager`]'s factories so table schemas and
+/// shutdown state are validated. Direct construction is intentionally not
+/// available to external consumers:
+///
+/// ```compile_fail
+/// use ave_actors_sqlite::{SqliteCollection, SqliteManager};
+/// use ave_actors_store::{Error, database::Durability};
+/// use std::path::Path;
+///
+/// fn main() -> Result<(), Error> {
+///     let manager = SqliteManager::new(
+///         Path::new("compile_fail_constructor"),
+///         Durability::Relaxed,
+///         None,
+///     )?;
+///     let _collection = SqliteCollection::new(manager, "events", "actor")?;
+///     Ok(())
+/// }
+/// ```
 pub struct SqliteCollection {
     /// Reference back to the manager so we can check out a pooled connection
     /// on every operation.
@@ -1139,7 +1292,7 @@ impl SqliteCollection {
     /// identifier. The table name is interpolated into SQL statements, so
     /// unvalidated names would allow SQL injection.
     ///
-    pub fn new(
+    pub(crate) fn new(
         manager: SqliteManager,
         table: &str,
         prefix: &str,
@@ -1896,8 +2049,39 @@ fn open_with_tuning<P: AsRef<Path>>(
     // escaping the busy handler (WAL creation, ANALYZE) is retried.
     let mut attempt = 0u32;
     loop {
-        match apply_pragmas(&conn, durability, tuning, full_setup) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Store {
+                source: None,
+                code: None,
+                operation: StoreOperation::OpenConnection,
+                reason: "SQLite setup exceeded its absolute deadline"
+                    .to_owned(),
+            });
+        }
+        conn.busy_timeout(remaining.min(Duration::from_millis(5000)))
+            .map_err(|e| {
+                error!(error = %e, "Failed to set SQLite busy timeout");
+                Error::Store {
+                    source: None,
+                    code: None,
+                    operation: StoreOperation::OpenConnection,
+                    reason: format!("{}", e),
+                }
+            })?;
+        match apply_pragmas(&conn, durability, tuning, full_setup, deadline) {
             Ok(()) => {
+                if deadline.saturating_duration_since(Instant::now()).is_zero()
+                {
+                    return Err(Error::Store {
+                        source: None,
+                        code: None,
+                        operation: StoreOperation::OpenConnection,
+                        reason: "SQLite setup completed after its absolute \
+                                 deadline"
+                            .to_owned(),
+                    });
+                }
                 debug!("SQLite database opened and configured successfully");
                 return Ok(conn);
             }
@@ -1962,7 +2146,13 @@ fn apply_pragmas(
     durability: Durability,
     tuning: SqliteTuning,
     full_setup: bool,
+    _deadline: Instant,
 ) -> Result<(), SqliteError> {
+    #[cfg(test)]
+    if let Some(result) = pragma_outcome_for_tests(_deadline) {
+        return result;
+    }
+
     let sync_mode = if durability.is_sync() {
         "FULL"
     } else {
@@ -2562,6 +2752,374 @@ mod tests {
             Collection::get(&events, "00000000000000000000").is_err(),
             "rolled-back event must not be visible"
         );
+    }
+
+    #[test]
+    fn test_stop_while_factory_waits_before_admin_lock_prevents_ddl() {
+        for create_state in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let manager =
+                SqliteManager::new(dir.path(), Durability::Relaxed, None)
+                    .unwrap();
+            let db_path = manager.pool.path.clone();
+            let table = if create_state {
+                "closing_state"
+            } else {
+                "closing_collection"
+            };
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let creator = manager.clone();
+            let creator_barrier = Arc::clone(&barrier);
+            let handle = std::thread::spawn(move || {
+                arm_admin_lock_barrier_for_tests(creator_barrier);
+                if create_state {
+                    creator.create_state(table, "p")
+                } else {
+                    creator.create_collection(table, "p")
+                }
+            });
+
+            // The creator is paused immediately before admin_conn.lock().
+            barrier.wait();
+            manager.stop().expect("stop must finish before the factory");
+            barrier.wait();
+
+            let result = handle.join().expect("factory thread panicked");
+            assert!(result.is_err(), "a closed manager must reject DDL");
+            let conn = Connection::open(db_path).unwrap();
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 0, "no DDL may run after stop completes");
+        }
+    }
+
+    #[test]
+    fn test_checkout_database_busy_restores_pool_and_allows_retry() {
+        let mut manager = SqliteManager::default();
+        Arc::get_mut(&mut manager.pool)
+            .expect("pool has no clones yet")
+            .checkout_timeout = Duration::from_millis(20);
+        arm_pragma_outcome_for_tests(PragmaOutcomeForTests::DatabaseBusy);
+
+        let start = Instant::now();
+        let error = match manager.pool.checkout() {
+            Ok(_) => panic!("DatabaseBusy setup must not return a connection"),
+            Err(error) => error,
+        };
+        clear_pragma_outcome_for_tests();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "retries must stay bounded by the checkout deadline"
+        );
+        assert!(pragma_calls_for_tests() >= 1);
+        assert!(matches!(
+            error,
+            Error::Store {
+                operation: StoreOperation::OpenConnection,
+                reason,
+                ..
+            } if reason.contains("deadline")
+        ));
+        let state = manager.pool.state.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert!(state.available.is_empty());
+        drop(state);
+
+        let conn = manager
+            .pool
+            .checkout()
+            .expect("checkout must succeed after the failure is cleared");
+        drop(conn);
+    }
+
+    #[test]
+    fn test_checkout_rejects_pragma_success_after_deadline() {
+        let mut manager = SqliteManager::default();
+        Arc::get_mut(&mut manager.pool)
+            .expect("pool has no clones yet")
+            .checkout_timeout = Duration::from_millis(100);
+        arm_pragma_outcome_for_tests(
+            PragmaOutcomeForTests::SucceedAfterDeadline,
+        );
+
+        let error = match manager.pool.checkout() {
+            Ok(_) => panic!("late PRAGMA success must not return a connection"),
+            Err(error) => error,
+        };
+        clear_pragma_outcome_for_tests();
+        assert_eq!(pragma_calls_for_tests(), 1);
+        assert!(matches!(
+            error,
+            Error::Store {
+                operation: StoreOperation::OpenConnection,
+                reason,
+                ..
+            } if reason.contains("after its absolute deadline")
+        ));
+        let state = manager.pool.state.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert!(state.available.is_empty());
+        drop(state);
+
+        let conn = manager
+            .pool
+            .checkout()
+            .expect("pool accounting must permit a subsequent checkout");
+        drop(conn);
+    }
+
+    #[test]
+    fn test_failed_rollback_discards_connection_for_all_follow_up_writes() {
+        use ave_actors_store::database::PurgeScope;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SqliteManager::new(dir.path(), Durability::Relaxed, None).unwrap();
+        let mut events = manager.create_collection("r01_events", "p").unwrap();
+        let mut state = manager.create_state("r01_state", "p").unwrap();
+        manager.create_state("r01_batch_state", "p").unwrap();
+        let writer = manager.batch_writer().expect("batch writer");
+
+        // The second statement fails after the first one wrote. The injected
+        // ROLLBACK error leaves the transaction open so reuse would be unsafe.
+        arm_fail_rollback_for_tests();
+        let failed = writer.write_batch(
+            "p",
+            &[
+                BatchOp::PutEvent {
+                    collection: "r01_events",
+                    key: "00-unacknowledged",
+                    data: b"must-not-commit",
+                },
+                BatchOp::PutState {
+                    store: "missing_state",
+                    data: b"must-not-commit",
+                },
+            ],
+        );
+        assert!(failed.is_err());
+        let pool_state = manager.pool.state.lock().unwrap();
+        assert_eq!(pool_state.total, 0);
+        assert!(pool_state.available.is_empty());
+        drop(pool_state);
+
+        State::put(&mut state, b"first-acknowledged")
+            .expect("put must use a fresh connection");
+        writer
+            .write_batch(
+                "p",
+                &[
+                    BatchOp::PutEvent {
+                        collection: "r01_events",
+                        key: "01-acknowledged",
+                        data: b"committed",
+                    },
+                    BatchOp::PutState {
+                        store: "r01_batch_state",
+                        data: b"committed",
+                    },
+                ],
+            )
+            .expect("batch must use a fresh connection");
+
+        let mut victim =
+            manager.create_collection("victim_events", "p").unwrap();
+        Collection::put(&mut victim, "event", b"purge-me").unwrap();
+        manager
+            .purge_scopes(&[PurgeScope {
+                store: "victim",
+                prefix: "p",
+            }])
+            .expect("purge must work after a discarded batch connection");
+        assert!(Collection::last(&victim).unwrap().is_none());
+
+        // Exercise the independent purge rollback path as well. The external
+        // table has no prefix column, so DELETE fails after BEGIN IMMEDIATE.
+        {
+            let admin = manager.admin_conn.lock().unwrap();
+            admin
+                .execute_batch(
+                    "CREATE TABLE broken_events (other TEXT NOT NULL); \
+                     INSERT INTO broken_events (other) VALUES ('keep');",
+                )
+                .unwrap();
+        }
+        arm_fail_rollback_for_tests();
+        assert!(
+            manager
+                .purge_scopes(&[PurgeScope {
+                    store: "broken",
+                    prefix: "p",
+                }])
+                .is_err()
+        );
+        let pool_state = manager.pool.state.lock().unwrap();
+        assert_eq!(pool_state.total, 0);
+        assert!(pool_state.available.is_empty());
+        drop(pool_state);
+
+        State::put(&mut state, b"final-acknowledged")
+            .expect("put after failed purge rollback must succeed");
+        writer
+            .write_batch(
+                "p",
+                &[BatchOp::PutEvent {
+                    collection: "r01_events",
+                    key: "02-acknowledged",
+                    data: b"committed",
+                }],
+            )
+            .expect("batch after failed purge rollback must succeed");
+        Collection::put(&mut events, "03-acknowledged", b"committed")
+            .expect("collection put after failed rollback must succeed");
+
+        drop(victim);
+        drop(events);
+        drop(state);
+        drop(writer);
+        manager.stop().expect("clean shutdown before reopening");
+
+        let reopened =
+            SqliteManager::new(dir.path(), Durability::Relaxed, None).unwrap();
+        let events = reopened.create_collection("r01_events", "p").unwrap();
+        let keys = events
+            .iter(false)
+            .unwrap()
+            .map(|entry| entry.map(|(key, _)| key))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            keys,
+            vec!["01-acknowledged", "02-acknowledged", "03-acknowledged"],
+            "only acknowledged commits may survive reopening"
+        );
+        let state = reopened.create_state("r01_state", "p").unwrap();
+        assert_eq!(State::get(&state).unwrap(), b"final-acknowledged");
+        let batch_state =
+            reopened.create_state("r01_batch_state", "p").unwrap();
+        assert_eq!(State::get(&batch_state).unwrap(), b"committed");
+        let victim = reopened.create_collection("victim_events", "p").unwrap();
+        assert!(Collection::last(&victim).unwrap().is_none());
+        let admin = reopened.admin_conn.lock().unwrap();
+        let preserved: String = admin
+            .query_row("SELECT other FROM broken_events", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(preserved, "keep");
+    }
+
+    #[test]
+    fn test_real_commit_failure_is_concurrent_with_control_batch() {
+        let marked_dir = tempfile::tempdir().unwrap();
+        let control_dir = tempfile::tempdir().unwrap();
+        let marked_manager =
+            SqliteManager::new(marked_dir.path(), Durability::Relaxed, None)
+                .unwrap();
+        let control_manager =
+            SqliteManager::new(control_dir.path(), Durability::Relaxed, None)
+                .unwrap();
+
+        // A deferred FK fails in SQLite itself at COMMIT, after PutState has
+        // succeeded. This does not use the synthetic commit failpoint.
+        {
+            let admin = marked_manager.admin_conn.lock().unwrap();
+            admin
+                .execute_batch(
+                    "CREATE TABLE parent (value BLOB PRIMARY KEY); \
+                     CREATE TABLE marked_states ( \
+                         prefix TEXT NOT NULL, \
+                         value BLOB NOT NULL REFERENCES parent(value) \
+                             DEFERRABLE INITIALLY DEFERRED, \
+                         PRIMARY KEY (prefix) \
+                     );",
+                )
+                .unwrap();
+        }
+        control_manager.create_state("control_states", "p").unwrap();
+        {
+            // foreign_keys is connection-local. Seed the only idle pooled
+            // connection so the marked batch runs with enforcement enabled.
+            let conn = marked_manager.pool.checkout().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        }
+
+        let marked_writer =
+            marked_manager.batch_writer().expect("marked batch writer");
+        let control_writer = control_manager
+            .batch_writer()
+            .expect("control batch writer");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let marked_barrier = Arc::clone(&barrier);
+        let marked = std::thread::spawn(move || {
+            arm_commit_barrier_for_tests(marked_barrier);
+            marked_writer.write_batch(
+                "p",
+                &[BatchOp::PutState {
+                    store: "marked_states",
+                    data: b"orphan",
+                }],
+            )
+        });
+        let control_barrier = Arc::clone(&barrier);
+        let control = std::thread::spawn(move || {
+            arm_commit_barrier_for_tests(control_barrier);
+            control_writer.write_batch(
+                "p",
+                &[BatchOp::PutState {
+                    store: "control_states",
+                    data: b"acknowledged",
+                }],
+            )
+        });
+
+        // Joining both proves that they rendezvoused inside COMMIT: neither
+        // batch could finish before the other reached the same engine call.
+        let marked_result = marked.join().expect("marked thread panicked");
+        control
+            .join()
+            .expect("control thread panicked")
+            .expect("unmarked concurrent COMMIT must succeed");
+        match marked_result {
+            Err(Error::Store {
+                code, operation, ..
+            }) => {
+                assert_eq!(
+                    code,
+                    Some(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
+                );
+                assert_eq!(operation, StoreOperation::ExecuteBatch);
+            }
+            other => panic!("expected engine COMMIT failure, got {other:?}"),
+        }
+
+        let marked_state =
+            marked_manager.create_state("marked_states", "p").unwrap();
+        assert!(State::get(&marked_state).is_err());
+        let control_state =
+            control_manager.create_state("control_states", "p").unwrap();
+        assert_eq!(State::get(&control_state).unwrap(), b"acknowledged");
+        drop(marked_state);
+        drop(control_state);
+        marked_manager.stop().unwrap();
+        control_manager.stop().unwrap();
+
+        let marked_manager =
+            SqliteManager::new(marked_dir.path(), Durability::Relaxed, None)
+                .unwrap();
+        let control_manager =
+            SqliteManager::new(control_dir.path(), Durability::Relaxed, None)
+                .unwrap();
+        let marked_state =
+            marked_manager.create_state("marked_states", "p").unwrap();
+        assert!(State::get(&marked_state).is_err());
+        let control_state =
+            control_manager.create_state("control_states", "p").unwrap();
+        assert_eq!(State::get(&control_state).unwrap(), b"acknowledged");
     }
 }
 

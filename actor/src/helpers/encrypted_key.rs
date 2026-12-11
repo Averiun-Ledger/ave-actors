@@ -59,7 +59,7 @@ impl EncryptedKey {
             }
         })?;
 
-        if decrypted.as_ref().len() != 32 {
+        if decrypted.len() != 32 {
             tracing::error!("Decrypted key has invalid length");
             return Err(Error::Helper {
                 name: "decryption".to_owned(),

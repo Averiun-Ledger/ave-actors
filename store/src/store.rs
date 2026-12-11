@@ -8,6 +8,10 @@ use crate::{
     error::{Error, StoreOperation},
 };
 
+#[path = "worker.rs"]
+mod worker;
+use worker::StoreWorker;
+
 use ave_actors_actor::{
     Actor, ActorContext, ActorPath, EncryptedKey, Error as ActorError, Event,
     Handler, IntoActor, Message, Response,
@@ -33,11 +37,8 @@ use std::time::Instant;
 /// Nonce size for XChaCha20-Poly1305 encryption.
 const NONCE_SIZE: usize = 24;
 
-/// Magic prefix marking legacy versioned records: `[b'AVE', 0x00]`.
-const RECORD_MAGIC: [u8; 4] = [b'A', b'V', b'E', 0x00];
-
-/// Magic prefix marking AAD-authenticated envelope records: `[b'AVE', 0x01]`.
-const RECORD_MAGIC_AAD: [u8; 4] = [b'A', b'V', b'E', 0x01];
+/// Magic prefix marking AAD-authenticated records: `[b'AVE', 0x01]`.
+const RECORD_MAGIC: [u8; 4] = [b'A', b'V', b'E', 0x01];
 
 /// Version of the framework-owned metadata record format.
 const METADATA_VERSION: u32 = 1;
@@ -75,54 +76,37 @@ impl RecordKind {
 
 /// One decoded stored record.
 struct DecodedRecord<'a> {
-    envelope: u32,
     version: u32,
     payload: &'a [u8],
 }
 
-/// Wraps `payload` as `[MAGIC_AAD | version: u32 LE | payload]`.
+/// Wraps `payload` as `[MAGIC | version: u32 LE | payload]`.
 ///
 /// The header stays outside encryption on purpose: the store can route
-/// decoding (and future migration tooling can inspect versions) without
-/// the data key. Unlike the legacy header, it is also part of the AAD, so
-/// modifying it invalidates the authentication tag.
+/// decoding without the data key. It is also part of the AAD, so modifying
+/// it invalidates the authentication tag.
 fn encode_versioned(version: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
-    out.extend_from_slice(&RECORD_MAGIC_AAD);
+    out.extend_from_slice(&RECORD_MAGIC);
     out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(payload);
     out
 }
 
-/// Splits an envelope header from a stored record.
+/// Splits the mandatory envelope header from a stored record.
 ///
-/// Records written before the AAD envelope carry `AVE\x00` or no header at
-/// all; both are reported as envelope 1 with domain version 1 when no header
-/// exists. Records written by this version carry `AVE\x01` (envelope 2).
-fn decode_versioned(data: &[u8]) -> DecodedRecord<'_> {
-    if data.len() >= 8 && data[..4] == RECORD_MAGIC {
-        let mut version = [0u8; 4];
-        version.copy_from_slice(&data[4..8]);
-        DecodedRecord {
-            envelope: 1,
-            version: u32::from_le_bytes(version),
-            payload: &data[8..],
-        }
-    } else if data.len() >= 8 && data[..4] == RECORD_MAGIC_AAD {
-        let mut version = [0u8; 4];
-        version.copy_from_slice(&data[4..8]);
-        DecodedRecord {
-            envelope: 2,
-            version: u32::from_le_bytes(version),
-            payload: &data[8..],
-        }
-    } else {
-        DecodedRecord {
-            envelope: 1,
-            version: 1,
-            payload: data,
-        }
+/// Only records with the current `AVE\x01` header are accepted. Anything
+/// else is rejected instead of being decoded as an unversioned payload.
+fn decode_versioned(data: &[u8]) -> Result<DecodedRecord<'_>, &'static str> {
+    if data.len() < 8 || data[..4] != RECORD_MAGIC {
+        return Err("unsupported record envelope");
     }
+    let mut version = [0u8; 4];
+    version.copy_from_slice(&data[4..8]);
+    Ok(DecodedRecord {
+        version: u32::from_le_bytes(version),
+        payload: &data[8..],
+    })
 }
 
 /// Canonical, unambiguous AAD for one record.
@@ -317,7 +301,7 @@ where
 
     /// Version of the serialized `Event` format written by this actor.
     ///
-    /// Bump it when the event shape changes and migrate old records in
+    /// Bump it when the event shape changes and convert older versions in
     /// [`upcast_event`](PersistentActor::upcast_event). Stored records
     /// carry their version, so history survives the upgrade.
     const EVENT_VERSION: u32 = 1;
@@ -326,20 +310,7 @@ where
     /// [`EVENT_VERSION`](PersistentActor::EVENT_VERSION).
     const STATE_VERSION: u32 = 1;
 
-    /// Whether records written by the pre-AAD envelope remain readable.
-    ///
-    /// New records always use the AAD envelope (envelope version 2). This
-    /// switch only controls *reading* legacy records:
-    ///
-    /// - `true` (default): dual-read for a controlled migration window.
-    /// - `false`: require the AAD envelope. A legacy encrypted record fails
-    ///   authentication/decoding instead of being accepted silently. Set it
-    ///   to `false` once the data has been migrated.
-    fn allow_legacy_envelopes() -> bool {
-        true
-    }
-
-    /// Migrates a stored event payload from `version` to the current shape.
+    /// Converts a stored event payload from `version` to the current shape.
     ///
     /// The default decodes when `version` matches
     /// [`EVENT_VERSION`](PersistentActor::EVENT_VERSION) and fails otherwise.
@@ -356,7 +327,7 @@ where
                 component: "persistent event".to_owned(),
                 reason: format!(
                     "unsupported event version {version} (current {}); \
-                     implement upcast_event to migrate it",
+                     implement upcast_event to convert it",
                     Self::EVENT_VERSION
                 ),
             });
@@ -367,7 +338,7 @@ where
         })
     }
 
-    /// Migrates a stored snapshot payload from `version` to the current
+    /// Converts a stored snapshot payload from `version` to the current
     /// shape, keeping its event counter. See
     /// [`upcast_event`](PersistentActor::upcast_event).
     fn upcast_state(
@@ -382,7 +353,7 @@ where
                 component: "persistent state".to_owned(),
                 reason: format!(
                     "unsupported state version {version} (current {}); \
-                     implement upcast_state to migrate it",
+                     implement upcast_state to convert it",
                     Self::STATE_VERSION
                 ),
             });
@@ -417,15 +388,14 @@ where
         base
     }
 
-    /// State used as the recovery baseline when a legacy log has events but
+    /// State used as the recovery baseline when an event log has events but
     /// no snapshot.
     ///
     /// New stores persist an immutable baseline snapshot at creation, so
-    /// this hook is only needed for data written before that guarantee.
-    /// Returning `None` is the safe default: recovery refuses to replay a
-    /// legacy log onto the live state, which could duplicate non-idempotent
-    /// effects after a restart. Override it with a state that represents
-    /// the actor before event 0.
+    /// this hook is only needed for logs that lack one. Returning `None` is
+    /// the safe default: recovery refuses to replay onto the live state,
+    /// which could duplicate non-idempotent effects after a restart.
+    /// Override it with a state that represents the actor before event 0.
     fn recovery_baseline(&self) -> Option<Arc<Self::State>> {
         None
     }
@@ -517,7 +487,7 @@ where
         name: &str,
         prefix: Option<&str>,
         ctx: &mut ActorContext<Self>,
-        manager: impl DbManager<C, S>,
+        manager: impl DbManager<C, S> + 'static,
         key_box: Option<EncryptedKey>,
     ) -> Result<(), ActorError> {
         if let Some(snapshot_every) = Self::snapshot_every()
@@ -564,26 +534,30 @@ where
                 .get_helper::<Arc<crate::metrics::StoreMetrics>>(
                     crate::metrics::STORE_METRICS_HELPER,
                 );
-            Store::<Self>::new_with_baseline(
+            Store::<Self>::start_with_baseline(
                 name,
                 prefix,
                 manager,
                 key_box,
                 self.state(),
                 self.recovery_baseline(),
+                ctx.spawned_tasks(),
                 metrics,
                 Arc::from(ctx.path().to_string()),
             )
+            .await
         };
         #[cfg(not(feature = "prometheus"))]
-        let store = Store::<Self>::new_with_baseline(
+        let store = Store::<Self>::start_with_baseline(
             name,
             prefix,
             manager,
             key_box,
             self.state(),
             self.recovery_baseline(),
-        );
+            ctx.spawned_tasks(),
+        )
+        .await;
 
         let store = store.map_err(|e| match e {
             Error::InvalidConfiguration { component, reason } => {
@@ -606,9 +580,11 @@ where
 // Store
 // ---------------------------------------------------------------------------
 
-/// Internal child actor that manages event and snapshot persistence for a
-/// [`PersistentActor`].
-pub struct Store<A>
+/// Synchronous persistence engine with exclusive ownership of backend handles.
+///
+/// A [`StoreWorker`] moves this value into its single blocking drain. No actor
+/// or async task accesses these fields while the drain owns the engine.
+pub(crate) struct StoreEngine<A>
 where
     A: PersistentActor,
     A::Event: BorshSerialize + BorshDeserialize,
@@ -627,7 +603,7 @@ where
     key_box: Option<EncryptedKey>,
     /// Initial state to use when recovering without a snapshot.
     initial_state: Arc<A::State>,
-    /// Explicit baseline for legacy logs that have events but no snapshot.
+    /// Explicit baseline for logs that have events but no snapshot.
     recovery_baseline: Option<Arc<A::State>>,
     /// Set when a compensation/restore failed and the store must not accept
     /// further mutations.
@@ -662,13 +638,6 @@ where
     /// Pre-created per-operation metric handles (hot path without lookups).
     #[cfg(feature = "prometheus")]
     metrics_cache: Option<crate::metrics::StoreMetricsCache>,
-}
-
-impl<A> ave_actors_actor::NotPersistentActor for Store<A>
-where
-    A: PersistentActor,
-    A::Event: BorshSerialize + BorshDeserialize,
-{
 }
 
 /// Metadata persisted alongside snapshots to resume event replay correctly.
@@ -809,27 +778,6 @@ fn encode_prefix_segment(segment: &str) -> String {
     out
 }
 
-/// Derives the legacy (ambiguous) store prefix from an actor path.
-///
-/// Kept for explicit migration tooling only. New stores must not silently
-/// fall back to this format: a path such as `/user/a__b/c` and
-/// `/user/a/b/c` map to the same legacy prefix, so adopting legacy data
-/// without an operator-provided owner can read another actor's records.
-pub fn legacy_store_prefix(path: &ActorPath) -> String {
-    let trimmed = path.to_string();
-    let trimmed = trimmed.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return "root".to_owned();
-    }
-    let mut prefix = trimmed.replace('/', "__");
-    if prefix.len() > MAX_DERIVED_PREFIX_LEN {
-        let hash = fnv1a64(trimmed.as_bytes());
-        prefix.truncate(MAX_DERIVED_PREFIX_LEN - 17);
-        prefix.push_str(&format!("_{hash:016x}"));
-    }
-    prefix
-}
-
 /// Derives the default store prefix from an actor's full path.
 ///
 /// Used when [`PersistentActor::start_store`] is called with
@@ -838,21 +786,11 @@ pub fn legacy_store_prefix(path: &ActorPath) -> String {
 /// get distinct prefixes (`user__a__counter` vs `user__b__counter`) and
 /// never share backend tables.
 ///
-/// # Compatibility
-///
-/// Paths whose segments contain no `_` keep the historical encoding, so
-/// existing stores continue to resolve to the same tables. Paths with `_`
-/// use the injective v2 encoding (`_` is escaped as `_u`), which removes the
-/// old collision (`/user/a__b/c` vs `/user/a/b/c`). The two encodings cannot
-/// collide with each other: a v2 segment containing `_` always encodes it as
-/// `_u`, while legacy segments never contain `_` at all. Data written under
-/// an ambiguous legacy prefix requires an explicit migration; this function
-/// never falls back to it automatically.
-///
-/// Overlong legacy paths keep their historical head slice plus 64-bit
-/// digest. Overlong v2 paths use a 128-bit digest instead, so the mapping is
-/// stable across restarts. Truncated digests cannot be injective in theory;
-/// the wider digest makes accidental collisions negligible.
+/// Segments are encoded injectively: `_` is escaped as `_u`, so
+/// `/user/a__b/c` and `/user/a/b/c` cannot collide. Overlong paths keep a
+/// bounded head slice plus a 128-bit digest, so the mapping is stable across
+/// restarts. Truncated digests cannot be injective in theory; the wider
+/// digest makes accidental collisions negligible.
 pub fn default_store_prefix(path: &ActorPath) -> String {
     let trimmed = path.to_string();
     let trimmed = trimmed.trim_start_matches('/');
@@ -860,12 +798,6 @@ pub fn default_store_prefix(path: &ActorPath) -> String {
         return "root".to_owned();
     }
     let segments: Vec<&str> = trimmed.split('/').collect();
-    // Without underscores the historical mapping is already injective and
-    // must be kept verbatim, including its overlong-path truncation, so
-    // existing stores are not orphaned.
-    if !segments.iter().any(|segment| segment.contains('_')) {
-        return legacy_store_prefix(path);
-    }
     let encoded = segments
         .iter()
         .map(|segment| encode_prefix_segment(segment))
@@ -884,17 +816,6 @@ pub fn default_store_prefix(path: &ActorPath) -> String {
     }
 }
 
-fn fnv1a64(data: &[u8]) -> u64 {
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
-    let mut hash = OFFSET;
-    for byte in data {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash
-}
-
 /// Deterministic 128-bit digest (two independently seeded FNV-1a passes).
 fn fnv1a128_hex(data: &[u8]) -> String {
     const PRIME: u64 = 0x100000001b3;
@@ -909,7 +830,7 @@ fn fnv1a128_hex(data: &[u8]) -> String {
     format!("{first:016x}{second:016x}")
 }
 
-impl<A> Store<A>
+impl<A> StoreEngine<A>
 where
     A: PersistentActor,
     A::Event: BorshSerialize + BorshDeserialize,
@@ -917,8 +838,10 @@ where
     /// Creates and initializes the store, opening the three backend stores
     /// (events, state, metadata).
     ///
-    /// Compatibility constructor: legacy logs need
-    /// [`Store::new_with_baseline`] to supply an explicit recovery baseline.
+    /// Low-level synchronous single-writer constructor. Concurrent stores
+    /// must use [`Store::new_with_baseline`], which requires an atomic batch
+    /// writer and atomic compare-and-swap for fencing. That constructor also
+    /// accepts an explicit baseline for a log with events but no snapshot.
     #[allow(clippy::too_many_arguments)]
     pub fn new<C, S>(
         name: &str,
@@ -935,13 +858,15 @@ where
         C: Collection + 'static,
         S: State + 'static,
     {
-        Self::new_with_baseline(
+        Self::new_inner(
             name,
             prefix,
             manager,
             key_box,
             initial_state,
             None,
+            true,
+            false,
             #[cfg(feature = "prometheus")]
             metrics,
             #[cfg(feature = "prometheus")]
@@ -950,7 +875,14 @@ where
     }
 
     /// Creates and initializes the store with an explicit recovery baseline
-    /// for legacy logs that have events but no snapshot.
+    /// for logs that have events but no snapshot.
+    ///
+    /// This is the concurrent-store constructor: it requires
+    /// [`DbManager::batch_writer`] to return an atomic writer and the fence
+    /// state to provide atomic compare-and-swap. A missing batch writer is
+    /// rejected with [`Error::InvalidConfiguration`] before any write; a
+    /// `State` without atomic compare-and-swap fails fence adoption at
+    /// startup.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_baseline<C, S>(
         name: &str,
@@ -976,6 +908,7 @@ where
             initial_state,
             recovery_baseline,
             true,
+            true,
             #[cfg(feature = "prometheus")]
             metrics,
             #[cfg(feature = "prometheus")]
@@ -992,6 +925,7 @@ where
         initial_state: Arc<A::State>,
         recovery_baseline: Option<Arc<A::State>>,
         write_baseline: bool,
+        require_atomic: bool,
         #[cfg(feature = "prometheus")] metrics: Option<
             Arc<crate::metrics::StoreMetrics>,
         >,
@@ -1004,6 +938,16 @@ where
         validate_store_name(name)?;
         validate_store_prefix(prefix)?;
 
+        let batch = manager.batch_writer();
+        if require_atomic && batch.is_none() {
+            return Err(Error::InvalidConfiguration {
+                component: "Store fencing".to_owned(),
+                reason: "the backend does not provide an atomic batch writer; \
+                         concurrent fencing requires it"
+                    .to_owned(),
+            });
+        }
+
         let batch_events = format!("{}_events", name);
         let batch_states = format!("{}_states", name);
         let batch_metadata = format!("{}_metadata", name);
@@ -1012,7 +956,6 @@ where
         let states = manager.create_state(&batch_states, prefix)?;
         let metadata = manager.create_state(&batch_metadata, prefix)?;
         let fence = manager.create_state(&fence_name, prefix)?;
-        let batch = manager.batch_writer();
 
         // Fencing: this instance owns the prefix from now on. Any older
         // live Store on the same handles fails its next fenced write
@@ -1022,7 +965,7 @@ where
         // fails, startup fails rather than running without isolation.
         let fence_id = fresh_generation();
         let mut fence = fence;
-        Self::adopt_fence(&mut fence, fence_id)?;
+        Self::adopt_fence(&mut fence, fence_id, require_atomic)?;
 
         let mut store = Self {
             event_counter: 0,
@@ -1070,8 +1013,6 @@ where
             .unwrap_or(0);
 
         let existing_snapshot = store.get_state()?;
-        let snapshot_counter =
-            existing_snapshot.as_ref().map(|s| s.counter).unwrap_or(0);
 
         if let Some(metadata) = store.get_metadata()? {
             // The high-water mark is authoritative. A last key below it means
@@ -1106,12 +1047,15 @@ where
             store.event_counter =
                 last_event_counter.max(metadata.next_event_index);
             store.state_counter = metadata.state_counter;
+        } else if last_event_counter == 0 && existing_snapshot.is_none() {
+            // Fresh store: no events and no baseline yet.
+            store.event_counter = 0;
+            store.state_counter = 0;
         } else {
-            // Legacy stores had no high-water mark; a fully deleted suffix is
-            // indistinguishable from a shorter log. Keep the old behaviour
-            // for them and document the limitation.
-            store.event_counter = last_event_counter.max(snapshot_counter);
-            store.state_counter = snapshot_counter;
+            return Err(store_error(
+                StoreOperation::Recover,
+                "store metadata is missing for an existing log",
+            ));
         }
 
         // Metadata claiming snapshot coverage without a snapshot is
@@ -1130,8 +1074,8 @@ where
 
         // New stores persist an immutable coverage-0 baseline. Recovery then
         // never replays events onto the live state, which would duplicate
-        // non-idempotent effects after a restart. Legacy logs with events but
-        // no snapshot require an explicit baseline from the actor.
+        // non-idempotent effects after a restart. Logs with events but no
+        // snapshot require an explicit baseline from the actor.
         if write_baseline && existing_snapshot.is_none() {
             let baseline = if last_event_counter == 0 {
                 Some(Arc::clone(&store.initial_state))
@@ -1192,6 +1136,7 @@ where
                 initial_state,
                 None,
                 false,
+                false,
                 None,
                 Arc::from("/test"),
             )
@@ -1205,6 +1150,7 @@ where
                 key_box,
                 initial_state,
                 None,
+                false,
                 false,
             )
         }
@@ -1225,34 +1171,38 @@ where
     {
         #[cfg(feature = "prometheus")]
         {
-            Self::new_with_baseline(
+            Self::new_inner(
                 name,
                 prefix,
                 manager,
                 key_box,
                 initial_state,
                 recovery_baseline,
+                true,
+                false,
                 None,
                 Arc::from("/test"),
             )
         }
         #[cfg(not(feature = "prometheus"))]
         {
-            Self::new_with_baseline(
+            Self::new_inner(
                 name,
                 prefix,
                 manager,
                 key_box,
                 initial_state,
                 recovery_baseline,
+                true,
+                false,
             )
         }
     }
 
-    /// Test-only constructor for a legacy log: no baseline is written, and
-    /// recovery must replay events from the supplied baseline.
+    /// Test-only constructor without an initial baseline: recovery must
+    /// replay events from the supplied baseline.
     #[cfg(test)]
-    pub fn test_new_legacy<C, S>(
+    pub fn test_new_without_baseline<C, S>(
         name: &str,
         prefix: &str,
         manager: impl DbManager<C, S>,
@@ -1274,6 +1224,7 @@ where
                 initial_state,
                 recovery_baseline,
                 false,
+                false,
                 None,
                 Arc::from("/test"),
             )
@@ -1287,6 +1238,7 @@ where
                 key_box,
                 initial_state,
                 recovery_baseline,
+                false,
                 false,
             )
         }
@@ -1333,7 +1285,9 @@ where
             Err(err) => return Err(err),
         };
 
-        let record = decode_versioned(&data);
+        let record = decode_versioned(&data).map_err(|reason| {
+            store_error(StoreOperation::DecodeMetadata, reason)
+        })?;
         if !record_size_ok(record.payload.len()) {
             return Err(store_error(
                 StoreOperation::DecodeMetadata,
@@ -1356,7 +1310,6 @@ where
             RecordKind::Metadata,
             record.version,
             0,
-            record.envelope,
         )?;
 
         match borsh::from_slice::<StoreMetadata>(&bytes) {
@@ -1374,7 +1327,11 @@ where
     /// Overwrites the fencing generation with `id`, adopting ownership of
     /// the prefix. A missing fence (fresh or pre-fencing database) is
     /// created; any other backend error fails startup loudly.
-    fn adopt_fence(fence: &mut impl State, id: u64) -> Result<(), Error> {
+    fn adopt_fence(
+        fence: &mut impl State,
+        id: u64,
+        require_atomic: bool,
+    ) -> Result<(), Error> {
         let current = match fence.get() {
             Ok(bytes) => Some(bytes),
             Err(Error::EntryNotFound { .. }) => None,
@@ -1382,6 +1339,11 @@ where
         };
         let bytes = borsh::to_vec(&id)
             .map_err(|e| store_error(StoreOperation::StoreInit, e))?;
+        if !require_atomic {
+            // Low-level synchronous constructor: single-writer opt-in.
+            fence.put(&bytes)?;
+            return Ok(());
+        }
         if !fence.compare_and_swap(current.as_deref(), &bytes)? {
             return Err(store_error(
                 StoreOperation::StoreInit,
@@ -1756,18 +1718,20 @@ where
             .transpose()
     }
 
-    /// Splits the version header, decrypts (if configured), and migrates
+    /// Splits the version header, decrypts (if configured), and converts
     /// one stored event to the current shape.
     ///
     /// The `[MAGIC | version]` header is stored outside the ciphertext so
-    /// decoding routes without the data key; the envelope version decides
-    /// whether the AAD (including the sequence) is authenticated.
+    /// decoding routes without the data key; the AAD binds the header
+    /// version and the event sequence to the ciphertext.
     fn decode_event(
         &self,
         data: Vec<u8>,
         sequence: u64,
     ) -> Result<A::Event, Error> {
-        let record = decode_versioned(&data);
+        let record = decode_versioned(&data).map_err(|reason| {
+            store_error(StoreOperation::DecodeEvent, reason)
+        })?;
         if !record_size_ok(record.payload.len()) {
             return Err(store_error(
                 StoreOperation::DecodeEvent,
@@ -1783,7 +1747,6 @@ where
             RecordKind::Event,
             record.version,
             sequence,
-            record.envelope,
         )?;
         A::upcast_event(record.version, &payload).map_err(|source| {
             error!(version = record.version, "Can't decode event");
@@ -1795,10 +1758,12 @@ where
         })
     }
 
-    /// Splits the version header, decrypts, and migrates one stored
+    /// Splits the version header, decrypts, and converts one stored
     /// snapshot (plus its event counter) to the current shape.
     fn decode_snapshot(&self, data: Vec<u8>) -> Result<(A::State, u64), Error> {
-        let record = decode_versioned(&data);
+        let record = decode_versioned(&data).map_err(|reason| {
+            store_error(StoreOperation::DecodeState, reason)
+        })?;
         if !record_size_ok(record.payload.len()) {
             return Err(store_error(
                 StoreOperation::DecodeState,
@@ -1809,25 +1774,20 @@ where
                 ),
             ));
         }
-        let (counter, payload) = if record.envelope >= 2 {
-            if record.payload.len() < 8 {
-                return Err(store_error(
-                    StoreOperation::DecodeState,
-                    "AAD snapshot is missing its coverage counter",
-                ));
-            }
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&record.payload[..8]);
-            (u64::from_le_bytes(raw), record.payload[8..].to_vec())
-        } else {
-            (0, record.payload.to_vec())
-        };
+        if record.payload.len() < 8 {
+            return Err(store_error(
+                StoreOperation::DecodeState,
+                "snapshot is missing its coverage counter",
+            ));
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&record.payload[..8]);
+        let counter = u64::from_le_bytes(raw);
         let payload = self.maybe_decrypt(
-            payload,
+            record.payload[8..].to_vec(),
             RecordKind::Snapshot,
             record.version,
             counter,
-            record.envelope,
         )?;
         let (state, embedded_counter) =
             A::upcast_state(record.version, &payload).map_err(|source| {
@@ -1841,7 +1801,7 @@ where
                     source,
                 )
             })?;
-        if record.envelope >= 2 && embedded_counter != counter {
+        if embedded_counter != counter {
             return Err(store_error(
                 StoreOperation::DecodeState,
                 format!(
@@ -2287,12 +2247,12 @@ where
         let mut state = self.recovery_baseline.clone().ok_or_else(|| {
             store_error(
                 StoreOperation::Recover,
-                "legacy log has events but no snapshot or baseline; \
+                "event log has events but no snapshot or baseline; \
                  persist a snapshot or override recovery_baseline()",
             )
         })?;
 
-        debug!("Replaying events from scratch");
+        debug!("Replaying events from the beginning");
         state = self.apply_events(
             0,
             self.event_counter - 1,
@@ -2579,33 +2539,172 @@ where
         kind: RecordKind,
         version: u32,
         sequence: u64,
-        envelope: u32,
     ) -> Result<Vec<u8>, Error> {
         let Some(key_box) = &self.key_box else {
             return Ok(data);
         };
-        if envelope >= 2 {
-            let aad = record_aad(
-                &self.store_name,
-                &self.batch_prefix,
-                kind,
-                version,
-                sequence,
-            );
-            self.decrypt(key_box, &data, Some(&aad))
-        } else if A::allow_legacy_envelopes() {
-            self.decrypt(key_box, &data, None)
-        } else {
-            error!(
-                kind = ?kind,
-                "Legacy envelope rejected: allow_legacy_envelopes() is false"
-            );
-            Err(store_error(
-                StoreOperation::DecryptData,
-                "legacy envelope is not accepted by this actor \
-                 (allow_legacy_envelopes() returned false)",
-            ))
+        let aad = record_aad(
+            &self.store_name,
+            &self.batch_prefix,
+            kind,
+            version,
+            sequence,
+        );
+        self.decrypt(key_box, &data, Some(&aad))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store actor
+// ---------------------------------------------------------------------------
+
+/// Internal child actor that serializes persistence through a blocking worker.
+pub struct Store<A>
+where
+    A: PersistentActor,
+    A::Event: BorshSerialize + BorshDeserialize,
+{
+    worker: Arc<StoreWorker<A>>,
+}
+
+impl<A> ave_actors_actor::NotPersistentActor for Store<A>
+where
+    A: PersistentActor,
+    A::Event: BorshSerialize + BorshDeserialize,
+{
+}
+
+impl<A> Store<A>
+where
+    A: PersistentActor,
+    A::Event: BorshSerialize + BorshDeserialize,
+{
+    fn from_engine(engine: StoreEngine<A>) -> Self {
+        Self {
+            worker: StoreWorker::from_engine(engine),
         }
+    }
+
+    /// Low-level synchronous single-writer constructor.
+    ///
+    /// Actor commands are still offloaded. [`PersistentActor::start_store`]
+    /// uses the asynchronous constructor below so backend initialization never
+    /// stalls an async runtime worker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new<C, S>(
+        name: &str,
+        prefix: &str,
+        manager: impl DbManager<C, S>,
+        key_box: Option<EncryptedKey>,
+        initial_state: Arc<A::State>,
+        #[cfg(feature = "prometheus")] metrics: Option<
+            Arc<crate::metrics::StoreMetrics>,
+        >,
+        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+    ) -> Result<Self, Error>
+    where
+        C: Collection + 'static,
+        S: State + 'static,
+    {
+        StoreEngine::new(
+            name,
+            prefix,
+            manager,
+            key_box,
+            initial_state,
+            #[cfg(feature = "prometheus")]
+            metrics,
+            #[cfg(feature = "prometheus")]
+            actor_path,
+        )
+        .map(Self::from_engine)
+    }
+
+    /// Synchronous concurrent-store constructor with an explicit baseline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_baseline<C, S>(
+        name: &str,
+        prefix: &str,
+        manager: impl DbManager<C, S>,
+        key_box: Option<EncryptedKey>,
+        initial_state: Arc<A::State>,
+        recovery_baseline: Option<Arc<A::State>>,
+        #[cfg(feature = "prometheus")] metrics: Option<
+            Arc<crate::metrics::StoreMetrics>,
+        >,
+        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+    ) -> Result<Self, Error>
+    where
+        C: Collection + 'static,
+        S: State + 'static,
+    {
+        StoreEngine::new_with_baseline(
+            name,
+            prefix,
+            manager,
+            key_box,
+            initial_state,
+            recovery_baseline,
+            #[cfg(feature = "prometheus")]
+            metrics,
+            #[cfg(feature = "prometheus")]
+            actor_path,
+        )
+        .map(Self::from_engine)
+    }
+
+    /// Initializes the complete engine on a blocking thread and awaits it.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_baseline<C, S>(
+        name: &str,
+        prefix: &str,
+        manager: impl DbManager<C, S> + 'static,
+        key_box: Option<EncryptedKey>,
+        initial_state: Arc<A::State>,
+        recovery_baseline: Option<Arc<A::State>>,
+        spawner: Arc<ave_actors_actor::SpawnedTasks>,
+        #[cfg(feature = "prometheus")] metrics: Option<
+            Arc<crate::metrics::StoreMetrics>,
+        >,
+        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+    ) -> Result<Self, Error>
+    where
+        C: Collection + 'static,
+        S: State + 'static,
+    {
+        let name = name.to_owned();
+        let prefix = prefix.to_owned();
+        let worker = StoreWorker::start(spawner, move || {
+            StoreEngine::new_with_baseline(
+                &name,
+                &prefix,
+                manager,
+                key_box,
+                initial_state,
+                recovery_baseline,
+                #[cfg(feature = "prometheus")]
+                metrics,
+                #[cfg(feature = "prometheus")]
+                actor_path,
+            )
+        })
+        .await?;
+        Ok(Self { worker })
+    }
+
+    #[cfg(test)]
+    fn test_from_engine(engine: StoreEngine<A>) -> Self {
+        Self::from_engine(engine)
+    }
+}
+
+impl<A> Drop for Store<A>
+where
+    A: PersistentActor,
+    A::Event: BorshSerialize + BorshDeserialize,
+{
+    fn drop(&mut self) {
+        self.worker.initiate_close();
     }
 }
 
@@ -2736,26 +2835,38 @@ where
         info_span!("Store", id = %id)
     }
 
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), ActorError> {
+        self.worker.set_spawner(ctx.spawned_tasks());
+        Ok(())
+    }
+
     async fn pre_stop(
         &mut self,
         _ctx: &mut ActorContext<Self>,
     ) -> Result<(), ActorError> {
-        self.snapshot_if_needed()
-            .map_err(|e| actor_store_error_from(StoreOperation::Snapshot, &e))
+        let snapshot = self.worker.snapshot_if_needed().await.map(|_| ());
+        // Shutdown is mandatory even when the final snapshot fails: all
+        // accepted I/O must drain and backend handles must be released.
+        let shutdown = self.worker.shutdown().await;
+        match (snapshot, shutdown) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 }
 
-#[async_trait]
-impl<A> Handler<Self> for Store<A>
+impl<A> StoreEngine<A>
 where
     A: PersistentActor,
     A::Event: BorshSerialize + BorshDeserialize,
 {
-    async fn handle_message(
+    fn execute(
         &mut self,
-        _sender: ActorPath,
         msg: StoreCommand<A>,
-        _ctx: &mut ActorContext<Self>,
     ) -> Result<StoreResponse<A>, ActorError> {
         match msg {
             StoreCommand::Persist {
@@ -2910,6 +3021,22 @@ where
     }
 }
 
+#[async_trait]
+impl<A> Handler<Self> for Store<A>
+where
+    A: PersistentActor,
+    A::Event: BorshSerialize + BorshDeserialize,
+{
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: StoreCommand<A>,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<StoreResponse<A>, ActorError> {
+        self.worker.submit(msg).await
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2951,12 +3078,12 @@ mod tests {
         BorshDeserialize,
         Default,
     )]
-    struct CounterState {
-        value: i32,
+    pub(crate) struct CounterState {
+        pub(crate) value: i32,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    enum CounterMessage {
+    pub(crate) enum CounterMessage {
         Add(i32),
         Get,
     }
@@ -2966,12 +3093,12 @@ mod tests {
     #[derive(
         Debug, Clone, Serialize, Deserialize, BorshSerialize, BorshDeserialize,
     )]
-    struct CounterEvent(i32);
+    pub(crate) struct CounterEvent(pub(crate) i32);
 
     impl Event for CounterEvent {}
 
     #[derive(Debug, Clone, PartialEq)]
-    enum CounterResponse {
+    pub(crate) enum CounterResponse {
         Value(i32),
         None,
     }
@@ -2979,7 +3106,7 @@ mod tests {
     impl Response for CounterResponse {}
 
     #[derive(Debug)]
-    struct CounterActor {
+    pub(crate) struct CounterActor {
         state: Arc<CounterState>,
     }
 
@@ -3214,7 +3341,7 @@ mod tests {
     #[test]
     fn test_cow_store_events_range() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -3234,7 +3361,7 @@ mod tests {
     #[test]
     fn test_cow_store_recovery_unit() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -3264,7 +3391,7 @@ mod tests {
         });
 
         let initial = Arc::new(CounterState { value: 0 });
-        let store = Store::<CounterActor>::test_new(
+        let store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -3273,7 +3400,10 @@ mod tests {
         )
         .unwrap();
 
-        let store_ref = system.create_root_actor("store", store).await.unwrap();
+        let store_ref = system
+            .create_root_actor("store", Store::test_from_engine(store))
+            .await
+            .unwrap();
 
         store_ref
             .tell(StoreCommand::Persist {
@@ -3334,7 +3464,7 @@ mod tests {
         });
 
         let initial = Arc::new(CounterState { value: 0 });
-        let store = Store::<CounterActor>::test_new(
+        let store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -3342,7 +3472,10 @@ mod tests {
             initial,
         )
         .unwrap();
-        let store_ref = system.create_root_actor("store", store).await.unwrap();
+        let store_ref = system
+            .create_root_actor("store", Store::test_from_engine(store))
+            .await
+            .unwrap();
 
         let result = store_ref
             .ask(StoreCommand::Persist {
@@ -3370,7 +3503,7 @@ mod tests {
 
         // Events work but every snapshot write fails.
         let initial = Arc::new(CounterState { value: 0 });
-        let store = Store::<CounterActor>::test_new(
+        let store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             FailingStateManager,
@@ -3378,7 +3511,10 @@ mod tests {
             initial,
         )
         .unwrap();
-        let store_ref = system.create_root_actor("store", store).await.unwrap();
+        let store_ref = system
+            .create_root_actor("store", Store::test_from_engine(store))
+            .await
+            .unwrap();
 
         let result = store_ref
             .ask(StoreCommand::Persist {
@@ -3418,7 +3554,7 @@ mod tests {
         // Snapshot bytes succeed but metadata writes fail: exercises both
         // the snapshot-bytes restore and the event rollback.
         let initial = Arc::new(CounterState { value: 0 });
-        let store = Store::<CounterActor>::test_new(
+        let store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             MetadataFailManager::default(),
@@ -3426,7 +3562,10 @@ mod tests {
             initial,
         )
         .unwrap();
-        let store_ref = system.create_root_actor("store", store).await.unwrap();
+        let store_ref = system
+            .create_root_actor("store", Store::test_from_engine(store))
+            .await
+            .unwrap();
 
         let result = store_ref
             .ask(StoreCommand::Persist {
@@ -3502,7 +3641,7 @@ mod tests {
     fn test_second_store_fences_first() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let mut first = Store::<CounterActor>::test_new(
+        let mut first = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             manager.clone(),
@@ -3511,7 +3650,7 @@ mod tests {
         )
         .unwrap();
         // Same handles, second adoption: ownership moves to `second`.
-        let mut second = Store::<CounterActor>::test_new(
+        let mut second = StoreEngine::<CounterActor>::test_new(
             "store", "test", manager, None, initial,
         )
         .unwrap();
@@ -3610,7 +3749,7 @@ mod tests {
     #[test]
     fn test_persist_preserves_backend_error_code() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             CodedFailManager::default(),
@@ -3639,7 +3778,7 @@ mod tests {
 
         let manager = FailingBatchManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let store = Store::<CounterActor>::test_new(
+        let store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             manager.clone(),
@@ -3647,7 +3786,10 @@ mod tests {
             initial,
         )
         .unwrap();
-        let store_ref = system.create_root_actor("store", store).await.unwrap();
+        let store_ref = system
+            .create_root_actor("store", Store::test_from_engine(store))
+            .await
+            .unwrap();
 
         let result = store_ref
             .ask(StoreCommand::Persist {
@@ -3865,7 +4007,7 @@ mod tests {
     #[test]
     fn test_snapshot_metadata_failure_rolls_back_state_counter() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             MetadataFailManager::default(),
@@ -3881,12 +4023,42 @@ mod tests {
     }
 
     #[test]
+    fn test_concurrent_store_requires_batch_writer() {
+        let initial = Arc::new(CounterState { value: 0 });
+        #[cfg(feature = "prometheus")]
+        let result = Store::<CounterActor>::new_with_baseline(
+            "store",
+            "test",
+            MetadataFailManager::default(),
+            None,
+            initial,
+            None,
+            None,
+            Arc::from("/test"),
+        );
+        #[cfg(not(feature = "prometheus"))]
+        let result = Store::<CounterActor>::new_with_baseline(
+            "store",
+            "test",
+            MetadataFailManager::default(),
+            None,
+            initial,
+            None,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::InvalidConfiguration { component, .. })
+                if component == "Store fencing"
+        ));
+    }
+
+    #[test]
     fn test_metadata_read_failure_aborts_before_writing() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let fail_reads = Arc::new(AtomicBool::new(false));
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new_with_baseline(
+        let mut store = StoreEngine::<CounterActor>::test_new_with_baseline(
             "store",
             "test",
             MetadataFailManager {
@@ -3913,10 +4085,65 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_events_without_snapshot_replay_from_baseline() {
+    fn test_legacy_log_is_not_recovered_as_an_empty_store() {
+        let manager = MemoryManager::default();
+        let mut events = manager
+            .create_collection("store_events", "legacy")
+            .expect("legacy event collection");
+        Collection::put(&mut events, "0", b"AVE\x00\x01\x00\x00\x00legacy")
+            .expect("legacy event fixture");
+
+        let result = StoreEngine::<CounterActor>::test_new_with_baseline(
+            "store",
+            "legacy",
+            manager,
+            None,
+            Arc::new(CounterState::default()),
+            None,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(Error::Store {
+                    operation: StoreOperation::Recover,
+                    ..
+                })
+            ),
+            "a legacy log must fail loudly instead of looking empty"
+        );
+    }
+
+    #[test]
+    fn test_legacy_metadata_is_rejected_during_startup() {
+        let manager = MemoryManager::default();
+        let mut metadata = manager
+            .create_state("store_metadata", "legacy_metadata")
+            .expect("legacy metadata state");
+        State::put(&mut metadata, b"raw legacy metadata")
+            .expect("legacy metadata fixture");
+
+        let result = StoreEngine::<CounterActor>::test_new_with_baseline(
+            "store",
+            "legacy_metadata",
+            manager,
+            None,
+            Arc::new(CounterState::default()),
+            None,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Store {
+                operation: StoreOperation::DecodeMetadata,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_events_without_snapshot_replay_from_baseline() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new_legacy(
+        let mut store = StoreEngine::<CounterActor>::test_new_without_baseline(
             "store",
             "test",
             manager.clone(),
@@ -3928,15 +4155,16 @@ mod tests {
         store.persist(&CounterEvent(7)).unwrap();
         drop(store);
 
-        let mut recovered = Store::<CounterActor>::test_new_legacy(
-            "store",
-            "test",
-            manager,
-            None,
-            initial,
-            Some(Arc::new(CounterState { value: 0 })),
-        )
-        .unwrap();
+        let mut recovered =
+            StoreEngine::<CounterActor>::test_new_without_baseline(
+                "store",
+                "test",
+                manager,
+                None,
+                initial,
+                Some(Arc::new(CounterState { value: 0 })),
+            )
+            .unwrap();
         let state = recovered.recover().unwrap().expect("recovered state");
         assert_eq!(state.value, 7);
     }
@@ -3945,7 +4173,7 @@ mod tests {
     fn test_purged_store_remains_recoverable_before_next_snapshot() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new_with_baseline(
+        let mut store = StoreEngine::<CounterActor>::test_new_with_baseline(
             "store",
             "test",
             manager.clone(),
@@ -3960,10 +4188,11 @@ mod tests {
         store.persist(&CounterEvent(3)).unwrap();
         drop(store);
 
-        let mut recovered = Store::<CounterActor>::test_new_with_baseline(
-            "store", "test", manager, None, initial, None,
-        )
-        .unwrap();
+        let mut recovered =
+            StoreEngine::<CounterActor>::test_new_with_baseline(
+                "store", "test", manager, None, initial, None,
+            )
+            .unwrap();
         let state = recovered.recover().unwrap().expect("recovered state");
         assert_eq!(state.value, 3);
     }
@@ -3998,11 +4227,6 @@ mod tests {
         let first = default_store_prefix(&path);
         let second = default_store_prefix(&path);
         assert_eq!(first, second, "mapping must be stable across calls");
-        assert_eq!(
-            first,
-            legacy_store_prefix(&path),
-            "no-underscore paths must keep the historical mapping"
-        );
         assert!(
             first.len() <= MAX_DERIVED_PREFIX_LEN,
             "derived prefix must be bounded, got {} chars",
@@ -4067,25 +4291,25 @@ mod tests {
     }
 
     #[test]
-    fn test_prefix_formats_do_not_collide_across_legacy_and_v2() {
-        use ave_actors_actor::ActorPath;
-
-        // A v2 path with `_` can never equal a legacy path without `_`:
-        // the v2 segment encodes `_` as `_u`, while legacy segments contain
-        // no `_` at all.
-        let v2 = default_store_prefix(&ActorPath::from("/user/a_b/c"));
-        let legacy = legacy_store_prefix(&ActorPath::from("/user/a/b/c"));
-        assert_ne!(v2, legacy);
-
-        // Paths without `_` keep the historical prefix exactly.
-        let plain = ActorPath::from("/user/a/b/c");
-        assert_eq!(default_store_prefix(&plain), legacy_store_prefix(&plain));
+    fn test_only_current_record_envelope_is_accepted() {
+        assert!(
+            decode_versioned(b"AVE\x02\x01\x00\x00\x00x").is_err(),
+            "records with an unknown envelope must be rejected"
+        );
+        assert!(
+            decode_versioned(b"raw borsh payload").is_err(),
+            "headerless records must be rejected"
+        );
+        assert!(
+            decode_versioned(b"AVE\x01\x01\x00\x00\x00x").is_ok(),
+            "the current envelope must decode"
+        );
     }
 
     #[test]
     fn test_persistence_stores_events() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new(
+        let mut store = StoreEngine::<SnapshotCounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -4109,15 +4333,16 @@ mod tests {
     #[test]
     fn test_persistence_replays_events_on_recovery() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new_with_baseline(
-            "store",
-            "test",
-            MemoryManager::default(),
-            None,
-            initial,
-            None,
-        )
-        .unwrap();
+        let mut store =
+            StoreEngine::<SnapshotCounterActor>::test_new_with_baseline(
+                "store",
+                "test",
+                MemoryManager::default(),
+                None,
+                initial,
+                None,
+            )
+            .unwrap();
 
         store.persist(&CounterEvent(5)).unwrap();
         store.persist(&CounterEvent(3)).unwrap();
@@ -4129,15 +4354,16 @@ mod tests {
     #[test]
     fn test_persistence_replays_many_windows_on_recovery() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new_with_baseline(
-            "store",
-            "test",
-            MemoryManager::default(),
-            None,
-            initial,
-            None,
-        )
-        .unwrap();
+        let mut store =
+            StoreEngine::<SnapshotCounterActor>::test_new_with_baseline(
+                "store",
+                "test",
+                MemoryManager::default(),
+                None,
+                initial,
+                None,
+            )
+            .unwrap();
 
         // 2500 events span multiple replay windows without snapshots.
         let total: u64 = 2500;
@@ -4150,7 +4376,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Event/schema versioning: v2 actors reading v1 (and legacy) records.
+    // Event/schema versioning: v2 actors reading v1 records.
     // ------------------------------------------------------------------
 
     #[derive(
@@ -4262,35 +4488,29 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_actor_replays_v1_and_legacy_events() {
+    fn test_v2_actor_replays_v1_events() {
         let manager = MemoryManager::default();
-        // v1-format record (with header) and legacy record (raw borsh,
-        // treated as v1): both must migrate through `upcast_event`.
+        let initial = Arc::new(CounterState { value: 0 });
+        let mut store = StoreEngine::<V2Actor>::test_new_with_baseline(
+            "store",
+            "test",
+            manager.clone(),
+            None,
+            Arc::clone(&initial),
+            Some(initial),
+        )
+        .unwrap();
+
+        // Both records use the current envelope with domain version 1, so
+        // recovery must convert them through `upcast_event`.
         let mut events =
             manager.create_collection("store_events", "test").unwrap();
-        let v1: Vec<u8> = {
-            let mut out = Vec::new();
-            out.extend_from_slice(b"AVE\x00");
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&borsh::to_vec(&5i32).unwrap());
-            out
-        };
+        let v1 = encode_versioned(1, &borsh::to_vec(&5i32).unwrap());
         Collection::put(&mut events, &format!("{:020}", 0), &v1).unwrap();
         Collection::put(
             &mut events,
             &format!("{:020}", 1),
-            &borsh::to_vec(&3i32).unwrap(),
-        )
-        .unwrap();
-
-        let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<V2Actor>::test_new_with_baseline(
-            "store",
-            "test",
-            manager,
-            None,
-            Arc::clone(&initial),
-            Some(initial),
+            &encode_versioned(1, &borsh::to_vec(&3i32).unwrap()),
         )
         .unwrap();
 
@@ -4316,18 +4536,28 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_state_recovers_legacy_v1_snapshot() {
+    fn test_v2_state_recovers_v1_snapshot() {
         let manager = MemoryManager::default();
         let mut states = manager.create_state("store_states", "test").unwrap();
-        // Legacy (unversioned) v1 snapshot bytes.
+        let counter = 4u64;
+        let mut payload = counter.to_le_bytes().to_vec();
+        payload.extend_from_slice(&borsh::to_vec(&(7i32, counter)).unwrap());
+        let raw = encode_versioned(1, &payload);
+        State::put(&mut states, &raw).unwrap();
+        let mut metadata =
+            manager.create_state("store_metadata", "test").unwrap();
+        let meta = StoreMetadata {
+            next_event_index: counter,
+            state_counter: counter,
+        };
         State::put(
-            &mut states,
-            &borsh::to_vec(&(CounterState { value: 7 }, 4u64)).unwrap(),
+            &mut metadata,
+            &encode_versioned(METADATA_VERSION, &borsh::to_vec(&meta).unwrap()),
         )
         .unwrap();
 
         let initial = Arc::new(V2State::default());
-        let mut store = Store::<V2StateActor>::test_new(
+        let mut store = StoreEngine::<V2StateActor>::test_new(
             "store", "test", manager, None, initial,
         )
         .unwrap();
@@ -4345,30 +4575,30 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_metadata_is_read() {
+    fn test_metadata_is_read() {
         let manager = MemoryManager::default();
         let mut metadata =
             manager.create_state("store_metadata", "test").unwrap();
-        // Legacy (unversioned) metadata bytes.
+        let meta = StoreMetadata {
+            next_event_index: 2,
+            state_counter: 2,
+        };
         State::put(
             &mut metadata,
-            &borsh::to_vec(&StoreMetadata {
-                next_event_index: 2,
-                state_counter: 2,
-            })
-            .unwrap(),
+            &encode_versioned(METADATA_VERSION, &borsh::to_vec(&meta).unwrap()),
         )
         .unwrap();
         // Metadata coverage must have a matching snapshot.
         let mut states = manager.create_state("store_states", "test").unwrap();
-        State::put(
-            &mut states,
-            &borsh::to_vec(&(CounterState { value: 2 }, 2u64)).unwrap(),
-        )
-        .unwrap();
+        let counter = 2u64;
+        let mut payload = counter.to_le_bytes().to_vec();
+        payload.extend_from_slice(
+            &borsh::to_vec(&(CounterState { value: 2 }, counter)).unwrap(),
+        );
+        State::put(&mut states, &encode_versioned(1, &payload)).unwrap();
 
         let initial = Arc::new(CounterState { value: 0 });
-        let store = Store::<CounterActor>::test_new(
+        let store = StoreEngine::<CounterActor>::test_new(
             "store", "test", manager, None, initial,
         )
         .unwrap();
@@ -4490,7 +4720,7 @@ mod tests {
     #[test]
     fn test_persistence_snapshot_captures_pending_events() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new(
+        let mut store = StoreEngine::<SnapshotCounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -4515,7 +4745,7 @@ mod tests {
     #[test]
     fn test_query_events_rejects_oversized_range() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new(
+        let mut store = StoreEngine::<SnapshotCounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -4542,7 +4772,7 @@ mod tests {
     #[test]
     fn test_persistence_pending_events_correct() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new(
+        let mut store = StoreEngine::<SnapshotCounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -4564,7 +4794,7 @@ mod tests {
     #[test]
     fn test_persistence_last_event_present() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new(
+        let mut store = StoreEngine::<SnapshotCounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -4586,7 +4816,7 @@ mod tests {
     #[test]
     fn test_persistence_get_events_range() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new(
+        let mut store = StoreEngine::<SnapshotCounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -4609,15 +4839,16 @@ mod tests {
     #[test]
     fn test_persistence_recovery_with_snapshot_and_events() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<SnapshotCounterActor>::test_new_with_baseline(
-            "store",
-            "test",
-            MemoryManager::default(),
-            None,
-            initial,
-            None,
-        )
-        .unwrap();
+        let mut store =
+            StoreEngine::<SnapshotCounterActor>::test_new_with_baseline(
+                "store",
+                "test",
+                MemoryManager::default(),
+                None,
+                initial,
+                None,
+            )
+            .unwrap();
 
         // Snapshot every 2 events. After 3 events: snapshot at 2, 1 pending.
         store.persist(&CounterEvent(10)).unwrap();
@@ -4631,7 +4862,7 @@ mod tests {
     #[test]
     fn test_persist_increments_event_counter() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut full = Store::<SnapshotCounterActor>::test_new(
+        let mut full = StoreEngine::<SnapshotCounterActor>::test_new(
             "full",
             "test",
             MemoryManager::default(),
@@ -4648,7 +4879,7 @@ mod tests {
     #[test]
     fn test_recover_with_empty_store() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut full = Store::<SnapshotCounterActor>::test_new(
+        let mut full = StoreEngine::<SnapshotCounterActor>::test_new(
             "full",
             "test",
             MemoryManager::default(),
@@ -4663,7 +4894,7 @@ mod tests {
     #[test]
     fn test_snapshot_persists_state_counter() {
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "test",
             MemoryManager::default(),
@@ -4801,7 +5032,7 @@ mod tests {
     fn test_aad_binds_event_to_store_prefix() {
         let manager = MemoryManager::default();
         let key = EncryptedKey::new(&[9u8; 32]).unwrap();
-        let mut a = Store::<CounterActor>::test_new(
+        let mut a = StoreEngine::<CounterActor>::test_new(
             "store",
             "a",
             manager.clone(),
@@ -4812,7 +5043,7 @@ mod tests {
         a.persist(&CounterEvent(1)).unwrap();
         let raw = a.events.last().unwrap().expect("event").1;
 
-        let mut b = Store::<CounterActor>::test_new(
+        let mut b = StoreEngine::<CounterActor>::test_new(
             "store",
             "b",
             manager,
@@ -4834,7 +5065,7 @@ mod tests {
     fn test_aad_binds_event_to_sequence() {
         let manager = MemoryManager::default();
         let key = EncryptedKey::new(&[10u8; 32]).unwrap();
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "seq",
             manager,
@@ -4861,7 +5092,7 @@ mod tests {
     fn test_aad_authenticates_envelope_version() {
         let manager = MemoryManager::default();
         let key = EncryptedKey::new(&[11u8; 32]).unwrap();
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "version",
             manager,
@@ -4888,7 +5119,7 @@ mod tests {
     fn test_aad_separates_event_snapshot_and_metadata_domains() {
         let manager = MemoryManager::default();
         let key = EncryptedKey::new(&[12u8; 32]).unwrap();
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "domain",
             manager,
@@ -4909,7 +5140,7 @@ mod tests {
     fn test_snapshot_aad_binds_coverage_counter() {
         let manager = MemoryManager::default();
         let key = EncryptedKey::new(&[13u8; 32]).unwrap();
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "coverage",
             manager,
@@ -4939,7 +5170,7 @@ mod tests {
     fn test_event_counter_overflow_fails_before_writing() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "overflow",
             manager.clone(),
@@ -4964,7 +5195,7 @@ mod tests {
     fn test_high_water_mark_detects_deleted_suffix() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "highwater",
             manager.clone(),
@@ -4985,7 +5216,7 @@ mod tests {
         Collection::del(&mut events, &format!("{:020}", 2)).unwrap();
         Collection::del(&mut events, &format!("{:020}", 3)).unwrap();
 
-        let err = match Store::<CounterActor>::test_new(
+        let err = match StoreEngine::<CounterActor>::test_new(
             "store",
             "highwater",
             manager,
@@ -5002,7 +5233,7 @@ mod tests {
     fn test_recovery_uses_persisted_baseline_not_live_state() {
         let manager = MemoryManager::default();
         let baseline = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new_with_baseline(
+        let mut store = StoreEngine::<CounterActor>::test_new_with_baseline(
             "store",
             "baseline",
             manager.clone(),
@@ -5017,15 +5248,16 @@ mod tests {
         // Simulate a restart where the live actor already holds state 10:
         // recovery must replay from the coverage-0 baseline, not from 10.
         let live = Arc::new(CounterState { value: 10 });
-        let mut restarted = Store::<CounterActor>::test_new_with_baseline(
-            "store",
-            "baseline",
-            manager,
-            None,
-            live,
-            Some(baseline),
-        )
-        .unwrap();
+        let mut restarted =
+            StoreEngine::<CounterActor>::test_new_with_baseline(
+                "store",
+                "baseline",
+                manager,
+                None,
+                live,
+                Some(baseline),
+            )
+            .unwrap();
         let recovered = restarted.recover().unwrap().expect("state");
         assert_eq!(recovered.value, 10, "event must be applied exactly once");
         assert_eq!(restarted.event_counter, 1);
@@ -5035,7 +5267,7 @@ mod tests {
     fn test_poisoned_store_rejects_mutations() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store", "poison", manager, None, initial,
         )
         .unwrap();
@@ -5059,7 +5291,7 @@ mod tests {
     fn test_non_canonical_event_key_is_rejected() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let store = Store::<CounterActor>::test_new(
+        let store = StoreEngine::<CounterActor>::test_new(
             "store",
             "canonical",
             manager.clone(),
@@ -5093,7 +5325,7 @@ mod tests {
     fn test_displaced_store_cannot_snapshot_or_prune() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let mut old = Store::<CounterActor>::test_new(
+        let mut old = StoreEngine::<CounterActor>::test_new(
             "store",
             "fenced",
             manager.clone(),
@@ -5104,7 +5336,7 @@ mod tests {
         old.persist(&CounterEvent(1)).unwrap();
 
         // A second store on the same prefix adopts a newer fence.
-        let mut new = Store::<CounterActor>::test_new(
+        let mut new = StoreEngine::<CounterActor>::test_new(
             "store", "fenced", manager, None, initial,
         )
         .unwrap();
@@ -5125,7 +5357,7 @@ mod tests {
     fn test_purge_is_all_or_nothing_with_batch() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "purge",
             manager.clone(),
@@ -5139,7 +5371,7 @@ mod tests {
         assert_eq!(store.event_counter, 0);
         assert_eq!(store.state_counter, 0);
 
-        let mut reopened = Store::<CounterActor>::test_new(
+        let mut reopened = StoreEngine::<CounterActor>::test_new(
             "store", "purge", manager, None, initial,
         )
         .unwrap();
@@ -5151,7 +5383,7 @@ mod tests {
     fn test_metadata_without_snapshot_fails_instead_of_rolling_back() {
         let manager = MemoryManager::default();
         let initial = Arc::new(CounterState { value: 0 });
-        let mut store = Store::<CounterActor>::test_new(
+        let mut store = StoreEngine::<CounterActor>::test_new(
             "store",
             "missing_snapshot",
             manager.clone(),
@@ -5167,7 +5399,7 @@ mod tests {
         State::del(&mut states).unwrap();
 
         assert!(matches!(
-            Store::<CounterActor>::test_new(
+            StoreEngine::<CounterActor>::test_new(
                 "store",
                 "missing_snapshot",
                 manager,

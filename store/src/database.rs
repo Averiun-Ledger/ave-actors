@@ -1,6 +1,6 @@
 //! Storage backend traits: [`DbManager`], [`Collection`], and [`State`].
 
-use crate::error::Error;
+use crate::error::{Error, StoreOperation};
 
 /// Key-value pair yielded by a [`Collection`] iterator.
 pub type CollectionEntry = (String, Vec<u8>);
@@ -185,7 +185,9 @@ pub trait BatchWrite: Sync + Send {
     ///
     /// Key mapping must match the backend's [`Collection`] / [`State`]
     /// implementations. Implementations must validate any interpolated
-    /// identifiers exactly as their handle constructors do.
+    /// identifiers exactly as their handle constructors do, and must apply
+    /// every [`BatchOp`] variant, including `CheckFence`, in the same
+    /// transaction or lock as the mutations.
     fn write_batch(
         &self,
         prefix: &str,
@@ -225,28 +227,22 @@ pub trait State: Sync + Send + 'static {
     /// Atomically replaces the value only when it still equals `old`.
     ///
     /// `old == None` means "only if absent". Returns `true` when the write
-    /// happened, `false` when the comparison failed. The default
-    /// implementation is a non-atomic get+put fallback for third-party
-    /// backends; built-in backends override it inside their native
-    /// transaction/lock.
+    /// happened, `false` when the comparison failed. This operation must be
+    /// atomic for concurrent fencing; backends that cannot provide it must
+    /// leave the default error rather than falling back to get+put.
     fn compare_and_swap(
         &mut self,
-        old: Option<&[u8]>,
-        new: &[u8],
+        _old: Option<&[u8]>,
+        _new: &[u8],
     ) -> Result<bool, Error> {
-        match self.get() {
-            Ok(current) if old == Some(current.as_slice()) => {
-                self.put(new)?;
-                Ok(true)
-            }
-            Ok(_) => Ok(false),
-            Err(Error::EntryNotFound { .. }) if old.is_none() => {
-                self.put(new)?;
-                Ok(true)
-            }
-            Err(Error::EntryNotFound { .. }) => Ok(false),
-            Err(err) => Err(err),
-        }
+        Err(Error::Store {
+            operation: StoreOperation::CheckFence,
+            reason: "atomic compare_and_swap is not supported by this State \
+                     backend"
+                .to_owned(),
+            source: None,
+            code: None,
+        })
     }
 }
 
@@ -758,6 +754,22 @@ macro_rules! test_store_trait {
                     State::get(&store),
                     Err(Error::EntryNotFound { key }) if key == "test"
                 ));
+                assert!(manager.stop().is_ok())
+            }
+
+            #[test]
+            fn test_atomic_fencing_capabilities() {
+                let manager = <$type>::default();
+                assert!(manager.batch_writer().is_some());
+                let mut store: $type2 =
+                    manager.create_state("fence", "p").unwrap();
+                assert!(State::compare_and_swap(&mut store, None, b"a").unwrap());
+                assert!(!State::compare_and_swap(&mut store, None, b"b").unwrap());
+                assert!(
+                    State::compare_and_swap(&mut store, Some(b"a"), b"c")
+                        .unwrap()
+                );
+                assert_eq!(State::get(&store).unwrap(), b"c".to_vec());
                 assert!(manager.stop().is_ok())
             }
         }

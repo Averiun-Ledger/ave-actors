@@ -162,6 +162,10 @@ fn supervision_strategy(&self) -> SupervisionStrategy {
 
 Child faults are escalated to the parent via `Handler::on_child_fault`, which returns a `ChildAction` (`Stop`, `Restart`, or `Delegate`).
 
+`SystemRunner::run` returns `ShutdownReason::Incomplete` (exit code 2) when a
+runner misses its shutdown deadline; it is never reported as `Graceful`.
+`ActorRef::closed()` remains the explicit wait for the real cleanup.
+
 ---
 
 ## Message passing
@@ -178,7 +182,26 @@ let response = actor_ref.ask_timeout(MyMsg, Duration::from_secs(5)).await?;
 
 // Graceful stop, waits for actor to finish
 actor_ref.ask_stop().await?;
+
+// Forced runner cancellation; cleanup still runs, but this is not kill -9
+actor_ref.abort().await;
 ```
+
+`abort` does not interrupt synchronous user code and does not replace a
+process kill; descendants may still run cooperative cleanup. Prefer
+`ask_stop` for graceful termination.
+
+---
+
+## Routing
+
+`Router` distributes messages over workers with round-robin, random or
+broadcast strategies. `RouterMsg::Route` serializes the enqueue and returns
+the worker response; `RouteAsync` runs the wait on a task bound to the router
+and returns `RouterResponse::RoutedAsync`; `RouteTell` is fire-and-forget.
+Broadcast completes every enqueue before racing responses and returns the
+first successful response; failed workers are logged and do not invalidate a
+success.
 
 ---
 
@@ -194,12 +217,17 @@ use ave_actors_actor::{Sink, SinkEntry, Subscriber};
 let mut sink = actor_ref
     .register_sink("analytics", None)
     .expect("valid sink");
-sink.add("logger", my_subscriber);
+sink.add("logger", my_subscriber).expect("subscriber added");
 sink.add_entry(
     SinkEntry::new("filter", my_filtered_subscriber)
         .filter(|e| e.is_critical())
-        .retry(RetryPolicy::AtMost { max: 3, backoff: Duration::from_millis(100) }),
-);
+        .retry(RetryPolicy::AtMost {
+            max: 3,
+            backoff: Duration::from_millis(100),
+        })
+        .expect("valid retry policy"),
+)
+.expect("subscriber added");
 
 // Publishing from inside the actor (sinks are the event mechanism):
 ctx.publish_to("analytics", MyEvent::SomethingHappened);

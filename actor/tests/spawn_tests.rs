@@ -1,7 +1,10 @@
 //! Tests for `ActorContext::spawn`, a `tokio::spawn` wrapper whose tasks are
 //! aborted when the actor stops.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex as StdMutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,6 +15,7 @@ use ave_actors_actor::{
 use serde::{Deserialize, Serialize};
 use test_log::test;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 use tracing::info_span;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,4 +195,114 @@ async fn test_spawn_can_send_to_other_actor() -> Result<(), Error> {
 
     harness.shutdown().await;
     Ok(())
+}
+
+struct TaskDropCounter(Arc<AtomicUsize>);
+
+impl Drop for TaskDropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+struct CompletionSpawnActor {
+    handles: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl CompletionSpawnActor {
+    fn track_pending_task(&self, ctx: &ActorContext<Self>) {
+        let guard = TaskDropCounter(Arc::clone(&self.drops));
+        let handle = ctx.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        self.handles.lock().unwrap().push(handle);
+    }
+}
+
+impl NotPersistentActor for CompletionSpawnActor {}
+
+#[async_trait]
+impl Actor for CompletionSpawnActor {
+    type Message = SpawnMsg;
+    type Response = SpawnResponse;
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("CompletionSpawnActor", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.track_pending_task(ctx);
+        self.track_pending_task(ctx);
+        ctx.schedule(Duration::from_millis(10), SpawnMsg::GetFlag)?;
+        Ok(())
+    }
+
+    async fn pre_stop(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        // This task is created after the first abort pass and must be caught
+        // by the final cleanup before completion is published.
+        self.track_pending_task(ctx);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for CompletionSpawnActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: SpawnMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<SpawnResponse, Error> {
+        if matches!(msg, SpawnMsg::RunLongTask) {
+            self.track_pending_task(ctx);
+        }
+        Ok(SpawnResponse { value: false })
+    }
+}
+
+#[test(tokio::test)]
+async fn test_closed_waits_for_every_actor_task_handle() {
+    let harness = TestSystem::start();
+    let handles = Arc::new(StdMutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let actor = CompletionSpawnActor {
+        handles: Arc::clone(&handles),
+        drops: Arc::clone(&drops),
+    };
+    let actor_ref = harness
+        .system()
+        .create_root_actor("spawn_completion", actor)
+        .await
+        .unwrap();
+
+    actor_ref.tell(SpawnMsg::RunLongTask).await.unwrap();
+    actor_ref.ask(SpawnMsg::GetFlag).await.unwrap();
+    actor_ref.ask_stop().await.unwrap();
+
+    {
+        let handles = handles.lock().unwrap();
+        assert_eq!(handles.len(), 4, "pre_start=2, handler=1, pre_stop=1");
+        assert!(
+            handles.iter().all(JoinHandle::is_finished),
+            "closed() returned while an actor task was still running"
+        );
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 4);
+    harness.shutdown().await;
 }

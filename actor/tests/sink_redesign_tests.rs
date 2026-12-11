@@ -568,7 +568,7 @@ async fn test_retry_policy_delivers_after_failures() {
 }
 
 // ============================================================================
-// Tests planned in sink_redesign_plan.md that were missing
+// Additional sink and routing regression tests
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

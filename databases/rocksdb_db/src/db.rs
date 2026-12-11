@@ -13,7 +13,8 @@ use ave_actors_store::{
 use rocksdb::{
     BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DB,
     DBCompactionStyle, DBCompressionType, DBIteratorWithThreadMode, Direction,
-    IteratorMode, LogLevel, Options, ReadOptions, WriteBatch, WriteOptions,
+    IteratorMode, LogLevel, Options, ReadOptions, WriteBatch,
+    WriteBufferManager, WriteOptions,
 };
 use tracing::{debug, error, info, warn};
 
@@ -36,6 +37,9 @@ struct RocksBatchWriter {
     /// cannot open the same DB; within the process this mutex makes
     /// check+write one unit.
     fence_lock: Arc<std::sync::Mutex<()>>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    temp_dir: Option<TestDatabaseDir>,
 }
 
 impl BatchWrite for RocksBatchWriter {
@@ -177,6 +181,10 @@ impl BatchWrite for RocksBatchWriter {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+struct TestDatabaseDir(Arc<tempfile::TempDir>);
+
 /// RocksDB database manager for persistent actor storage.
 /// Manages RocksDB instances and provides factory methods for creating
 /// column families for event storage and state snapshots.
@@ -200,11 +208,14 @@ pub struct RocksDbManager {
     strong_durability: Durability,
     /// Serializes atomic fence+write batches within the process.
     fence_lock: Arc<std::sync::Mutex<()>>,
+    /// Shared aggregate memtable limit, retained for deterministic tests.
+    #[cfg(test)]
+    write_buffer_manager: WriteBufferManager,
     /// Test-only ownership of the database directory (dropped with the
     /// manager/pool; never read directly).
     #[cfg(test)]
     #[allow(dead_code)]
-    temp_dir: Option<Arc<tempfile::TempDir>>,
+    temp_dir: Option<TestDatabaseDir>,
 }
 
 impl RocksDbManager {
@@ -242,6 +253,35 @@ impl RocksDbManager {
         durability: Durability,
         spec: Option<MachineSpec>,
     ) -> Result<Self, Error> {
+        Self::new_with_backend(
+            path,
+            durability,
+            spec,
+            |options, path| DB::list_cf(options, path),
+            |options, path, descriptors| {
+                DB::open_cf_descriptors(options, path, descriptors)
+            },
+        )
+    }
+
+    /// Opens a database through two small seams so enumeration failures can
+    /// be tested without weakening the production error classification.
+    fn new_with_backend<L, O, E>(
+        path: &Path,
+        durability: Durability,
+        spec: Option<MachineSpec>,
+        list_cf: L,
+        open: O,
+    ) -> Result<Self, Error>
+    where
+        L: FnOnce(&Options, &Path) -> Result<Vec<String>, E>,
+        O: FnOnce(
+            &Options,
+            &Path,
+            Vec<ColumnFamilyDescriptor>,
+        ) -> Result<DB, E>,
+        E: std::fmt::Debug + std::fmt::Display,
+    {
         info!("Creating RocksDB database manager");
         if !path.exists() {
             debug!("Path does not exist, creating it");
@@ -265,9 +305,11 @@ impl RocksDbManager {
 
         let mut options = Options::default();
         apply_common_tuning(&mut options);
-        apply_tuning(&mut options, ram_mb, cores);
+        let _write_buffer_manager = apply_tuning(&mut options, ram_mb, cores);
+        #[cfg(test)]
+        options.enable_statistics();
 
-        let cfs = match DB::list_cf(&options, path) {
+        let cfs = match list_cf(&options, path) {
             Ok(cf_names) => {
                 debug!(
                     count = cf_names.len(),
@@ -312,11 +354,10 @@ impl RocksDbManager {
 
         // Open the database with all existing column families.
         debug!(path = %path.display(), "Opening RocksDB database");
-        let db = DB::open_cf_descriptors(&options, path, cf_descriptors)
-            .map_err(|e| {
-                error!(path = %path.display(), error = %e, "Failed to open RocksDB");
-                Error::CreateStore { reason: format!("Can not open RocksDB: {}", e) }
-            })?;
+        let db = open(&options, path, cf_descriptors).map_err(|e| {
+            error!(path = %path.display(), error = %e, "Failed to open RocksDB");
+            Error::CreateStore { reason: format!("Can not open RocksDB: {}", e) }
+        })?;
 
         debug!("RocksDB database manager created successfully");
         Ok(Self {
@@ -325,6 +366,8 @@ impl RocksDbManager {
             db: Arc::new(db),
             strong_durability: durability,
             fence_lock: Arc::new(std::sync::Mutex::new(())),
+            #[cfg(test)]
+            write_buffer_manager: _write_buffer_manager,
             #[cfg(test)]
             temp_dir: None,
         })
@@ -362,7 +405,11 @@ fn apply_common_tuning(options: &mut Options) {
 /// is intentionally conservative: 5 % of total RAM.
 ///
 /// Distribution: 40 % → block cache · 40 % → write buffers · 20 % → WAL.
-fn apply_tuning(options: &mut Options, ram_mb: u64, cores: usize) {
+fn apply_tuning(
+    options: &mut Options,
+    ram_mb: u64,
+    cores: usize,
+) -> WriteBufferManager {
     // ── Parallelism ────────────────────────────────────────────────────────────
     // Cap at half the cores (floor 1, ceiling 4) so compaction threads don't
     // starve libp2p and the actor runtime on the same machine.
@@ -396,9 +443,15 @@ fn apply_tuning(options: &mut Options, ram_mb: u64, cores: usize) {
 
     let merge: i32 = if wb_count <= 2 { 1 } else { 2 };
 
-    // Per-CF size bounds a single hot column family, while the DB-wide
-    // budget bounds the sum across every CF. Without the latter, N column
-    // families multiply the advertised 5 % budget by N.
+    // Per-CF size bounds a single hot column family. The shared manager
+    // accounts for arena allocations across every CF, triggers aggregate
+    // flushes, and stalls writers when flushing cannot hold the soft limit.
+    // Cloning `Options` for another CF clones this same manager handle.
+    let write_buffer_manager = WriteBufferManager::new_write_buffer_manager(
+        global_write_buffers as usize,
+        true,
+    );
+    options.set_write_buffer_manager(&write_buffer_manager);
     options.set_write_buffer_size(wb_size as usize);
     options.set_db_write_buffer_size(global_write_buffers as usize);
     options.set_max_write_buffer_number(wb_count as i32);
@@ -421,6 +474,7 @@ fn apply_tuning(options: &mut Options, ram_mb: u64, cores: usize) {
     bb.set_cache_index_and_filter_blocks(true);
     bb.set_block_cache(&Cache::new_lru_cache(cache_bytes as usize));
     options.set_block_based_table_factory(&bb);
+    write_buffer_manager
 }
 
 fn write_options(sync: bool) -> WriteOptions {
@@ -500,6 +554,10 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
             store: Arc::clone(&self.db),
             strong_durability: self.strong_durability,
             write_lock: Arc::clone(&self.fence_lock),
+            #[cfg(test)]
+            after_range_from_check: None,
+            #[cfg(test)]
+            temp_dir: self.temp_dir.clone(),
         })
     }
 
@@ -517,6 +575,10 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
             store: Arc::clone(&self.db),
             strong_durability: self.strong_durability,
             write_lock: Arc::clone(&self.fence_lock),
+            #[cfg(test)]
+            after_range_from_check: None,
+            #[cfg(test)]
+            temp_dir: self.temp_dir.clone(),
         })
     }
 
@@ -525,6 +587,8 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
             db: Arc::clone(&self.db),
             durability: self.strong_durability,
             fence_lock: Arc::clone(&self.fence_lock),
+            #[cfg(test)]
+            temp_dir: self.temp_dir.clone(),
         }))
     }
 
@@ -636,6 +700,13 @@ pub struct RocksDbStore {
     strong_durability: Durability,
     /// Serializes state compare-and-swap with batch fence writes.
     write_lock: Arc<std::sync::Mutex<()>>,
+    /// Pauses a range read after pinning and checking its snapshot.
+    #[cfg(test)]
+    after_range_from_check: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Iterators borrow this store, so this owner also outlives them.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    temp_dir: Option<TestDatabaseDir>,
 }
 
 impl RocksDbStore {
@@ -1100,6 +1171,10 @@ impl Collection for RocksDbStore {
                 });
             }
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.after_range_from_check {
+            hook();
+        }
 
         let prefix_dot = format!("{}.", self.prefix).into_bytes();
         let seek_key = match from {
@@ -1367,12 +1442,13 @@ impl Iterator for RocksDbRangeIterator<'_> {
 mod tests {
     impl Default for RocksDbManager {
         fn default() -> Self {
-            let dir = Arc::new(
+            let dir = TestDatabaseDir(Arc::new(
                 tempfile::tempdir()
                     .expect("Cannot create temporary directory."),
-            );
-            let mut manager = Self::new(dir.path(), Durability::Relaxed, None)
-                .expect("Can not create the database.");
+            ));
+            let mut manager =
+                Self::new(dir.0.path(), Durability::Relaxed, None)
+                    .expect("Can not create the database.");
             manager.temp_dir = Some(dir);
             manager
         }
@@ -1382,6 +1458,144 @@ mod tests {
     use ave_actors_store::test_store_trait;
     test_store_trait! {
         unit_test_rocksdb_manager:crate::db::RocksDbManager:RocksDbStore
+    }
+
+    #[test]
+    fn test_non_empty_directory_without_manifest_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("garbage"), b"not rocksdb")
+            .expect("fixture");
+        let result = RocksDbManager::new(dir.path(), Durability::Relaxed, None);
+        assert!(
+            result.is_err(),
+            "a non-empty directory without CURRENT must not be reopened \
+             as a fresh database"
+        );
+    }
+
+    fn assert_list_cf_error_skips_open(marker: &str) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("CURRENT"), b"MANIFEST-000001\n")
+            .expect("CURRENT fixture");
+        let opened = Arc::new(AtomicBool::new(false));
+        let open_flag = Arc::clone(&opened);
+        let result = RocksDbManager::new_with_backend(
+            dir.path(),
+            Durability::Relaxed,
+            Some(MachineSpec::Custom {
+                ram_mb: 8,
+                cpu_cores: 1,
+            }),
+            |_options, _path| Err(marker.to_owned()),
+            |_options, _path, _descriptors| {
+                open_flag.store(true, Ordering::SeqCst);
+                Err("open must not be reached".to_owned())
+            },
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(Error::CreateStore { reason })
+                    if reason.contains(marker)
+                        && reason.contains(&dir.path().display().to_string())
+            ),
+            "the enumeration cause and path must be preserved"
+        );
+        assert!(
+            !opened.load(Ordering::SeqCst),
+            "an existing database must not be opened after list_cf fails"
+        );
+    }
+
+    #[test]
+    fn test_current_with_list_cf_error_preserves_cause_and_skips_open() {
+        assert_list_cf_error_skips_open(
+            "Corruption: injected unreadable column-family metadata",
+        );
+    }
+
+    #[test]
+    fn test_permission_and_io_list_cf_errors_never_use_new_db_fallback() {
+        assert_list_cf_error_skips_open(
+            "IO error: Permission denied while reading CURRENT",
+        );
+        assert_list_cf_error_skips_open(
+            "IO error: injected device failure while reading metadata",
+        );
+    }
+
+    #[test]
+    fn test_corrupt_manifest_with_or_without_current_is_rejected() {
+        for with_current in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                dir.path().join("MANIFEST-000001"),
+                b"not a valid RocksDB manifest",
+            )
+            .expect("manifest fixture");
+            if with_current {
+                std::fs::write(
+                    dir.path().join("CURRENT"),
+                    b"MANIFEST-000001\n",
+                )
+                .expect("CURRENT fixture");
+            }
+
+            let result = RocksDbManager::new(
+                dir.path(),
+                Durability::Relaxed,
+                Some(MachineSpec::Custom {
+                    ram_mb: 8,
+                    cpu_cores: 1,
+                }),
+            );
+            assert!(
+                matches!(&result, Err(Error::CreateStore { .. })),
+                "corrupt metadata must not be treated as a new database"
+            );
+            assert!(dir.path().join("MANIFEST-000001").exists());
+            assert_eq!(dir.path().join("CURRENT").exists(), with_current);
+        }
+    }
+
+    #[test]
+    fn test_genuinely_new_database_uses_default_and_opens() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("new");
+        let listed = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(AtomicBool::new(false));
+        let list_flag = Arc::clone(&listed);
+        let open_flag = Arc::clone(&opened);
+        let manager = RocksDbManager::new_with_backend(
+            &path,
+            Durability::Relaxed,
+            Some(MachineSpec::Custom {
+                ram_mb: 8,
+                cpu_cores: 1,
+            }),
+            move |options, path| {
+                list_flag.store(true, Ordering::SeqCst);
+                DB::list_cf(options, path)
+            },
+            move |options, path, descriptors| {
+                open_flag.store(true, Ordering::SeqCst);
+                DB::open_cf_descriptors(options, path, descriptors)
+            },
+        )
+        .expect("new database should open through the default fallback");
+
+        assert!(listed.load(Ordering::SeqCst));
+        assert!(opened.load(Ordering::SeqCst));
+        let mut events = manager
+            .create_collection("new_events", "p")
+            .expect("collection");
+        Collection::put(&mut events, "k", b"v").expect("put");
+        assert_eq!(Collection::get(&events, "k").expect("get"), b"v".to_vec());
     }
 
     #[test]
@@ -1443,6 +1657,8 @@ mod tests {
             store: manager.raw_db(),
             strong_durability: Durability::Relaxed,
             write_lock: Arc::new(std::sync::Mutex::new(())),
+            after_range_from_check: None,
+            temp_dir: manager.temp_dir.clone(),
         };
 
         assert!(matches!(
@@ -1710,7 +1926,12 @@ mod tests {
 
 #[cfg(test)]
 mod tuning_tests {
-    use super::{max_open_files, sst_target_bytes};
+    use super::{RocksDbManager, max_open_files, sst_target_bytes};
+    use ave_actors_store::{
+        config::MachineSpec,
+        database::{Collection, DbManager, Durability},
+    };
+    use rocksdb::statistics::Ticker;
 
     #[test]
     fn test_sst_target_stays_portable() {
@@ -1727,6 +1948,88 @@ mod tuning_tests {
         assert_eq!(max_open_files(1), 256);
         assert_eq!(max_open_files(4), 512);
         assert_eq!(max_open_files(64), 2048);
+    }
+
+    #[test]
+    fn test_8gib_limit_is_shared_and_stalls_across_four_to_eight_cfs() {
+        const MIB: usize = 1024 * 1024;
+        const EXPECTED_SHARED_LIMIT: usize = 171_798_691;
+        const EXPECTED_PER_CF_BUFFER: usize = 42_949_672;
+        const SCALED_SHARED_LIMIT: usize = 4 * MIB;
+        const PAYLOAD_SIZE: usize = MIB;
+        const ROUNDS: usize = 32;
+
+        for cf_count in [4usize, 8] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let manager = RocksDbManager::new(
+                dir.path(),
+                Durability::Relaxed,
+                Some(MachineSpec::Custom {
+                    ram_mb: 8 * 1024,
+                    cpu_cores: 1,
+                }),
+            )
+            .expect("8 GiB manager");
+            let buffers = manager.write_buffer_manager.clone();
+            assert!(buffers.enabled());
+            assert_eq!(buffers.get_buffer_size(), EXPECTED_SHARED_LIMIT);
+
+            let old_per_cf_ceiling = 4 * EXPECTED_PER_CF_BUFFER;
+            assert!(cf_count * old_per_cf_ceiling > EXPECTED_SHARED_LIMIT);
+            let mut collections = Vec::new();
+            for index in 0..cf_count {
+                collections.push(
+                    manager
+                        .create_collection(&format!("events_{index}"), "p")
+                        .expect("collection"),
+                );
+            }
+
+            // Scale the runtime limit after checking the exact 8 GiB value.
+            // Every CF remains below its own 40.96 MiB buffer, while their
+            // sum repeatedly exceeds the shared limit.
+            buffers.set_buffer_size(SCALED_SHARED_LIMIT);
+            let payload = vec![0x5a; PAYLOAD_SIZE];
+            for round in 0..ROUNDS {
+                for (index, events) in collections.iter_mut().enumerate() {
+                    Collection::put(
+                        events,
+                        &format!("{index:02}_{round:04}"),
+                        &payload,
+                    )
+                    .expect("write under aggregate pressure");
+                }
+            }
+            assert!(cf_count * ROUNDS * PAYLOAD_SIZE > SCALED_SHARED_LIMIT);
+            const {
+                assert!(ROUNDS * PAYLOAD_SIZE < EXPECTED_PER_CF_BUFFER);
+            }
+            assert_eq!(buffers.get_buffer_size(), SCALED_SHARED_LIMIT);
+
+            let aggregate_flushes = manager
+                .opts
+                .get_ticker_count(Ticker::FlushReasonWriteBufferManager);
+            assert!(
+                aggregate_flushes > 0,
+                "{cf_count} CFs must trigger shared-manager flushes"
+            );
+            let db_stats = manager
+                .db
+                .property_value("rocksdb.dbstats")
+                .expect("DB stats property")
+                .expect("DB stats");
+            let stalls = db_stats
+                .split([',', '\n'])
+                .find_map(|field| {
+                    field.split_once("write-buffer-manager-limit-stops: ")
+                })
+                .and_then(|(_, count)| count.trim().parse::<u64>().ok())
+                .expect("write-buffer-manager stall counter");
+            assert!(
+                stalls > 0,
+                "{cf_count} CFs must exercise aggregate write stalls"
+            );
+        }
     }
 }
 
@@ -1784,6 +2087,29 @@ mod range_tests {
     }
 
     #[test]
+    fn test_manager_stops_before_handles_and_tempdir_lives_until_last_drop() {
+        let (events, manager) = seeded();
+        let path = manager
+            .temp_dir
+            .as_ref()
+            .expect("test manager owns a tempdir")
+            .0
+            .path()
+            .to_path_buf();
+        let iter = events.iter(false).unwrap();
+        // Consuming stop drops the manager before either live handle.
+        manager.stop().unwrap();
+        assert!(path.exists(), "store and iterator keep the directory alive");
+        drop(iter);
+        assert!(path.exists(), "store still owns the directory");
+        drop(events);
+        assert!(
+            !path.exists(),
+            "last handle must remove the directory and all its contents"
+        );
+    }
+
+    #[test]
     fn test_get_by_range_matches_default_semantics() {
         let (events, _manager) = seeded();
 
@@ -1834,6 +2160,126 @@ mod range_tests {
                 .unwrap();
         assert_eq!(values, vec![vec![1u8], vec![2u8], vec![3u8]]);
     }
+
+    #[test]
+    fn test_get_by_range_snapshot_survives_deletion_after_existence_check() {
+        let manager = RocksDbManager::default();
+        let mut writer =
+            manager.create_collection("snapshot_range", "p").unwrap();
+        for (key, value) in [("a", b"a"), ("b", b"b"), ("c", b"c")] {
+            Collection::put(&mut writer, key, value).unwrap();
+        }
+
+        let reader_paused = Arc::new(std::sync::Barrier::new(2));
+        let resume_reader = Arc::new(std::sync::Barrier::new(2));
+        let hook_paused = Arc::clone(&reader_paused);
+        let hook_resume = Arc::clone(&resume_reader);
+        let reader = RocksDbStore {
+            name: "snapshot_range".to_owned(),
+            prefix: "p".to_owned(),
+            store: manager.raw_db(),
+            strong_durability: Durability::Relaxed,
+            write_lock: Arc::clone(&manager.fence_lock),
+            after_range_from_check: Some(Arc::new(move || {
+                hook_paused.wait();
+                hook_resume.wait();
+            })),
+            temp_dir: manager.temp_dir.clone(),
+        };
+
+        let reader_thread = std::thread::spawn(move || {
+            Collection::get_by_range(&reader, Some("a"), 2)
+        });
+        reader_paused.wait();
+        Collection::del(&mut writer, "a").unwrap();
+        resume_reader.wait();
+
+        let values = reader_thread
+            .join()
+            .expect("range reader thread")
+            .expect("snapshot range read");
+        assert_eq!(values, vec![b"b".to_vec(), b"c".to_vec()]);
+    }
+
+    #[test]
+    fn test_inverted_range_is_noop_for_memtable_sst_and_reopen() {
+        fn keys(events: &RocksDbStore) -> Vec<String> {
+            events
+                .iter(false)
+                .expect("iterator")
+                .map(|entry| entry.expect("entry").0)
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db");
+        {
+            let manager = RocksDbManager::new(
+                &path,
+                Durability::Relaxed,
+                Some(MachineSpec::Custom {
+                    ram_mb: 8,
+                    cpu_cores: 1,
+                }),
+            )
+            .expect("manager");
+            let mut events = manager.create_collection("events", "p").unwrap();
+            for key in ["a", "b", "c", "d"] {
+                Collection::put(&mut events, key, key.as_bytes()).unwrap();
+            }
+
+            Collection::del_range(&mut events, "d", "b")
+                .expect("inverted memtable range is a no-op");
+            assert_eq!(keys(&events), ["a", "b", "c", "d"]);
+
+            let db = manager.raw_db();
+            let handle = db.cf_handle("events").expect("events CF");
+            db.flush_cf(&handle).expect("flush events to an SST");
+            let l0_files = db
+                .property_int_value_cf(&handle, "rocksdb.num-files-at-level0")
+                .expect("L0 property")
+                .expect("L0 file count");
+            assert!(l0_files > 0, "the fixture must contain an SST");
+
+            Collection::put(&mut events, "e", b"e").unwrap();
+            Collection::del_range(&mut events, "e", "a")
+                .expect("inverted mixed memtable/SST range is a no-op");
+            assert_eq!(keys(&events), ["a", "b", "c", "d", "e"]);
+        }
+
+        {
+            let manager = RocksDbManager::new(
+                &path,
+                Durability::Relaxed,
+                Some(MachineSpec::Custom {
+                    ram_mb: 8,
+                    cpu_cores: 1,
+                }),
+            )
+            .expect("reopened manager");
+            let mut events = manager.create_collection("events", "p").unwrap();
+            assert_eq!(keys(&events), ["a", "b", "c", "d", "e"]);
+
+            Collection::del_range(&mut events, "b", "d")
+                .expect("valid range delete after reopen");
+            assert_eq!(keys(&events), ["a", "e"]);
+        }
+
+        {
+            let manager = RocksDbManager::new(
+                &path,
+                Durability::Relaxed,
+                Some(MachineSpec::Custom {
+                    ram_mb: 8,
+                    cpu_cores: 1,
+                }),
+            )
+            .expect("second reopened manager");
+            let events = manager.create_collection("events", "p").unwrap();
+            assert_eq!(keys(&events), ["a", "e"]);
+        }
+    }
+
     #[test]
     fn test_state_compare_and_swap_is_atomic() {
         use ave_actors_store::database::State;

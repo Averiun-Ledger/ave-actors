@@ -329,6 +329,32 @@ async fn test_empty_router_errors() {
 }
 
 #[test(tokio::test)]
+async fn test_router_new_deduplicates_same_incarnation() {
+    let harness = TestSystem::start();
+    let probe = TestProbe::<Ping>::new();
+    let worker = probe.spawn(harness.system(), "dedup-worker").await.unwrap();
+    let router = harness
+        .system()
+        .create_root_actor(
+            "dedup-router",
+            Router::new(
+                vec![worker.clone(), worker],
+                RoutingStrategy::Broadcast,
+            ),
+        )
+        .await
+        .unwrap();
+
+    let response = router.ask(RouterMsg::WorkerCount).await.unwrap();
+    assert!(matches!(response, RouterResponse::Count(1)));
+
+    router.tell(RouterMsg::RouteTell(Ping(1))).await.unwrap();
+    probe.expect_count(1, Duration::from_secs(2)).await.unwrap();
+
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
 async fn test_membership_add_remove_count() {
     let harness = TestSystem::start();
     let (probes, router) = probe_router(

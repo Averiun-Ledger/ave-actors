@@ -107,7 +107,7 @@ impl TestSystem {
         self.system.stop_system();
         match self.runner.take() {
             Some(handle) => handle.await.unwrap_or(ShutdownReason::Crash),
-            None => ShutdownReason::Graceful,
+            None => ShutdownReason::Incomplete,
         }
     }
 }
@@ -130,6 +130,7 @@ impl Drop for TestSystem {
 struct ProbeQueue<M> {
     messages: Mutex<VecDeque<M>>,
     notify: Notify,
+    capacity: Option<usize>,
 }
 
 /// Spy actor: records every received message for later assertions.
@@ -145,10 +146,29 @@ pub struct TestProbe<M> {
 impl<M> TestProbe<M> {
     /// Creates an unspawned probe (no actor exists yet).
     pub fn new() -> Self {
+        Self::with_optional_capacity(None)
+    }
+
+    /// Creates a probe that rejects messages beyond `capacity`.
+    ///
+    /// Unlike [`TestProbe::new`], which keeps an unbounded queue, this
+    /// constructor turns overflow into [`Error::MailboxFull`].
+    pub fn with_capacity(capacity: usize) -> Result<Self, Error> {
+        if capacity == 0 {
+            return Err(Error::InvalidConfiguration {
+                component: "TestProbe capacity".to_owned(),
+                reason: "capacity must be greater than zero".to_owned(),
+            });
+        }
+        Ok(Self::with_optional_capacity(Some(capacity)))
+    }
+
+    fn with_optional_capacity(capacity: Option<usize>) -> Self {
         Self {
             queue: Arc::new(ProbeQueue {
                 messages: Mutex::new(VecDeque::new()),
                 notify: Notify::new(),
+                capacity,
             }),
         }
     }
@@ -345,15 +365,22 @@ impl<M: Message> Handler<Self> for ProbeActor<M> {
         msg: M,
         _ctx: &mut ActorContext<Self>,
     ) -> Result<(), Error> {
-        self.probe.push(msg);
-        Ok(())
+        self.probe.push(msg)
     }
 }
 
 impl<M> TestProbe<M> {
-    fn push(&self, msg: M) {
+    fn push(&self, msg: M) -> Result<(), Error> {
+        if self
+            .queue
+            .capacity
+            .is_some_and(|capacity| self.len() >= capacity)
+        {
+            return Err(Error::MailboxFull);
+        }
         self.lock().push_back(msg);
         self.queue.notify.notify_one();
+        Ok(())
     }
 }
 
@@ -363,8 +390,7 @@ impl<M> TestProbe<M> {
 #[async_trait]
 impl<M: Event + Clone> Subscriber<M> for TestProbe<M> {
     async fn notify(&self, event: Arc<M>) -> Result<(), Error> {
-        self.push((*event).clone());
-        Ok(())
+        self.push((*event).clone())
     }
 }
 
@@ -490,5 +516,40 @@ mod tests {
             .expect_no_msg(Duration::from_millis(100))
             .await
             .expect("virtual silence is success");
+    }
+
+    #[test(tokio::test(start_paused = true))]
+    async fn probe_count_timeout_uses_the_tokio_clock() {
+        let probe = TestProbe::<Ping>::new();
+        probe.push(Ping(1)).expect("first message fits");
+        let err = probe
+            .expect_count(2, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }));
+        assert_eq!(probe.len(), 1, "partial messages stay buffered");
+    }
+
+    #[test]
+    fn probe_capacity_rejects_overflow_and_zero() {
+        assert!(matches!(
+            TestProbe::<Ping>::with_capacity(0),
+            Err(Error::InvalidConfiguration { .. })
+        ));
+
+        let probe = TestProbe::with_capacity(1).expect("capacity one");
+        probe.push(Ping(1)).expect("first message fits");
+        assert!(matches!(probe.push(Ping(2)), Err(Error::MailboxFull)));
+        assert_eq!(probe.drain(), vec![Ping(1)]);
+        probe.push(Ping(2)).expect("draining frees capacity");
+    }
+
+    #[test]
+    fn probe_default_remains_unbounded() {
+        let probe = TestProbe::new();
+        for index in 0..2_048 {
+            probe.push(Ping(index)).expect("unbounded push");
+        }
+        assert_eq!(probe.len(), 2_048);
     }
 }

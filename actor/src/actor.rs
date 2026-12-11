@@ -15,7 +15,7 @@ use crate::{
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use async_trait::async_trait;
 
@@ -29,6 +29,76 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+/// Tasks whose lifetime is bound to one actor incarnation.
+///
+/// The set retains join capability while each spawn call still returns its own
+/// `JoinHandle` to the caller.
+#[doc(hidden)]
+pub struct SpawnedTasks {
+    tracker: TaskTracker,
+    aborts: Mutex<Vec<AbortHandle>>,
+}
+
+impl SpawnedTasks {
+    pub(crate) fn new() -> Self {
+        Self {
+            tracker: TaskTracker::new(),
+            aborts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn spawn<F>(&self, future: F) -> JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let handle = self.tracker.spawn(future);
+        let abort = handle.abort_handle();
+        let mut aborts = self
+            .aborts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        aborts.push(abort);
+        aborts.retain(|handle| !handle.is_finished());
+        drop(aborts);
+        handle
+    }
+
+    #[doc(hidden)]
+    pub fn spawn_blocking<F, T>(&self, task: F) -> JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let handle = self.tracker.spawn_blocking(task);
+        let abort = handle.abort_handle();
+        let mut aborts = self
+            .aborts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        aborts.push(abort);
+        aborts.retain(|handle| !handle.is_finished());
+        drop(aborts);
+        handle
+    }
+
+    pub(crate) fn abort_all(&self) {
+        let mut aborts = self
+            .aborts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for handle in aborts.drain(..) {
+            handle.abort();
+        }
+    }
+
+    /// Aborts every task and waits until all tracked futures are dropped.
+    pub(crate) async fn abort_and_wait(&self) {
+        self.abort_all();
+        self.tracker.close();
+        self.tracker.wait().await;
+    }
+}
 
 /// Execution context passed to actors during message handling and lifecycle hooks.
 ///
@@ -55,9 +125,9 @@ pub struct ActorContext<A: Actor + Handler<A>> {
     child_senders: HashMap<ActorPath, StopHandle>,
     /// Named sinks registered for this actor.
     sinks: Arc<DashMap<String, Sink<A::SinkEvent>>>,
-    /// Handles of tasks spawned via `ActorContext::spawn`. They are aborted
-    /// when the actor stops so spawned work does not outlive the actor.
-    spawned_tasks: Arc<Mutex<Vec<AbortHandle>>>,
+    /// Tasks spawned via `ActorContext::spawn` or `ActorContext::pipe_to`.
+    /// They are aborted and joined before actor completion.
+    spawned_tasks: Arc<SpawnedTasks>,
 
     /// Metadata of the message currently being handled, if any. Set by
     /// the runner before each handler invocation; absent in `pre_start`
@@ -78,7 +148,7 @@ pub struct ActorContextParams<A: Actor + Handler<A>> {
     pub parent_info: Option<crate::parent_ref::ParentInfo>,
     pub timer_scheduler: TimerScheduler<A>,
     pub sinks: Arc<DashMap<String, Sink<A::SinkEvent>>>,
-    pub spawned_tasks: Arc<Mutex<Vec<AbortHandle>>>,
+    pub spawned_tasks: Arc<SpawnedTasks>,
     pub span: Span,
 }
 
@@ -202,11 +272,12 @@ where
             },
         );
 
-        // Register first, then re-check: if the target terminated between
-        // the two steps, `notify_watchers` either already fired our entry
-        // (removed: no courtesy needed) or ran before we registered (entry
-        // still present: deliver a courtesy notification). Taking our entry
-        // makes delivery exactly-once in every interleaving.
+        // Register first, then re-check termination, which starts before
+        // `notify_watchers`: if notification already fired our entry (removed:
+        // no courtesy needed) or ran before we registered (entry still
+        // present), taking our entry makes delivery exactly-once in every
+        // interleaving. Completion is deliberately too late for this check:
+        // there is a cleanup window where watchers are gone but it is false.
         let target_path = target.path();
         let target_instance = target.instance_id();
         self.system
@@ -218,7 +289,7 @@ where
                 Arc::clone(&notify),
             )
             .await?;
-        if target.is_closed()
+        if target.stop_sender.termination_started()
             && self.system.unwatch(
                 target_path.clone(),
                 target_instance,
@@ -259,15 +330,15 @@ where
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let handle = tokio::spawn(future);
-        let abort_handle = handle.abort_handle();
-        let mut tasks = self
-            .spawned_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tasks.push(abort_handle);
-        tasks.retain(|t| !t.is_finished());
-        handle
+        self.spawned_tasks.spawn(future)
+    }
+
+    /// Returns the internal tracking registry used by actor-owned blocking
+    /// subsystems. Blocking work spawned through it is awaited before this
+    /// actor's completion, including when the runner is aborted.
+    #[doc(hidden)]
+    pub fn spawned_tasks(&self) -> Arc<SpawnedTasks> {
+        Arc::clone(&self.spawned_tasks)
     }
 
     /// Like [`pipe_to`](crate::pipe_to), but the delivery task is bound to
@@ -281,27 +352,20 @@ where
         T: Actor + Handler<T>,
         F: std::future::Future<Output = T::Message> + Send + 'static,
     {
-        let handle = crate::pipe::pipe_to(future, target);
-        let abort = handle.abort_handle();
-        let mut tasks = self
-            .spawned_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tasks.push(abort);
-        tasks.retain(|task| !task.is_finished());
-        drop(tasks);
-        handle
+        self.spawn(async move {
+            let message = future.await;
+            let _ = target.tell(message).await;
+        })
     }
 
-    /// Aborts every task spawned through `ActorContext::spawn`.
+    /// Aborts every task spawned through this context.
     pub(crate) fn abort_spawned_tasks(&self) {
-        let mut tasks = self
-            .spawned_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for handle in tasks.drain(..) {
-            handle.abort();
-        }
+        self.spawned_tasks.abort_all();
+    }
+
+    /// Aborts and joins every task spawned by a failed lifecycle attempt.
+    pub(crate) async fn abort_and_wait_spawned_tasks(&self) {
+        self.spawned_tasks.abort_and_wait().await;
     }
 
     /// Returns the hierarchical path that uniquely identifies this actor in the system.
@@ -379,16 +443,31 @@ where
         let mut set = tokio::task::JoinSet::new();
         for (path, handle) in handles {
             set.spawn(async move {
-                if !handle.stop_and_wait().await {
+                let clean = handle.stop_and_wait().await;
+                if !clean {
                     tracing::warn!(
                         child = %path,
-                        "Child actor did not stop within its deadline; \
-                         runner aborted"
+                        "Child actor missed its stop deadline; \
+                         waiting for complete cleanup"
                     );
+                    handle.sender().closed().await;
                 }
+                clean
             });
         }
-        while set.join_next().await.is_some() {}
+        while let Some(result) = set.join_next().await {
+            match result {
+                Ok(true) => {}
+                Ok(false) => self.stop.mark_incomplete(),
+                Err(error) => {
+                    self.stop.mark_incomplete();
+                    tracing::error!(
+                        %error,
+                        "Child cleanup task failed during shutdown"
+                    );
+                }
+            }
+        }
     }
 
     /// Sends a stop signal to this actor. Pass `Some(sender)` to receive a
@@ -1105,6 +1184,48 @@ where
     /// runner and changes when the path is reused for a new actor.
     pub const fn instance_id(&self) -> ActorInstanceId {
         self.instance
+    }
+
+    /// Arms a one-shot pause after watcher notification for regression tests.
+    #[doc(hidden)]
+    pub fn arm_termination_failpoint_for_tests(
+        &self,
+    ) -> crate::runner::TerminationFailpoint {
+        self.stop_sender.arm_termination_failpoint()
+    }
+
+    /// Delivers a fatal control signal to this incarnation.
+    #[doc(hidden)]
+    pub fn emit_fault_for_tests(&self) -> Result<(), Error> {
+        self.stop_sender.send_fault(Box::new(()))
+    }
+
+    /// Enqueues an ask without waiting for its response.
+    #[doc(hidden)]
+    pub async fn enqueue_ask_for_tests(
+        &self,
+        message: A::Message,
+    ) -> Result<oneshot::Receiver<Result<A::Response, Error>>, Error> {
+        self.enqueue_ask(message).await
+    }
+
+    /// Sends a timer message with cancellation and delivery guards.
+    pub(crate) async fn tell_timer(
+        &self,
+        message: A::Message,
+        delivery: crate::handler::TimerDelivery,
+        epoch_cancel: tokio_util::sync::CancellationToken,
+        key_cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), Error> {
+        self.sender
+            .tell_timer(
+                self.path(),
+                message,
+                delivery,
+                epoch_cancel,
+                key_cancel,
+            )
+            .await
     }
 
     /// Sends a message to the actor without waiting for a response (fire-and-forget).

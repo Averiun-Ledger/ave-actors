@@ -1,11 +1,12 @@
 //! `pipe_to` tests: delivery, non-blocking, dead-target drop, abort.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ave_actors_actor::{
     Actor, ActorContext, ActorPath, ActorRef, Error, Event, Handler, Message,
-    NotPersistentActor, TestProbe, TestSystem, pipe_to,
+    NotPersistentActor, Subscriber as _, TestProbe, TestSystem, pipe_to,
 };
 use serde::{Deserialize, Serialize};
 use test_log::test;
@@ -59,13 +60,13 @@ impl Handler<Self> for Controller {
         &mut self,
         _sender: ActorPath,
         msg: CtlMsg,
-        _ctx: &mut ActorContext<Self>,
+        ctx: &mut ActorContext<Self>,
     ) -> Result<(), Error> {
         match msg {
             // The slow work leaves the actor: handled as a detached
             // task, never awaited here.
             CtlMsg::Begin => {
-                pipe_to(
+                ctx.pipe_to(
                     async {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         PipeEv::Done(1)
@@ -156,5 +157,51 @@ async fn test_pipe_abort_cancels_delivery() {
         .await
         .unwrap();
 
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn test_context_pipe_is_cancelled_when_origin_stops() {
+    let harness = TestSystem::start();
+    let probe = TestProbe::new();
+    let probe_ref = probe.spawn(harness.system(), "bound_probe").await.unwrap();
+    let controller = harness
+        .system()
+        .create_root_actor("bound_controller", Controller { probe: probe_ref })
+        .await
+        .unwrap();
+
+    controller.ask(CtlMsg::Begin).await.unwrap();
+    controller.ask_stop().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    probe
+        .expect_no_msg(Duration::from_millis(50))
+        .await
+        .unwrap();
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn test_context_pipe_does_not_deliver_to_a_full_destination() {
+    let harness = TestSystem::start();
+    let probe = TestProbe::with_capacity(1).unwrap();
+    let probe_ref = probe.spawn(harness.system(), "full_probe").await.unwrap();
+    probe.notify(Arc::new(PipeEv::Ping)).await.unwrap();
+    let controller = harness
+        .system()
+        .create_root_actor("full_controller", Controller { probe: probe_ref })
+        .await
+        .unwrap();
+
+    controller.ask(CtlMsg::Begin).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        probe.expect_msg(Duration::from_secs(1)).await.unwrap(),
+        PipeEv::Ping
+    );
+    probe
+        .expect_no_msg(Duration::from_millis(50))
+        .await
+        .unwrap();
     harness.shutdown().await;
 }

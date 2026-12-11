@@ -4,7 +4,7 @@
 //! runtime-only key that snapshots never carry. Recovery replays
 //! uncovered events onto the decoded base, so without the hook the
 //! replay decides against placeholder keys and bakes the corruption
-//! into the next snapshot. The `Legacy` actor pins that failure mode
+//! into the next snapshot. The `Unfixed` actor pins that failure mode
 //! itself, so the suite goes red — never vacuous — if the hook stops
 //! running.
 
@@ -96,7 +96,7 @@ fn restore_fixed(base: Arc<SplitState>, live: &SplitState) -> Arc<SplitState> {
     Arc::new(out)
 }
 
-const fn restore_legacy(
+const fn restore_unfixed(
     base: Arc<SplitState>,
     _live: &SplitState,
 ) -> Arc<SplitState> {
@@ -221,7 +221,7 @@ macro_rules! split_actor {
 }
 
 split_actor!(SplitActor, restore_fixed);
-split_actor!(LegacySplitActor, restore_legacy);
+split_actor!(UnfixedSplitActor, restore_unfixed);
 
 fn boot(manager: MemoryManager) -> (SystemRef, JoinHandle<ShutdownReason>) {
     let (system, mut runner) =
@@ -278,7 +278,7 @@ async fn unfixed_tail_replay_misplaces_split() {
     let manager = MemoryManager::default();
     let (system, runner) = boot(manager.clone());
     let actor = system
-        .create_root_actor("split", LegacySplitActor::initial(LIVE_KEY))
+        .create_root_actor("split", UnfixedSplitActor::initial(LIVE_KEY))
         .await
         .unwrap();
     for (id, owner) in [(1, LIVE_KEY), (2, 9), (3, LIVE_KEY)] {
@@ -290,7 +290,7 @@ async fn unfixed_tail_replay_misplaces_split() {
 
     let (system, _runner) = boot(manager);
     let actor = system
-        .create_root_actor("split", LegacySplitActor::initial(LIVE_KEY))
+        .create_root_actor("split", UnfixedSplitActor::initial(LIVE_KEY))
         .await
         .unwrap();
     // Pins the historical failure: id 3 replayed against placeholder
@@ -311,7 +311,7 @@ async fn prestop_snapshot_keeps_split() {
     for (id, owner) in [(1, LIVE_KEY), (2, 9), (3, LIVE_KEY)] {
         actor.ask(SplitMsg::Register { id, owner }).await.unwrap();
     }
-    actor.abort().await;
+    actor.ask_stop().await.unwrap();
     // Graceful stop: the pre-stop snapshot absorbs the tail with live
     // keys, so the reboot finds everything up to date.
     system.stop_system();
@@ -332,19 +332,19 @@ async fn unfixed_prestop_snapshot_bakes_corruption() {
     let manager = MemoryManager::default();
     let (system, runner) = boot(manager.clone());
     let actor = system
-        .create_root_actor("split", LegacySplitActor::initial(LIVE_KEY))
+        .create_root_actor("split", UnfixedSplitActor::initial(LIVE_KEY))
         .await
         .unwrap();
     for (id, owner) in [(1, LIVE_KEY), (2, 9), (3, LIVE_KEY)] {
         actor.ask(SplitMsg::Register { id, owner }).await.unwrap();
     }
-    actor.abort().await;
+    actor.ask_stop().await.unwrap();
     system.stop_system();
     runner.await.unwrap();
 
     let (system, _runner) = boot(manager);
     let actor = system
-        .create_root_actor("split", LegacySplitActor::initial(LIVE_KEY))
+        .create_root_actor("split", UnfixedSplitActor::initial(LIVE_KEY))
         .await
         .unwrap();
     // The pre-stop snapshot itself absorbed the tail with placeholder

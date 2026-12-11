@@ -7,8 +7,8 @@ use ave_actors_actor::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+    Arc, Barrier,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use test_log::test;
@@ -975,7 +975,8 @@ async fn test_system_shutdown_uses_root_stop_timeout_for_blocked_root() {
             .await
             .expect("system shutdown should respect configured timeout")
             .expect("runner task should not panic");
-    assert_eq!(shutdown, ShutdownReason::Graceful);
+    assert_eq!(shutdown, ShutdownReason::Incomplete);
+    assert_eq!(shutdown.exit_code(), 2);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1477,4 +1478,500 @@ async fn test_pre_stop_panic_does_not_hang_shutdown() {
         .expect("ask_stop must succeed");
 
     harness.shutdown().await;
+}
+
+#[derive(Default)]
+struct ForcedCleanupHooks {
+    restart_calls: AtomicUsize,
+    child_stops: AtomicUsize,
+    task_drops: AtomicUsize,
+    saw_exists: AtomicBool,
+    task_started: Notify,
+}
+
+struct ForcedTaskGuard(Arc<ForcedCleanupHooks>);
+
+impl Drop for ForcedTaskGuard {
+    fn drop(&mut self) {
+        self.0.task_drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+struct ForcedAttemptChild {
+    hooks: Arc<ForcedCleanupHooks>,
+}
+
+impl NotPersistentActor for ForcedAttemptChild {}
+
+#[async_trait]
+impl Actor for ForcedAttemptChild {
+    type Message = StartMessage;
+    type Response = StartResponse;
+    type Event = StartEvent;
+    type SinkEvent = Self::Event;
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ForcedAttemptChild", id = %id)
+    }
+
+    async fn post_stop(
+        &mut self,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.hooks.child_stops.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ForcedAttemptChild {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: StartMessage,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<StartResponse, Error> {
+        Ok(StartResponse::Pong)
+    }
+}
+
+#[derive(Clone)]
+struct ForcedCleanupParent {
+    hooks: Arc<ForcedCleanupHooks>,
+}
+
+impl NotPersistentActor for ForcedCleanupParent {}
+
+#[async_trait]
+impl Actor for ForcedCleanupParent {
+    type Message = RestartMessage;
+    type Response = RestartResponse;
+    type Event = RestartEvent;
+    type SinkEvent = Self::Event;
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ForcedCleanupParent", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        ctx.create_child(
+            "forced_cleanup_child",
+            ForcedCleanupActor {
+                hooks: Arc::clone(&self.hooks),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ForcedCleanupParent {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: RestartMessage,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<RestartResponse, Error> {
+        Ok(RestartResponse::Pong(0))
+    }
+
+    async fn on_child_fault(
+        &mut self,
+        _error: Error,
+        _ctx: &mut ActorContext<Self>,
+    ) -> ChildAction {
+        ChildAction::Restart
+    }
+}
+
+#[derive(Clone)]
+struct ForcedCleanupActor {
+    hooks: Arc<ForcedCleanupHooks>,
+}
+
+impl NotPersistentActor for ForcedCleanupActor {}
+
+#[async_trait]
+impl Actor for ForcedCleanupActor {
+    type Message = RestartMessage;
+    type Response = RestartResponse;
+    type Event = RestartEvent;
+    type SinkEvent = Self::Event;
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ForcedCleanupActor", id = %id)
+    }
+
+    fn supervision_strategy() -> SupervisionStrategy {
+        SupervisionStrategy::Retry(Strategy::NoInterval(
+            NoIntervalStrategy::new(2),
+        ))
+    }
+
+    async fn pre_restart(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        let attempt =
+            self.hooks.restart_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let child = ForcedAttemptChild {
+            hooks: Arc::clone(&self.hooks),
+        };
+        if let Err(error) = ctx.create_child("attempt_child", child).await {
+            if matches!(error, Error::Exists { .. }) {
+                self.hooks.saw_exists.store(true, Ordering::SeqCst);
+            }
+            return Err(error);
+        }
+
+        let task_hooks = Arc::clone(&self.hooks);
+        let _task = ctx.spawn(async move {
+            let _guard = ForcedTaskGuard(Arc::clone(&task_hooks));
+            task_hooks.task_started.notify_one();
+            std::future::pending::<()>().await;
+        });
+        self.hooks.task_started.notified().await;
+
+        if attempt == 1 {
+            Err(Error::FunctionalCritical {
+                description: "intentional forced restart failure".to_owned(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ForcedCleanupActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: RestartMessage,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<RestartResponse, Error> {
+        match msg {
+            RestartMessage::Ping => Ok(RestartResponse::Pong(0)),
+            RestartMessage::Fail => {
+                ctx.get_parent::<ForcedCleanupParent>()
+                    .await?
+                    .emit_fail(Error::FunctionalCritical {
+                        description: "request forced cleanup restart"
+                            .to_owned(),
+                    })
+                    .await?;
+                Ok(RestartResponse::RestartScheduled)
+            }
+        }
+    }
+}
+
+#[test(tokio::test)]
+async fn test_forced_restart_failure_cleans_children_and_tasks() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let hooks = Arc::new(ForcedCleanupHooks::default());
+    let _parent = system
+        .create_root_actor(
+            "forced-cleanup-parent",
+            ForcedCleanupParent {
+                hooks: Arc::clone(&hooks),
+            },
+        )
+        .await
+        .unwrap();
+    let actor: ActorRef<ForcedCleanupActor> = system
+        .get_actor(&ActorPath::from(
+            "/user/forced-cleanup-parent/forced_cleanup_child",
+        ))
+        .await
+        .unwrap();
+
+    actor.tell(RestartMessage::Fail).await.unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        actor.ask(RestartMessage::Ping),
+    )
+    .await
+    .expect("forced restart must finish")
+    .expect("actor must answer after the retry");
+    assert!(matches!(response, RestartResponse::Pong(_)));
+    assert_eq!(hooks.restart_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        !hooks.saw_exists.load(Ordering::SeqCst),
+        "the retry must not inherit the failed attempt's child"
+    );
+    assert_eq!(
+        hooks.child_stops.load(Ordering::SeqCst),
+        1,
+        "the failed attempt's child must close exactly once"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while hooks.task_drops.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the failed attempt's task must be aborted");
+    assert_eq!(hooks.task_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.restart_calls.load(Ordering::SeqCst), 2);
+
+    assert_eq!(harness.shutdown().await, ShutdownReason::Graceful);
+}
+
+struct SyncBlockingStartActor {
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
+    block: bool,
+    tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    pings: Arc<AtomicUsize>,
+}
+
+impl NotPersistentActor for SyncBlockingStartActor {}
+
+#[async_trait]
+impl Actor for SyncBlockingStartActor {
+    type Message = StartMessage;
+    type Response = StartResponse;
+    type Event = StartEvent;
+    type SinkEvent = StartEvent;
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("SyncBlockingStartActor", id = %id)
+    }
+
+    fn startup_timeout() -> Option<Duration> {
+        Some(Duration::from_millis(20))
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        if !self.block {
+            return Ok(());
+        }
+        for _ in 0..2 {
+            let handle = ctx.spawn(async move {
+                std::future::pending::<()>().await;
+            });
+            self.tasks.lock().unwrap().push(handle);
+        }
+        ctx.schedule(Duration::from_millis(5), StartMessage::Ping)?;
+        self.entered.wait();
+        // Tokio cannot drop this future while the synchronous wait is stuck.
+        self.release.wait();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for SyncBlockingStartActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: StartMessage,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<StartResponse, Error> {
+        self.pings.fetch_add(1, Ordering::SeqCst);
+        Ok(StartResponse::Pong)
+    }
+}
+
+async fn wait_at_sync_barrier(barrier: Arc<Barrier>) {
+    tokio::task::spawn_blocking(move || barrier.wait())
+        .await
+        .expect("barrier task");
+}
+
+#[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn test_sync_startup_timeout_reserves_path_until_real_cleanup() {
+    let harness = TestSystem::start();
+    let system = harness.system().clone();
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pings = Arc::new(AtomicUsize::new(0));
+    let creating = tokio::spawn({
+        let system = system.clone();
+        let actor = SyncBlockingStartActor {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            block: true,
+            tasks: Arc::clone(&tasks),
+            pings: Arc::clone(&pings),
+        };
+        async move { system.create_root_actor("sync-start", actor).await }
+    });
+    wait_at_sync_barrier(Arc::clone(&entered)).await;
+    let result = creating.await.expect("creation task");
+    assert!(matches!(result, Err(Error::Timeout { .. })));
+
+    let path = ActorPath::from("/user/sync-start");
+    let old: ActorRef<SyncBlockingStartActor> = system
+        .get_actor(&path)
+        .await
+        .expect("blocked actor stays registered");
+    let duplicate = system
+        .create_root_actor(
+            "sync-start",
+            SyncBlockingStartActor {
+                entered: Arc::new(Barrier::new(2)),
+                release: Arc::new(Barrier::new(2)),
+                block: false,
+                tasks: Arc::clone(&tasks),
+                pings: Arc::clone(&pings),
+            },
+        )
+        .await;
+    assert!(matches!(duplicate, Err(Error::Exists { .. })));
+
+    wait_at_sync_barrier(release).await;
+    tokio::time::timeout(Duration::from_secs(2), old.closed())
+        .await
+        .expect("cleanup must finish after releasing synchronous code");
+    assert!(tasks.lock().unwrap().iter().all(|task| task.is_finished()));
+    assert!(matches!(
+        system.get_actor::<SyncBlockingStartActor>(&path).await,
+        Err(Error::NotFound { .. })
+    ));
+
+    let new = system
+        .create_root_actor(
+            "sync-start",
+            SyncBlockingStartActor {
+                entered: Arc::new(Barrier::new(2)),
+                release: Arc::new(Barrier::new(2)),
+                block: false,
+                tasks: Arc::clone(&tasks),
+                pings: Arc::clone(&pings),
+            },
+        )
+        .await
+        .expect("path is reusable only after cleanup");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        pings.load(Ordering::SeqCst),
+        0,
+        "the old periodic timer reached the new incarnation"
+    );
+    new.ask_stop().await.unwrap();
+    harness.shutdown().await;
+}
+
+struct SyncBlockingRoot {
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
+}
+
+impl NotPersistentActor for SyncBlockingRoot {}
+
+#[async_trait]
+impl Actor for SyncBlockingRoot {
+    type Message = StopControl;
+    type Response = ();
+    type Event = StopEvent;
+    type SinkEvent = StopEvent;
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("SyncBlockingRoot", id = %id)
+    }
+
+    fn stop_timeout() -> Option<Duration> {
+        Some(Duration::from_millis(20))
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for SyncBlockingRoot {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: StopControl,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.entered.wait();
+        self.release.wait();
+        Ok(())
+    }
+}
+
+#[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn test_sync_root_shutdown_is_incomplete_until_cleanup_finishes() {
+    let mut handle = spawn_system();
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let root = handle
+        .system
+        .create_root_actor(
+            "sync-blocked-root",
+            SyncBlockingRoot {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        )
+        .await
+        .unwrap();
+    root.tell(StopControl::BlockChild).await.unwrap();
+    wait_at_sync_barrier(Arc::clone(&entered)).await;
+
+    handle.system.stop_system();
+    let reason =
+        tokio::time::timeout(Duration::from_secs(3), &mut handle.runner)
+            .await
+            .expect("shutdown must report its deadline")
+            .expect("system runner");
+    assert_eq!(reason, ShutdownReason::Incomplete);
+    assert_eq!(reason.exit_code(), 2);
+    assert!(!root.is_closed());
+    assert!(
+        handle
+            .system
+            .get_actor::<SyncBlockingRoot>(&root.path())
+            .await
+            .is_ok(),
+        "a synchronously blocked runner must retain its registry entry"
+    );
+
+    wait_at_sync_barrier(release).await;
+    tokio::time::timeout(Duration::from_secs(2), root.closed())
+        .await
+        .expect("closed must finish after the synchronous block is released");
+    assert!(matches!(
+        handle
+            .system
+            .get_actor::<SyncBlockingRoot>(&root.path())
+            .await,
+        Err(Error::NotFound { .. })
+    ));
 }

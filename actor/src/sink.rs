@@ -252,6 +252,17 @@ struct PumpContext {
     name: Arc<str>,
     semaphore: Arc<RwLock<Arc<Semaphore>>>,
     counters: SinkCounters,
+    clean: Arc<AtomicBool>,
+}
+
+/// Small context owned by the dispatcher while it runs user filters.
+///
+/// Like [`PumpContext`], this shares individual fields rather than keeping
+/// the whole [`SinkInner`] alive across arbitrary subscriber code.
+struct DispatcherContext {
+    name: Arc<str>,
+    counters: SinkCounters,
+    clean: Arc<AtomicBool>,
 }
 
 impl PumpContext {
@@ -300,7 +311,7 @@ struct SinkInner<E: Event> {
     /// Serializes `add` against the Open -> Closing transition.
     lifecycle: Mutex<()>,
     closed: tokio::sync::Notify,
-    clean: AtomicBool,
+    clean: Arc<AtomicBool>,
 }
 
 /// A subscriber entry with its dedicated delivery pump.
@@ -429,26 +440,25 @@ async fn deliver<E: Event>(
 
 /// Spawns the delivery pump for one subscriber.
 ///
-/// The pump upgrades the sink `Weak` once to build its small context and
-/// then drops it: it never keeps the sink alive across awaits.
+/// The small context is built while `inner` is guaranteed alive. Waiting for
+/// the first poll to upgrade a `Weak` would drop already accepted events when
+/// the last `Sink` was closed immediately after registration.
 fn spawn_pump<E: Event>(
-    weak: std::sync::Weak<SinkInner<E>>,
+    inner: &Arc<SinkInner<E>>,
     mut receiver: tokio::sync::mpsc::Receiver<Arc<E>>,
     entry: SinkEntry<E>,
 ) -> JoinHandle<()> {
+    let ctx = PumpContext {
+        name: Arc::clone(&inner.name),
+        semaphore: Arc::clone(&inner.semaphore),
+        counters: inner.counters.clone(),
+        clean: Arc::clone(&inner.clean),
+    };
     tokio::spawn(async move {
-        let Some(inner) = weak.upgrade() else {
-            return;
-        };
-        let ctx = PumpContext {
-            name: Arc::clone(&inner.name),
-            semaphore: Arc::clone(&inner.semaphore),
-            counters: inner.counters.clone(),
-        };
-        drop(inner);
-
         while let Some(event) = receiver.recv().await {
-            let _ = deliver(&ctx, &entry, event).await;
+            if !deliver(&ctx, &entry, event).await {
+                ctx.clean.store(false, Ordering::SeqCst);
+            }
         }
     })
 }
@@ -738,23 +748,31 @@ impl<E: Event> Sink<E> {
             // own queue; the dispatcher never blocks on delivery.
             let handle = tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
-                    let Some(inner) = weak.upgrade() else {
-                        break;
-                    };
-                    // Snapshot the subscriber list first: filters are
-                    // user code and must not run under the entries lock.
-                    let snapshot: Vec<(
-                        SinkEntry<E>,
-                        tokio::sync::mpsc::Sender<Arc<E>>,
-                    )> = {
-                        let entries = inner
-                            .entries
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner());
-                        entries
-                            .iter()
-                            .map(|s| (s.entry.clone(), s.sender.clone()))
-                            .collect()
+                    let (ctx, snapshot) = {
+                        let Some(inner) = weak.upgrade() else {
+                            break;
+                        };
+                        let ctx = DispatcherContext {
+                            name: Arc::clone(&inner.name),
+                            counters: inner.counters.clone(),
+                            clean: Arc::clone(&inner.clean),
+                        };
+                        // Filters are user code: snapshot the entries and
+                        // drop `inner` before invoking any of them.
+                        let snapshot: Vec<(
+                            SinkEntry<E>,
+                            tokio::sync::mpsc::Sender<Arc<E>>,
+                        )> = {
+                            let entries = inner
+                                .entries
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner());
+                            entries
+                                .iter()
+                                .map(|s| (s.entry.clone(), s.sender.clone()))
+                                .collect()
+                        };
+                        (ctx, snapshot)
                     };
                     let targets: Vec<(
                         tokio::sync::mpsc::Sender<Arc<E>>,
@@ -769,12 +787,12 @@ impl<E: Event> Sink<E> {
                             )
                             .unwrap_or_else(|_| {
                                 error!(
-                                    sink = %inner.name,
+                                    sink = %ctx.name,
                                     subscriber = %entry.id,
                                     "Subscriber filter panicked; skipping \
                                      event for this subscriber"
                                 );
-                                inner.counters.inc_delivery_failure();
+                                ctx.counters.inc_delivery_failure();
                                 false
                             })
                         })
@@ -788,17 +806,19 @@ impl<E: Event> Sink<E> {
                             use tokio::sync::mpsc::error::TrySendError;
                             match send_err {
                                 TrySendError::Full(_) => {
-                                    inner.counters.inc_dropped_full();
+                                    ctx.clean.store(false, Ordering::SeqCst);
+                                    ctx.counters.inc_dropped_full();
                                     warn!(
-                                        sink = %inner.name,
+                                        sink = %ctx.name,
                                         subscriber = %id,
                                         "Subscriber queue full, event dropped"
                                     );
                                 }
                                 TrySendError::Closed(_) => {
-                                    inner.counters.inc_dropped_closed();
+                                    ctx.clean.store(false, Ordering::SeqCst);
+                                    ctx.counters.inc_dropped_closed();
                                     warn!(
-                                        sink = %inner.name,
+                                        sink = %ctx.name,
                                         subscriber = %id,
                                         "Subscriber pump closed, event dropped"
                                     );
@@ -822,7 +842,7 @@ impl<E: Event> Sink<E> {
                 state: AtomicU8::new(SINK_OPEN),
                 lifecycle: Mutex::new(()),
                 closed: tokio::sync::Notify::new(),
-                clean: AtomicBool::new(true),
+                clean: Arc::new(AtomicBool::new(true)),
             }
         });
 
@@ -897,8 +917,7 @@ impl<E: Event> Sink<E> {
         }
         let (sender, receiver) =
             tokio::sync::mpsc::channel::<Arc<E>>(self.inner.buffer_capacity);
-        let handle =
-            spawn_pump(Arc::downgrade(&self.inner), receiver, entry.clone());
+        let handle = spawn_pump(&self.inner, receiver, entry.clone());
         self.inner
             .entries
             .write()
@@ -1101,7 +1120,7 @@ impl<E: Event> Sink<E> {
             .unwrap_or_else(|e| e.into_inner())
             .take();
 
-        let mut clean = true;
+        let mut clean = self.inner.clean.load(Ordering::SeqCst);
         if let Some(mut handle) = worker {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1193,6 +1212,7 @@ impl<E: Event> Sink<E> {
             }
         }
 
+        clean &= self.inner.clean.load(Ordering::SeqCst);
         self.inner.clean.store(clean, Ordering::SeqCst);
         self.inner.state.store(SINK_CLOSED, Ordering::SeqCst);
         shutdown_guard.completed = true;
@@ -1733,7 +1753,7 @@ mod tests {
             waiters.spawn(async move { sink.shutdown(deadline).await });
         }
 
-        release.notify_waiters();
+        release.notify_one();
         let first = tokio::time::timeout(Duration::from_secs(2), first)
             .await
             .expect("first shutdown must finish")
@@ -1745,6 +1765,63 @@ mod tests {
                 "concurrent shutdown must share the clean result"
             );
         }
+    }
+
+    struct ReleaseAllSubscriber {
+        started: Arc<AtomicUsize>,
+        release: Arc<tokio::sync::Notify>,
+        open: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Subscriber<()> for ReleaseAllSubscriber {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            if !self.open.load(Ordering::SeqCst) {
+                self.release.notified().await;
+                self.open.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_reports_late_pump_drop() {
+        let sink = test_sink_with_buffer::<()>("drop", None, 1).expect("sink");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        sink.add(
+            "gate",
+            ReleaseAllSubscriber {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                open,
+            },
+        )
+        .expect("gate subscriber");
+        sink.send(Arc::new(()));
+        let start_deadline = Instant::now() + Duration::from_secs(1);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < start_deadline);
+            tokio::task::yield_now().await;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while sink.inner.clean.load(Ordering::SeqCst)
+            && Instant::now() < deadline
+        {
+            sink.send(Arc::new(()));
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !sink.inner.clean.load(Ordering::SeqCst),
+            "a dispatcher-accepted event dropped at the pump must mark the sink dirty"
+        );
+
+        release.notify_one();
+        let shutdown_deadline = Instant::now() + Duration::from_secs(2);
+        assert!(!sink.shutdown(shutdown_deadline).await);
     }
 
     #[tokio::test]
@@ -1806,6 +1883,52 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    struct PermanentErrorSubscriber;
+
+    #[async_trait]
+    impl Subscriber<()> for PermanentErrorSubscriber {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            Err(Error::Functional {
+                description: "permanent subscriber failure".to_owned(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_permanent_subscriber_error_makes_shutdown_unclean() {
+        let sink = test_sink_new::<()>("permanent_error", None).expect("sink");
+        sink.add("failing", PermanentErrorSubscriber)
+            .expect("subscriber registration must succeed");
+        sink.send(Arc::new(()));
+
+        assert!(
+            !sink.shutdown(Instant::now() + Duration::from_secs(2)).await,
+            "a definitive delivery error must make shutdown unclean"
+        );
+    }
+
+    struct PermanentPanicSubscriber;
+
+    #[async_trait]
+    impl Subscriber<()> for PermanentPanicSubscriber {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            panic!("permanent subscriber panic");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_permanent_subscriber_panic_makes_shutdown_unclean() {
+        let sink = test_sink_new::<()>("permanent_panic", None).expect("sink");
+        sink.add("panicking", PermanentPanicSubscriber)
+            .expect("subscriber registration must succeed");
+        sink.send(Arc::new(()));
+
+        assert!(
+            !sink.shutdown(Instant::now() + Duration::from_secs(2)).await,
+            "a definitive delivery panic must make shutdown unclean"
+        );
     }
 
     struct BlockingSubscriber {
@@ -1893,6 +2016,84 @@ mod tests {
         .await
         .expect("a blocked pump must not keep SinkInner alive");
         release.notify_one();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_dropped_sink_is_not_kept_alive_by_blocked_filter() {
+        let sink =
+            test_sink_new::<()>("weak_filter", None).expect("valid sink");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let entered_filter = Arc::clone(&entered);
+        let release_filter = Arc::clone(&release_rx);
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let subscriber = CountingSubscriber {
+            count: Arc::clone(&deliveries),
+        };
+        sink.add_entry(SinkEntry::new("blocking-filter", subscriber).filter(
+            move |_| {
+                entered_filter.notify_one();
+                let _ = release_filter.lock().unwrap().recv();
+                true
+            },
+        ))
+        .expect("valid subscriber");
+        let weak = Arc::downgrade(&sink.inner);
+        sink.send(Arc::new(()));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("dispatcher must enter the filter");
+
+        // The snapshot is already inside the filter. Keep only task handles
+        // and channel endpoints: none of them owns SinkInner.
+        let dispatcher = sink
+            .inner
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("dispatcher handle must be present");
+        let pumps: Vec<ActiveSub<()>> = sink
+            .inner
+            .entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        drop(sink);
+
+        let dropped_while_blocked =
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while weak.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok();
+        release_tx
+            .send(())
+            .expect("filter release must be accepted");
+        assert!(
+            dropped_while_blocked,
+            "a blocked filter must not keep SinkInner alive"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), dispatcher)
+            .await
+            .expect("dispatcher must terminate after filter release")
+            .expect("dispatcher must not panic");
+        for active in pumps {
+            let ActiveSub { sender, handle, .. } = active;
+            drop(sender);
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("subscriber pump must terminate after filter release")
+                .expect("subscriber pump must not panic");
+        }
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(weak.upgrade().is_none());
     }
 }
 

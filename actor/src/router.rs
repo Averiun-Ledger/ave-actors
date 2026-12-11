@@ -140,10 +140,15 @@ impl<W: Actor + Handler<W> + NotPersistentActor> std::fmt::Debug for Router<W> {
 
 impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
     /// Routes over already-running workers.
-    pub const fn new(
-        workers: Vec<ActorRef<W>>,
-        strategy: RoutingStrategy,
-    ) -> Self {
+    ///
+    /// Duplicate handles for the same `(path, instance)` are collapsed to
+    /// the first occurrence so a router cannot deliver twice to one worker.
+    pub fn new(workers: Vec<ActorRef<W>>, strategy: RoutingStrategy) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let workers = workers
+            .into_iter()
+            .filter(|worker| seen.insert((worker.path(), worker.instance_id())))
+            .collect();
         Self {
             workers,
             pending: Vec::new(),
@@ -234,9 +239,13 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
         })
     }
 
-    fn live_workers(&mut self) -> Vec<ActorRef<W>> {
+    fn broadcast_workers(&mut self) -> Vec<ActorRef<W>> {
+        // Preserve the current membership for this fanout so stopped workers
+        // are reported as failed deliveries. Prune only after taking the
+        // snapshot; dropping their handles first would erase that evidence.
+        let workers = self.workers.clone();
         self.prune_closed();
-        self.workers.clone()
+        workers
     }
 }
 
@@ -336,7 +345,7 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
         match msg {
             RouterMsg::Route(inner) => {
                 if self.strategy == RoutingStrategy::Broadcast {
-                    let workers = self.live_workers();
+                    let workers = self.broadcast_workers();
                     return broadcast(workers, inner)
                         .await
                         .map(RouterResponse::Routed);
@@ -349,7 +358,7 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
             }
             RouterMsg::RouteAsync(inner) => {
                 if self.strategy == RoutingStrategy::Broadcast {
-                    let workers = self.live_workers();
+                    let workers = self.broadcast_workers();
                     if workers.is_empty() {
                         return Self::no_workers();
                     }
@@ -370,7 +379,7 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
             }
             RouterMsg::RouteTell(inner) => {
                 let workers = if self.strategy == RoutingStrategy::Broadcast {
-                    self.live_workers()
+                    self.broadcast_workers()
                 } else {
                     self.pick().into_iter().collect()
                 };
@@ -483,49 +492,202 @@ async fn broadcast<W: Actor + Handler<W> + NotPersistentActor>(
         return Router::<W>::no_workers();
     }
     let mut receivers = Vec::with_capacity(workers.len());
+    let mut delivered = Vec::with_capacity(workers.len());
     let mut failed = Vec::new();
     for worker in workers {
         let path = worker.path();
         match worker.enqueue_ask(message.clone()).await {
-            Ok(receiver) => receivers.push((path, receiver)),
-            Err(err) => failed.push((path, err.to_string())),
+            Ok(receiver) => {
+                delivered.push(path.clone());
+                receivers.push((path, receiver));
+            }
+            Err(err) => {
+                record_broadcast_failure(&mut failed, path, err.to_string())
+            }
         }
-    }
-    if receivers.is_empty() {
-        return Err(Error::PartialDelivery {
-            delivered: Vec::new(),
-            failed,
-        });
     }
 
     let mut set = tokio::task::JoinSet::new();
+    let mut task_paths = std::collections::HashMap::new();
     for (path, receiver) in receivers {
-        set.spawn(async move { (path, receiver.await) });
+        let task = set.spawn(receiver);
+        task_paths.insert(task.id(), path);
     }
-    let mut last_error = None;
-    while let Some(outcome) = set.join_next().await {
+    while let Some(outcome) = set.join_next_with_id().await {
         match outcome {
-            Ok((_path, Ok(Ok(response)))) => {
+            Ok((id, Ok(Ok(response)))) => {
+                task_paths.remove(&id);
                 set.abort_all();
                 return Ok(response);
             }
-            Ok((_path, Ok(Err(error)))) => last_error = Some(error),
-            Ok((_path, Err(recv_error))) => {
-                last_error = Some(Error::Send {
+            Ok((id, Ok(Err(error)))) => {
+                let path = task_paths
+                    .remove(&id)
+                    .unwrap_or_else(|| ActorPath::from("/"));
+                record_broadcast_failure(&mut failed, path, error.to_string());
+            }
+            Ok((id, Err(recv_error))) => {
+                let path = task_paths
+                    .remove(&id)
+                    .unwrap_or_else(|| ActorPath::from("/"));
+                let error = Error::Send {
                     reason: recv_error.to_string(),
-                });
+                };
+                record_broadcast_failure(&mut failed, path, error.to_string());
             }
             Err(join_error) => {
-                last_error = Some(Error::Functional {
-                    description: format!(
-                        "broadcast worker panicked: {join_error}"
-                    ),
-                });
+                let path = task_paths
+                    .remove(&join_error.id())
+                    .unwrap_or_else(|| ActorPath::from("/"));
+                record_broadcast_failure(
+                    &mut failed,
+                    path,
+                    format!("broadcast worker task failed: {join_error}"),
+                );
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| Error::PartialDelivery {
-        delivered: Vec::new(),
-        failed,
-    }))
+
+    delivered.sort();
+    failed.sort_by(|a, b| a.0.cmp(&b.0));
+    Err(Error::PartialDelivery { delivered, failed })
+}
+
+fn record_broadcast_failure(
+    failed: &mut Vec<(ActorPath, String)>,
+    path: ActorPath,
+    reason: String,
+) {
+    warn!(
+        worker = %path,
+        error = %reason,
+        "Router broadcast delivery failed"
+    );
+    failed.push((path, reason));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TestProbe, TestSystem};
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct RejectWorker;
+
+    impl NotPersistentActor for RejectWorker {}
+
+    #[async_trait::async_trait]
+    impl Actor for RejectWorker {
+        type Message = ();
+        type Response = ();
+        type Event = ();
+        type SinkEvent = ();
+        type ChildError = Error;
+        type ChildFault = Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            tracing::info_span!("RejectWorker", id = %id)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Handler<Self> for RejectWorker {
+        async fn handle_message(
+            &mut self,
+            _sender: ActorPath,
+            _msg: (),
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            Err(Error::Functional {
+                description: "intentional broadcast rejection".to_owned(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_succeeds_with_healthy_and_stopped_workers() {
+        let harness = TestSystem::start();
+        let healthy_probe = TestProbe::<()>::new();
+        let healthy = healthy_probe
+            .spawn(harness.system(), "healthy")
+            .await
+            .unwrap();
+        let stopped_probe = TestProbe::<()>::new();
+        let stopped = stopped_probe
+            .spawn(harness.system(), "stopped")
+            .await
+            .unwrap();
+        stopped.ask_stop().await.unwrap();
+
+        let response = broadcast(vec![healthy, stopped], ()).await;
+        assert!(response.is_ok(), "healthy response must win: {response:?}");
+        healthy_probe
+            .expect_msg(Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_without_available_workers_is_partial_delivery() {
+        let harness = TestSystem::start();
+        let first_probe = TestProbe::<()>::new();
+        let first = first_probe
+            .spawn(harness.system(), "first-stopped")
+            .await
+            .unwrap();
+        let second_probe = TestProbe::<()>::new();
+        let second = second_probe
+            .spawn(harness.system(), "second-stopped")
+            .await
+            .unwrap();
+        let first_path = first.path();
+        let second_path = second.path();
+        first.ask_stop().await.unwrap();
+        second.ask_stop().await.unwrap();
+
+        let error = broadcast(vec![first, second], ()).await.unwrap_err();
+        match error {
+            Error::PartialDelivery { delivered, failed } => {
+                assert!(delivered.is_empty());
+                assert_eq!(failed.len(), 2);
+                assert!(failed.iter().any(|(path, _)| path == &first_path));
+                assert!(failed.iter().any(|(path, _)| path == &second_path));
+            }
+            other => panic!("expected PartialDelivery, got {other:?}"),
+        }
+
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_worker_error_is_partial_delivery() {
+        let harness = TestSystem::start();
+        let worker = harness
+            .system()
+            .create_root_actor("reject", RejectWorker)
+            .await
+            .unwrap();
+        let path = worker.path();
+
+        let error = broadcast(vec![worker], ()).await.unwrap_err();
+        match error {
+            Error::PartialDelivery { delivered, failed } => {
+                assert_eq!(delivered, vec![path.clone()]);
+                assert_eq!(failed.len(), 1);
+                assert_eq!(failed[0].0, path);
+                assert!(
+                    failed[0].1.contains("intentional broadcast rejection")
+                );
+            }
+            other => panic!("expected PartialDelivery, got {other:?}"),
+        }
+
+        harness.shutdown().await;
+    }
 }
