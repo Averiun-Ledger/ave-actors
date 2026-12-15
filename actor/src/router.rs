@@ -481,16 +481,28 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
     }
 }
 
+/// Maximum number of response receivers polled concurrently by a
+/// broadcast. Enqueues stay unbounded: every worker still accepts the
+/// message before any response is awaited.
+const ROUTER_RESPONSE_LIMIT: usize = 64;
+
 /// Broadcasts to `workers`: enqueue on every worker first, then race the
-/// responses. A fast response can no longer cancel a slow worker's pending
-/// enqueue.
-async fn broadcast<W: Actor + Handler<W> + NotPersistentActor>(
+/// responses with at most `limit` receiver tasks alive at once.
+async fn broadcast_with_limit<W>(
     workers: Vec<ActorRef<W>>,
     message: W::Message,
-) -> Result<W::Response, Error> {
+    limit: usize,
+    #[cfg(test)] tracker: Option<ResponseTracker>,
+) -> Result<W::Response, Error>
+where
+    W: Actor + Handler<W> + NotPersistentActor,
+{
     if workers.is_empty() {
         return Router::<W>::no_workers();
     }
+    // The constant and tests always pass a positive limit; keep the loop
+    // making progress even if a future caller passes zero.
+    let limit = limit.max(1);
     let mut receivers = Vec::with_capacity(workers.len());
     let mut delivered = Vec::with_capacity(workers.len());
     let mut failed = Vec::new();
@@ -507,17 +519,32 @@ async fn broadcast<W: Actor + Handler<W> + NotPersistentActor>(
         }
     }
 
+    let mut pending = receivers.into_iter();
     let mut set = tokio::task::JoinSet::new();
     let mut task_paths = std::collections::HashMap::new();
-    for (path, receiver) in receivers {
-        let task = set.spawn(receiver);
-        task_paths.insert(task.id(), path);
-    }
-    while let Some(outcome) = set.join_next_with_id().await {
+    loop {
+        while set.len() < limit {
+            let Some((path, receiver)) = pending.next() else {
+                break;
+            };
+            #[cfg(test)]
+            let task_tracker = tracker.clone();
+            #[cfg(test)]
+            let task = set.spawn(async move {
+                let _guard = task_tracker.map(ActiveResponseGuard::enter);
+                receiver.await
+            });
+            #[cfg(not(test))]
+            let task = set.spawn(receiver);
+            task_paths.insert(task.id(), path);
+        }
+        let Some(outcome) = set.join_next_with_id().await else {
+            break;
+        };
         match outcome {
             Ok((id, Ok(Ok(response)))) => {
                 task_paths.remove(&id);
-                set.abort_all();
+                set.shutdown().await;
                 return Ok(response);
             }
             Ok((id, Ok(Err(error)))) => {
@@ -553,6 +580,69 @@ async fn broadcast<W: Actor + Handler<W> + NotPersistentActor>(
     Err(Error::PartialDelivery { delivered, failed })
 }
 
+/// Broadcasts to `workers`: enqueue on every worker first, then race the
+/// responses. A fast response can no longer cancel a slow worker's pending
+/// enqueue.
+async fn broadcast<W: Actor + Handler<W> + NotPersistentActor>(
+    workers: Vec<ActorRef<W>>,
+    message: W::Message,
+) -> Result<W::Response, Error> {
+    broadcast_with_limit(
+        workers,
+        message,
+        ROUTER_RESPONSE_LIMIT,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+/// Per-broadcast response counters, valid across runtime worker threads.
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct ResponseTracker {
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    max_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl ResponseTracker {
+    fn max_active(&self) -> usize {
+        self.max_active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn active(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Test-only guard that tracks how many receiver tasks are alive.
+#[cfg(test)]
+struct ActiveResponseGuard(ResponseTracker);
+
+#[cfg(test)]
+impl ActiveResponseGuard {
+    fn enter(tracker: ResponseTracker) -> Self {
+        let current = tracker
+            .active
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        tracker
+            .max_active
+            .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+        Self(tracker)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ActiveResponseGuard {
+    fn drop(&mut self) {
+        self.0
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn record_broadcast_failure(
     failed: &mut Vec<(ActorPath, String)>,
     path: ActorPath,
@@ -570,7 +660,51 @@ fn record_broadcast_failure(
 mod tests {
     use super::*;
     use crate::{TestProbe, TestSystem};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[derive(Clone)]
+    struct GateWorker {
+        started: Arc<AtomicUsize>,
+        delivered: Arc<AtomicUsize>,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl NotPersistentActor for GateWorker {}
+
+    #[async_trait::async_trait]
+    impl Actor for GateWorker {
+        type Message = ();
+        type Response = ();
+        type Event = ();
+        type SinkEvent = ();
+        type ChildError = Error;
+        type ChildFault = Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            tracing::info_span!("GateWorker", id = %id)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Handler<Self> for GateWorker {
+        async fn handle_message(
+            &mut self,
+            _sender: ActorPath,
+            _msg: (),
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let mut release = self.release.clone();
+            let _ = release.wait_for(|open| *open).await;
+            self.delivered.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     #[derive(Clone)]
     struct RejectWorker;
@@ -606,6 +740,136 @@ mod tests {
                 description: "intentional broadcast rejection".to_owned(),
             })
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_broadcast_window_bounds_live_response_tasks() {
+        let harness = TestSystem::start();
+        let started = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let mut workers = Vec::new();
+        for index in 0..64 {
+            let worker = harness
+                .system()
+                .create_root_actor(
+                    &format!("gate-{index}"),
+                    GateWorker {
+                        started: Arc::clone(&started),
+                        delivered: Arc::clone(&delivered),
+                        release: release_rx.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            workers.push(worker);
+        }
+
+        for limit in [1usize, 4, 16, 64, 256] {
+            let tracker = ResponseTracker::default();
+            release_tx
+                .send(false)
+                .expect("release receivers stay alive");
+            let before_started = started.load(Ordering::SeqCst);
+            let before_delivered = delivered.load(Ordering::SeqCst);
+            let broadcast = tokio::spawn({
+                let workers = workers.clone();
+                let tracker = tracker.clone();
+                async move {
+                    broadcast_with_limit(workers, (), limit, Some(tracker))
+                        .await
+                }
+            });
+
+            let expected = limit.min(workers.len());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while started.load(Ordering::SeqCst)
+                    < before_started + workers.len()
+                    || tracker.max_active() < expected
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all enqueues and the full window must start");
+
+            release_tx.send(true).expect("release receivers stay alive");
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), broadcast)
+                    .await
+                    .expect("broadcast must finish")
+                    .expect("broadcast task must not panic");
+            assert!(result.is_ok(), "healthy broadcast must resolve");
+            assert_eq!(
+                tracker.max_active(),
+                expected,
+                "the window must fill to its bound and never exceed it"
+            );
+            assert_eq!(
+                tracker.active(),
+                0,
+                "every response wait must finish before completion"
+            );
+
+            let target = before_delivered + workers.len();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while delivered.load(Ordering::SeqCst) < target {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all workers must process the broadcast");
+            assert_eq!(delivered.load(Ordering::SeqCst), target);
+        }
+
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_window_drains_all_failures() {
+        let harness = TestSystem::start();
+        let mut workers = Vec::new();
+        for index in 0..64 {
+            let worker = harness
+                .system()
+                .create_root_actor(&format!("reject-{index}"), RejectWorker)
+                .await
+                .unwrap();
+            workers.push(worker);
+        }
+
+        for limit in [1usize, 4, 16, 64] {
+            let tracker = ResponseTracker::default();
+            let error = broadcast_with_limit(
+                workers.clone(),
+                (),
+                limit,
+                Some(tracker.clone()),
+            )
+            .await
+            .expect_err("every worker rejects");
+            match error {
+                Error::PartialDelivery { delivered, failed } => {
+                    assert_eq!(delivered.len(), workers.len());
+                    assert_eq!(failed.len(), workers.len());
+                    assert!(
+                        failed
+                            .windows(2)
+                            .all(|pair| { pair[0].0 <= pair[1].0 })
+                    );
+                }
+                other => panic!("expected PartialDelivery, got {other:?}"),
+            }
+            assert!(
+                tracker.max_active() <= limit,
+                "window bound {} exceeded",
+                limit
+            );
+            assert!(tracker.max_active() >= 1);
+            assert_eq!(tracker.active(), 0);
+        }
+
+        harness.shutdown().await;
     }
 
     #[tokio::test]

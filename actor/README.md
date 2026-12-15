@@ -239,6 +239,11 @@ ctx.publish_filtered(|name| name.starts_with("ops"), MyEvent::SomethingHappened)
 method.  Returning an `Err` triggers the sink's retry policy (if any) without
 stopping the actor.
 
+Repeated diagnostics are aggregated per sink and category/subscriber for one
+second. The first occurrence is logged immediately and a summary is emitted by
+the next diagnostic after that window expires and once during shutdown.
+Delivery counters and shutdown results are not affected by log aggregation.
+
 ---
 
 ## Actor paths

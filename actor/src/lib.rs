@@ -43,7 +43,7 @@ pub use retries::{
     RetryCompletion, RetryMessage, RetryOutcome,
 };
 pub use router::{Router, RouterMsg, RouterResponse, RoutingStrategy};
-pub use selection::ActorSelection;
+pub use selection::{ActorSelection, path_matches};
 pub use supervision::{
     CustomIntervalStrategy, ExponentialBackoffStrategy, IntervalStrategy,
     NoIntervalStrategy, RetryStrategy, Strategy, SupervisionStrategy,

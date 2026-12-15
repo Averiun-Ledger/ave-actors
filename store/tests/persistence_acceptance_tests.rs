@@ -943,6 +943,7 @@ struct AdoptionState {
     inner: MemoryStore,
     first_get: AtomicBool,
     barrier: Arc<Barrier>,
+    synchronize_first_get: bool,
 }
 
 impl State for AdoptionState {
@@ -951,10 +952,15 @@ impl State for AdoptionState {
     }
 
     fn get(&self) -> Result<Vec<u8>, StoreError> {
-        if self.first_get.swap(false, Ordering::AcqRel) {
+        let current = State::get(&self.inner);
+        // Both adopters must observe the same value before either can CAS.
+        // Gate only the fence: gating snapshots/metadata deadlocks the winner.
+        if self.synchronize_first_get
+            && self.first_get.swap(false, Ordering::AcqRel)
+        {
             self.barrier.wait();
         }
-        State::get(&self.inner)
+        current
     }
 
     fn put(&mut self, data: &[u8]) -> Result<(), StoreError> {
@@ -1002,6 +1008,7 @@ impl DbManager<MemoryStore, AdoptionState> for AdoptionManager {
             inner: self.inner.create_state(name, prefix)?,
             first_get: AtomicBool::new(true),
             barrier: Arc::clone(&self.barrier),
+            synchronize_first_get: name.ends_with("_fence"),
         })
     }
 

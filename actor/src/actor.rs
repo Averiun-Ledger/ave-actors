@@ -593,13 +593,13 @@ where
         event: A::SinkEvent,
     ) {
         let event = Arc::new(event);
-        let sinks: Vec<(String, Sink<A::SinkEvent>)> = self
+        let sinks: Vec<(Arc<str>, Sink<A::SinkEvent>)> = self
             .sinks
             .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .map(|entry| (entry.value().name_arc(), entry.value().clone()))
             .collect();
         for (name, sink) in sinks {
-            if predicate(&name) {
+            if predicate(name.as_ref()) {
                 sink.send(Arc::clone(&event));
             }
         }

@@ -9,59 +9,139 @@ use crate::{
     Actor, ActorPath, ActorRef, Error, Handler, SystemRef,
     actor::validate_timeout,
 };
+use std::sync::Arc;
 use std::time::Duration;
 
 const FANOUT_LIMIT: usize = 16;
 const DEFAULT_TELL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Matches one path segment against a glob-lite pattern.
+/// A compiled path pattern: one compiled segment per non-empty `/` piece.
 ///
-/// `*` matches any (possibly empty) substring: `"pagos-*"` matches
-/// `"pagos-1"` but not `"x-pagos-1"`. A bare `"*"` matches everything,
-/// including empty segments.
-fn segment_matches(pattern: &str, value: &str) -> bool {
-    if !pattern.contains('*') {
-        return pattern == value;
-    }
-    let mut parts = pattern.split('*');
-    let mut rest = value;
-    if !pattern.starts_with('*') {
-        let first = parts.next().unwrap_or("");
-        match rest.strip_prefix(first) {
-            Some(remaining) => rest = remaining,
-            None => return false,
-        }
-    }
-    let mut middle: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
-    // With an anchored end the final part must reach the end of the value,
-    // so it is matched with `ends_with` instead of `find`.
-    let last = if pattern.ends_with('*') {
-        None
-    } else {
-        middle.pop()
-    };
-    for part in &middle {
-        match rest.find(part) {
-            Some(pos) => rest = &rest[pos + part.len()..],
-            None => return false,
-        }
-    }
-    last.is_none_or(|suffix| rest.ends_with(suffix))
+/// Compilation happens once per [`ActorSelection`]; the matcher itself never
+/// allocates. Segment text is owned so a selection does not borrow the
+/// original pattern string.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledPattern {
+    segments: Vec<CompiledSegment>,
 }
 
-/// Matches an actor path against a `/`-separated pattern with the same
-/// segment count, where each segment follows [`segment_matches`].
-pub fn path_matches(pattern: &str, path: &ActorPath) -> bool {
-    let pattern_segments: Vec<&str> =
-        pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let value_segments = path.segments();
-    if pattern_segments.len() != value_segments.len() {
-        return false;
+#[derive(Clone, Debug)]
+enum CompiledSegment {
+    Literal(Box<str>),
+    Glob {
+        prefix: Option<Box<str>>,
+        middle: Vec<Box<str>>,
+        suffix: Option<Box<str>>,
+    },
+}
+
+impl CompiledPattern {
+    pub(crate) fn compile(pattern: &str) -> Self {
+        Self {
+            segments: pattern
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+                .map(CompiledSegment::compile)
+                .collect(),
+        }
     }
-    pattern_segments
-        .iter()
-        .zip(value_segments.iter())
-        .all(|(pat, val)| segment_matches(pat, val))
+
+    pub(crate) fn matches(&self, path: &ActorPath) -> bool {
+        let value_segments = path.segments();
+        if self.segments.len() != value_segments.len() {
+            return false;
+        }
+        self.segments
+            .iter()
+            .zip(value_segments.iter())
+            .all(|(pattern, value)| pattern.matches(value))
+    }
+}
+
+impl CompiledSegment {
+    fn compile(pattern: &str) -> Self {
+        if !pattern.contains('*') {
+            return Self::Literal(pattern.into());
+        }
+        let mut parts = pattern.split('*');
+        let prefix = if pattern.starts_with('*') {
+            None
+        } else {
+            parts.next().map(Into::into)
+        };
+        let mut middle: Vec<Box<str>> = parts
+            .filter(|part| !part.is_empty())
+            .map(Into::into)
+            .collect();
+        // With an anchored end the final part must reach the end of the
+        // value, so it is matched with `ends_with` instead of `find`.
+        let suffix = if pattern.ends_with('*') {
+            None
+        } else {
+            middle.pop()
+        };
+        Self::Glob {
+            prefix,
+            middle,
+            suffix,
+        }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        match self {
+            Self::Literal(literal) => literal.as_ref() == value,
+            Self::Glob {
+                prefix,
+                middle,
+                suffix,
+            } => {
+                let mut rest = value;
+                if let Some(prefix) = prefix {
+                    let Some(remaining) = rest.strip_prefix(prefix.as_ref())
+                    else {
+                        return false;
+                    };
+                    rest = remaining;
+                }
+                for part in middle {
+                    let Some(position) = rest.find(part.as_ref()) else {
+                        return false;
+                    };
+                    rest = &rest[position + part.len()..];
+                }
+                suffix
+                    .as_ref()
+                    .is_none_or(|suffix| rest.ends_with(suffix.as_ref()))
+            }
+        }
+    }
+}
+
+/// Matches an actor path against a `/`-separated glob pattern.
+///
+/// Empty pattern segments are ignored and the remaining segment count must
+/// equal the path's segment count. Within one segment, `*` matches any
+/// possibly empty substring; a bare `*` therefore matches the whole segment.
+///
+/// This helper compiles `pattern` on every call. Reuse an [`ActorSelection`]
+/// when the same pattern is evaluated repeatedly.
+///
+/// # Examples
+///
+/// ```
+/// use ave_actors_actor::{ActorPath, path_matches};
+///
+/// assert!(path_matches(
+///     "/user/worker-*",
+///     &ActorPath::from("/user/worker-1"),
+/// ));
+/// assert!(!path_matches(
+///     "/user/*",
+///     &ActorPath::from("/user/worker-1/extra"),
+/// ));
+/// ```
+pub fn path_matches(pattern: &str, path: &ActorPath) -> bool {
+    CompiledPattern::compile(pattern).matches(path)
 }
 
 /// A lazily-resolved set of actors: either one registry name or all paths
@@ -78,7 +158,7 @@ pub struct ActorSelection {
 #[derive(Clone, Debug)]
 enum SelectionTarget {
     Name(String),
-    Pattern(String),
+    Pattern(Arc<CompiledPattern>),
 }
 
 impl ActorSelection {
@@ -89,10 +169,12 @@ impl ActorSelection {
         }
     }
 
-    pub(crate) const fn by_pattern(system: SystemRef, pattern: String) -> Self {
+    pub(crate) fn by_pattern(system: SystemRef, pattern: String) -> Self {
         Self {
             system,
-            target: SelectionTarget::Pattern(pattern),
+            target: SelectionTarget::Pattern(Arc::new(
+                CompiledPattern::compile(&pattern),
+            )),
         }
     }
 
@@ -237,26 +319,158 @@ impl ActorSelection {
 mod tests {
     use super::*;
 
+    /// Parser used before precompilation, kept only as a test oracle.
+    fn reference_segment_matches(pattern: &str, value: &str) -> bool {
+        if !pattern.contains('*') {
+            return pattern == value;
+        }
+        let mut parts = pattern.split('*');
+        let mut rest = value;
+        if !pattern.starts_with('*') {
+            let first = parts.next().unwrap_or("");
+            match rest.strip_prefix(first) {
+                Some(remaining) => rest = remaining,
+                None => return false,
+            }
+        }
+        let mut middle: Vec<&str> =
+            parts.filter(|part| !part.is_empty()).collect();
+        let last = if pattern.ends_with('*') {
+            None
+        } else {
+            middle.pop()
+        };
+        for part in &middle {
+            match rest.find(part) {
+                Some(pos) => rest = &rest[pos + part.len()..],
+                None => return false,
+            }
+        }
+        last.is_none_or(|suffix| rest.ends_with(suffix))
+    }
+
+    /// Path parser used before precompilation, kept only as a test oracle.
+    fn reference_path_matches(pattern: &str, path: &ActorPath) -> bool {
+        let pattern_segments: Vec<&str> =
+            pattern.split('/').filter(|s| !s.is_empty()).collect();
+        let value_segments = path.segments();
+        if pattern_segments.len() != value_segments.len() {
+            return false;
+        }
+        pattern_segments
+            .iter()
+            .zip(value_segments.iter())
+            .all(|(pat, val)| reference_segment_matches(pat, val))
+    }
+
+    fn compiled_segment(pattern: &str, value: &str) -> bool {
+        let compiled = CompiledSegment::compile(pattern).matches(value);
+        let reference = reference_segment_matches(pattern, value);
+        assert_eq!(
+            compiled, reference,
+            "segment mismatch for pattern {pattern:?} and value {value:?}"
+        );
+        compiled
+    }
+
+    fn assert_path(pattern: &str, path: &str) {
+        let path = ActorPath::from(path);
+        let compiled = CompiledPattern::compile(pattern).matches(&path);
+        let wrapper = path_matches(pattern, &path);
+        let reference = reference_path_matches(pattern, &path);
+        assert_eq!(
+            compiled, reference,
+            "path mismatch for pattern {pattern:?} and path {path:?}"
+        );
+        assert_eq!(
+            wrapper, reference,
+            "public wrapper diverged for {pattern:?} and {path:?}"
+        );
+    }
+
+    fn generated(
+        prefixes: &[&str],
+        alphabet: &[&str],
+        max_len: usize,
+    ) -> Vec<String> {
+        let mut result = prefixes
+            .iter()
+            .map(|prefix| (*prefix).to_owned())
+            .collect::<Vec<_>>();
+        let mut frontier = result.clone();
+        for _ in 0..max_len {
+            let mut next = Vec::new();
+            for base in &frontier {
+                for symbol in alphabet {
+                    next.push(format!("{base}{symbol}"));
+                }
+            }
+            result.extend(next.iter().cloned());
+            frontier = next;
+        }
+        result
+    }
+
     #[test]
     fn test_segment_matches_exact() {
-        assert!(segment_matches("pagos", "pagos"));
-        assert!(!segment_matches("pagos", "pagos-1"));
-        assert!(!segment_matches("pagos-1", "pagos"));
+        assert!(compiled_segment("pagos", "pagos"));
+        assert!(!compiled_segment("pagos", "pagos-1"));
+        assert!(!compiled_segment("pagos-1", "pagos"));
     }
 
     #[test]
     fn test_segment_matches_wildcards() {
-        assert!(segment_matches("*", "anything"));
-        assert!(segment_matches("*", ""));
-        assert!(segment_matches("pagos-*", "pagos-1"));
-        assert!(!segment_matches("pagos-*", "x-pagos-1"));
-        assert!(!segment_matches("pagos-*", "pagos"));
-        assert!(segment_matches("*-worker", "a-worker"));
-        assert!(!segment_matches("*-worker", "a-worker-x"));
-        assert!(segment_matches("*mid*", "amidb"));
-        assert!(!segment_matches("*mid*", "adb"));
-        assert!(segment_matches("a*b*c", "axbyc"));
-        assert!(!segment_matches("a*b*c", "axby"));
+        assert!(compiled_segment("*", "anything"));
+        assert!(compiled_segment("*", ""));
+        assert!(compiled_segment("pagos-*", "pagos-1"));
+        assert!(!compiled_segment("pagos-*", "x-pagos-1"));
+        assert!(!compiled_segment("pagos-*", "pagos"));
+        assert!(compiled_segment("*-worker", "a-worker"));
+        assert!(!compiled_segment("*-worker", "a-worker-x"));
+        assert!(compiled_segment("*mid*", "amidb"));
+        assert!(!compiled_segment("*mid*", "adb"));
+        assert!(compiled_segment("a*b*c", "axbyc"));
+        assert!(!compiled_segment("a*b*c", "axby"));
+        assert!(compiled_segment("**", ""));
+        assert!(compiled_segment("**", "a"));
+        assert!(compiled_segment("a**b", "ab"));
+        assert!(compiled_segment("é*", "é-1"));
+        assert!(compiled_segment("*💸", "x💸"));
+        assert!(!compiled_segment("a*b", "abx"));
+    }
+
+    #[test]
+    fn test_segment_exhaustive_equivalence() {
+        let patterns = generated(&[""], &["a", "*"], 5);
+        let values = generated(&[""], &["a", "b", "*"], 4);
+        for pattern in &patterns {
+            for value in &values {
+                let compiled = CompiledSegment::compile(pattern).matches(value);
+                let reference = reference_segment_matches(pattern, value);
+                assert_eq!(
+                    compiled, reference,
+                    "pattern {pattern:?} value {value:?}"
+                );
+            }
+        }
+        for (pattern, value) in [
+            ("", ""),
+            ("", "a"),
+            ("*", ""),
+            ("***", ""),
+            ("a*", "a"),
+            ("*a", "a"),
+            ("a**b", "ab"),
+            ("é*", "éé"),
+            ("*é*", "aé"),
+            ("💸*💸", "💸"),
+        ] {
+            assert_eq!(
+                CompiledSegment::compile(pattern).matches(value),
+                reference_segment_matches(pattern, value),
+                "explicit pattern {pattern:?} value {value:?}"
+            );
+        }
     }
 
     #[test]
@@ -271,5 +485,65 @@ mod tests {
         ));
         assert!(!path_matches("/user/*", &ActorPath::from("/user")));
         assert!(path_matches("/*/*", &ActorPath::from("/user/a")));
+    }
+
+    #[test]
+    fn test_path_exhaustive_equivalence() {
+        let patterns = [
+            "",
+            "/",
+            "//",
+            "user",
+            "/user",
+            "user/worker-1",
+            "*",
+            "**",
+            "/*",
+            "/**",
+            "/user/*",
+            "/user/**",
+            "/user/pagos-*",
+            "//user//pagos-*//",
+            "/user/*mid*",
+            "/user/*-worker",
+            "/user/a*b*c",
+            "/user/é*",
+            "/user/💸-*",
+            "/user/worker-1/extra",
+            "/user/worker-1/",
+            "/user///worker-1",
+        ];
+        let paths = [
+            "",
+            "/",
+            "//",
+            "user",
+            "/user",
+            "/user/worker-1",
+            "/user/worker-2",
+            "/user/worker",
+            "/user/a/b",
+            "/user/xmidy",
+            "/user/abc",
+            "/user/é-1",
+            "/user/💸-1",
+            "/user/a/b/c",
+            "/user/worker-1/extra",
+            "/user//worker-1",
+        ];
+        for pattern in patterns {
+            for path in paths {
+                assert_path(pattern, path);
+            }
+        }
+
+        let deep = format!("/user/{}", vec!["a"; 16].join("/"));
+        for pattern in ["/user/*", "/user/**", "/user/a/*", "/*/*"] {
+            assert_path(pattern, &deep);
+        }
+        let four = "/user/a/b/c";
+        for pattern in ["/user/*/*/*", "/user/a/*/*", "/user/*/b/c"] {
+            assert_path(pattern, four);
+        }
     }
 }

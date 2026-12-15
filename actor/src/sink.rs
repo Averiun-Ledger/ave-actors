@@ -16,6 +16,7 @@ use prometheus_client::metrics::counter::Counter;
 
 use async_trait::async_trait;
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -29,6 +30,11 @@ use tracing::{error, warn};
 
 /// Default number of subscribers notified concurrently by a [`Sink`].
 const DEFAULT_SINK_CONCURRENCY: usize = 10;
+
+/// Window used to aggregate repeated sink diagnostics. The first event of a
+/// category/subscriber pair logs immediately; repeated events are counted and
+/// summarized by the first event after this window and once at shutdown.
+const SINK_LOG_WINDOW: Duration = Duration::from_secs(1);
 
 /// Maximum number of subscribers notified concurrently by a [`Sink`].
 const MAX_SINK_CONCURRENCY: usize = 1_000_000;
@@ -242,6 +248,268 @@ impl SinkCounters {
     const fn inc_delivery_failure(&self) {}
 }
 
+/// Diagnostic categories aggregated by the sink log limiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LogCategory {
+    QueueFull,
+    QueueClosed,
+    DeliveryFailure,
+    Panic,
+    Retry,
+    PanicRetry,
+}
+
+impl LogCategory {
+    const COUNT: usize = 6;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::QueueFull => 0,
+            Self::QueueClosed => 1,
+            Self::DeliveryFailure => 2,
+            Self::Panic => 3,
+            Self::Retry => 4,
+            Self::PanicRetry => 5,
+        }
+    }
+
+    const fn from_index(index: usize) -> Self {
+        match index {
+            0 => Self::QueueFull,
+            1 => Self::QueueClosed,
+            2 => Self::DeliveryFailure,
+            3 => Self::Panic,
+            4 => Self::Retry,
+            _ => Self::PanicRetry,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::QueueClosed => "queue_closed",
+            Self::DeliveryFailure => "delivery_failure",
+            Self::Panic => "panic",
+            Self::Retry => "retry",
+            Self::PanicRetry => "panic_retry",
+        }
+    }
+
+    const fn is_error(self) -> bool {
+        matches!(self, Self::DeliveryFailure | Self::Panic)
+    }
+}
+
+struct LogAggregate {
+    first_reason: String,
+    total: u64,
+    suppressed: u64,
+}
+
+struct LogWindow {
+    start: Instant,
+    dispatcher: [Option<LogAggregate>; LogCategory::COUNT],
+    subscribers: HashMap<Arc<str>, [Option<LogAggregate>; LogCategory::COUNT]>,
+}
+
+struct LogSummary {
+    /// `None` identifies the dispatcher queue itself; `Some` is a
+    /// registered subscriber id.
+    subscriber: Option<Arc<str>>,
+    category: LogCategory,
+    first_reason: String,
+    total: u64,
+    suppressed: u64,
+}
+
+struct LogDecision {
+    summaries: Vec<LogSummary>,
+    first: bool,
+}
+
+/// Small per-sink log limiter shared by the dispatcher and every pump.
+///
+/// The lock protects counter bookkeeping and captures the first reason.
+/// Summary formatting and log emission happen after the guard is dropped.
+struct SinkLogLimiter {
+    window: Duration,
+    state: Mutex<LogWindow>,
+}
+
+impl SinkLogLimiter {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            state: Mutex::new(LogWindow {
+                start: Instant::now(),
+                dispatcher: std::array::from_fn(|_| None),
+                subscribers: HashMap::new(),
+            }),
+        }
+    }
+
+    fn drain(state: &mut LogWindow) -> Vec<LogSummary> {
+        let mut summaries = Vec::new();
+        let mut push = |subscriber: Option<Arc<str>>,
+                        category: LogCategory,
+                        aggregate: LogAggregate| {
+            if aggregate.total > 1 {
+                summaries.push(LogSummary {
+                    subscriber,
+                    category,
+                    first_reason: aggregate.first_reason,
+                    total: aggregate.total,
+                    suppressed: aggregate.suppressed,
+                });
+            }
+        };
+        for (index, aggregate) in state.dispatcher.iter_mut().enumerate() {
+            if let Some(aggregate) = aggregate.take() {
+                push(None, LogCategory::from_index(index), aggregate);
+            }
+        }
+        for (subscriber, slots) in state.subscribers.drain() {
+            for (index, aggregate) in slots.into_iter().enumerate() {
+                if let Some(aggregate) = aggregate {
+                    push(
+                        Some(Arc::clone(&subscriber)),
+                        LogCategory::from_index(index),
+                        aggregate,
+                    );
+                }
+            }
+        }
+        summaries.sort_by(|left, right| {
+            left.subscriber
+                .cmp(&right.subscriber)
+                .then_with(|| left.category.cmp(&right.category))
+        });
+        summaries
+    }
+
+    fn record(
+        &self,
+        subscriber: Option<&str>,
+        category: LogCategory,
+        reason: &dyn std::fmt::Display,
+    ) -> LogDecision {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let mut summaries = Vec::new();
+        if now.saturating_duration_since(state.start) >= self.window {
+            summaries = Self::drain(&mut state);
+            state.start = now;
+        }
+        let first = match subscriber {
+            None => Self::record_slot(
+                &mut state.dispatcher[category.index()],
+                reason,
+            ),
+            Some(subscriber) => match state.subscribers.get_mut(subscriber) {
+                Some(slots) => {
+                    Self::record_slot(&mut slots[category.index()], reason)
+                }
+                None => {
+                    let mut slots: [Option<LogAggregate>; LogCategory::COUNT] =
+                        std::array::from_fn(|_| None);
+                    let first =
+                        Self::record_slot(&mut slots[category.index()], reason);
+                    state.subscribers.insert(Arc::from(subscriber), slots);
+                    first
+                }
+            },
+        };
+        LogDecision { summaries, first }
+    }
+
+    fn record_slot(
+        slot: &mut Option<LogAggregate>,
+        reason: &dyn std::fmt::Display,
+    ) -> bool {
+        match slot {
+            Some(aggregate) => {
+                aggregate.total += 1;
+                aggregate.suppressed += 1;
+                false
+            }
+            None => {
+                *slot = Some(LogAggregate {
+                    first_reason: reason.to_string(),
+                    total: 1,
+                    suppressed: 0,
+                });
+                true
+            }
+        }
+    }
+
+    fn flush(&self) -> Vec<LogSummary> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::drain(&mut state)
+    }
+}
+
+fn emit_log_summaries(sink: &str, summaries: Vec<LogSummary>) {
+    for summary in summaries {
+        let subscriber =
+            summary.subscriber.as_deref().unwrap_or("<dispatcher>");
+        let category = summary.category.label();
+        let first_reason = &summary.first_reason;
+        let total = summary.total;
+        let suppressed = summary.suppressed;
+        if summary.category.is_error() {
+            error!(
+                sink = %sink,
+                subscriber = %subscriber,
+                category = %category,
+                first_reason = %first_reason,
+                total = total,
+                suppressed = suppressed,
+                "Sink log window summary"
+            );
+        } else {
+            warn!(
+                sink = %sink,
+                subscriber = %subscriber,
+                category = %category,
+                first_reason = %first_reason,
+                total = total,
+                suppressed = suppressed,
+                "Sink log window summary"
+            );
+        }
+    }
+}
+
+/// Records one diagnostic and returns `true` when its first line should be
+/// emitted. The first reason is captured while updating the limiter; summary
+/// formatting and log emission happen after its lock is released.
+fn record_sink_log(
+    limiter: &SinkLogLimiter,
+    sink: &str,
+    subscriber: Option<&str>,
+    category: LogCategory,
+    reason: &dyn std::fmt::Display,
+) -> bool {
+    let enabled = if category.is_error() {
+        tracing::enabled!(tracing::Level::ERROR)
+    } else {
+        tracing::enabled!(tracing::Level::WARN)
+    };
+    if !enabled {
+        return false;
+    }
+    let decision = limiter.record(subscriber, category, reason);
+    emit_log_summaries(sink, decision.summaries);
+    decision.first
+}
+
 /// Small context owned by a delivery pump.
 ///
 /// Deliberately does **not** keep an `Arc<SinkInner>`: a pump blocked in a
@@ -253,6 +521,7 @@ struct PumpContext {
     semaphore: Arc<RwLock<Arc<Semaphore>>>,
     counters: SinkCounters,
     clean: Arc<AtomicBool>,
+    limiter: Arc<SinkLogLimiter>,
 }
 
 /// Small context owned by the dispatcher while it runs user filters.
@@ -263,6 +532,7 @@ struct DispatcherContext {
     name: Arc<str>,
     counters: SinkCounters,
     clean: Arc<AtomicBool>,
+    limiter: Arc<SinkLogLimiter>,
 }
 
 impl PumpContext {
@@ -312,6 +582,7 @@ struct SinkInner<E: Event> {
     lifecycle: Mutex<()>,
     closed: tokio::sync::Notify,
     clean: Arc<AtomicBool>,
+    limiter: Arc<SinkLogLimiter>,
 }
 
 /// A subscriber entry with its dedicated delivery pump.
@@ -321,10 +592,14 @@ struct SinkInner<E: Event> {
 /// subscriber only fills its own queue; other pumps are unaffected, which
 /// removes the head-of-line blocking of a single shared worker.
 struct ActiveSub<E: Event> {
-    entry: SinkEntry<E>,
+    entry: Arc<SinkEntry<E>>,
     sender: tokio::sync::mpsc::Sender<Arc<E>>,
     handle: JoinHandle<()>,
 }
+
+/// Snapshot entry shared by the dispatcher: immutable subscriber data and
+/// the queue its pump owns.
+type SnapshotEntry<E> = (Arc<SinkEntry<E>>, tokio::sync::mpsc::Sender<Arc<E>>);
 
 /// Marks a cancelled/panicked shutdown as closed and wakes waiters.
 struct ShutdownGuard<E: Event> {
@@ -363,21 +638,37 @@ async fn deliver<E: Event>(
             match result {
                 Ok(Ok(())) => true,
                 Ok(Err(err)) => {
-                    error!(
-                        subscriber = %entry.id,
-                        sink = %ctx.name,
-                        error = %err,
-                        "Subscriber failed"
-                    );
+                    if record_sink_log(
+                        &ctx.limiter,
+                        &ctx.name,
+                        Some(&entry.id),
+                        LogCategory::DeliveryFailure,
+                        &err,
+                    ) {
+                        error!(
+                            subscriber = %entry.id,
+                            sink = %ctx.name,
+                            error = %err,
+                            "Subscriber failed"
+                        );
+                    }
                     ctx.inc_delivery_failure();
                     false
                 }
                 Err(_) => {
-                    error!(
-                        subscriber = %entry.id,
-                        sink = %ctx.name,
-                        "Subscriber panicked"
-                    );
+                    if record_sink_log(
+                        &ctx.limiter,
+                        &ctx.name,
+                        Some(&entry.id),
+                        LogCategory::Panic,
+                        &"subscriber panicked",
+                    ) {
+                        error!(
+                            subscriber = %entry.id,
+                            sink = %ctx.name,
+                            "Subscriber panicked"
+                        );
+                    }
                     ctx.inc_delivery_failure();
                     false
                 }
@@ -395,40 +686,73 @@ async fn deliver<E: Event>(
                     Ok(Ok(())) => return true,
                     Ok(Err(err)) => {
                         if attempt == max {
-                            error!(
-                                subscriber = %entry.id,
-                                sink = %ctx.name,
-                                error = %err,
-                                attempts = max + 1,
-                                "Subscriber exhausted retries"
-                            );
+                            if record_sink_log(
+                                &ctx.limiter,
+                                &ctx.name,
+                                Some(&entry.id),
+                                LogCategory::DeliveryFailure,
+                                &err,
+                            ) {
+                                error!(
+                                    subscriber = %entry.id,
+                                    sink = %ctx.name,
+                                    error = %err,
+                                    attempts = max + 1,
+                                    "Subscriber exhausted retries"
+                                );
+                            }
                             ctx.inc_delivery_failure();
                             return false;
                         }
-                        warn!(
-                            subscriber = %entry.id,
-                            sink = %ctx.name,
-                            attempt = attempt + 1,
-                            "Subscriber failed, retrying"
-                        );
+                        if record_sink_log(
+                            &ctx.limiter,
+                            &ctx.name,
+                            Some(&entry.id),
+                            LogCategory::Retry,
+                            &err,
+                        ) {
+                            warn!(
+                                subscriber = %entry.id,
+                                sink = %ctx.name,
+                                attempt = attempt + 1,
+                                "Subscriber failed, retrying"
+                            );
+                        }
                     }
                     Err(_) => {
                         if attempt == max {
-                            error!(
-                                subscriber = %entry.id,
-                                sink = %ctx.name,
-                                attempts = max + 1,
-                                "Subscriber panicked and exhausted retries"
-                            );
+                            if record_sink_log(
+                                &ctx.limiter,
+                                &ctx.name,
+                                Some(&entry.id),
+                                LogCategory::Panic,
+                                &"subscriber panicked",
+                            ) {
+                                error!(
+                                    subscriber = %entry.id,
+                                    sink = %ctx.name,
+                                    attempts = max + 1,
+                                    "Subscriber panicked and exhausted \
+                                     retries"
+                                );
+                            }
                             ctx.inc_delivery_failure();
                             return false;
                         }
-                        warn!(
-                            subscriber = %entry.id,
-                            sink = %ctx.name,
-                            attempt = attempt + 1,
-                            "Subscriber panicked, retrying"
-                        );
+                        if record_sink_log(
+                            &ctx.limiter,
+                            &ctx.name,
+                            Some(&entry.id),
+                            LogCategory::PanicRetry,
+                            &"subscriber panicked",
+                        ) {
+                            warn!(
+                                subscriber = %entry.id,
+                                sink = %ctx.name,
+                                attempt = attempt + 1,
+                                "Subscriber panicked, retrying"
+                            );
+                        }
                     }
                 }
                 tokio::time::sleep(backoff).await;
@@ -446,17 +770,18 @@ async fn deliver<E: Event>(
 fn spawn_pump<E: Event>(
     inner: &Arc<SinkInner<E>>,
     mut receiver: tokio::sync::mpsc::Receiver<Arc<E>>,
-    entry: SinkEntry<E>,
+    entry: Arc<SinkEntry<E>>,
 ) -> JoinHandle<()> {
     let ctx = PumpContext {
         name: Arc::clone(&inner.name),
         semaphore: Arc::clone(&inner.semaphore),
         counters: inner.counters.clone(),
         clean: Arc::clone(&inner.clean),
+        limiter: Arc::clone(&inner.limiter),
     };
     tokio::spawn(async move {
         while let Some(event) = receiver.recv().await {
-            if !deliver(&ctx, &entry, event).await {
+            if !deliver(&ctx, entry.as_ref(), event).await {
                 ctx.clean.store(false, Ordering::SeqCst);
             }
         }
@@ -740,9 +1065,11 @@ impl<E: Event> Sink<E> {
 
         let (sender, mut receiver) =
             tokio::sync::mpsc::channel::<Arc<E>>(buffer_capacity);
+        let limiter = Arc::new(SinkLogLimiter::new(SINK_LOG_WINDOW));
 
         let inner = Arc::new_cyclic(|weak: &std::sync::Weak<SinkInner<E>>| {
             let weak = weak.clone();
+            let dispatcher_limiter = Arc::clone(&limiter);
             // Dispatcher: filters each event and forwards it to matching
             // subscriber pumps without waiting. A slow pump only fills its
             // own queue; the dispatcher never blocks on delivery.
@@ -756,50 +1083,50 @@ impl<E: Event> Sink<E> {
                             name: Arc::clone(&inner.name),
                             counters: inner.counters.clone(),
                             clean: Arc::clone(&inner.clean),
+                            limiter: Arc::clone(&dispatcher_limiter),
                         };
                         // Filters are user code: snapshot the entries and
                         // drop `inner` before invoking any of them.
-                        let snapshot: Vec<(
-                            SinkEntry<E>,
-                            tokio::sync::mpsc::Sender<Arc<E>>,
-                        )> = {
+                        let snapshot: Vec<SnapshotEntry<E>> = {
                             let entries = inner
                                 .entries
                                 .read()
                                 .unwrap_or_else(|e| e.into_inner());
                             entries
                                 .iter()
-                                .map(|s| (s.entry.clone(), s.sender.clone()))
+                                .map(|s| {
+                                    (Arc::clone(&s.entry), s.sender.clone())
+                                })
                                 .collect()
                         };
                         (ctx, snapshot)
                     };
-                    let targets: Vec<(
-                        tokio::sync::mpsc::Sender<Arc<E>>,
-                        String,
-                    )> = snapshot
-                        .into_iter()
-                        .filter(|(entry, _)| {
-                            std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| {
-                                    (entry.filter)(&event)
-                                }),
-                            )
-                            .unwrap_or_else(|_| {
+                    let mut targets = snapshot;
+                    targets.retain(|(entry, _)| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || (entry.filter)(&event),
+                        ))
+                        .unwrap_or_else(|_| {
+                            if record_sink_log(
+                                &ctx.limiter,
+                                &ctx.name,
+                                Some(&entry.id),
+                                LogCategory::Panic,
+                                &"subscriber filter panicked",
+                            ) {
                                 error!(
                                     sink = %ctx.name,
                                     subscriber = %entry.id,
                                     "Subscriber filter panicked; skipping \
                                      event for this subscriber"
                                 );
-                                ctx.counters.inc_delivery_failure();
-                                false
-                            })
+                            }
+                            ctx.counters.inc_delivery_failure();
+                            false
                         })
-                        .map(|(entry, sender)| (sender, entry.id))
-                        .collect();
+                    });
 
-                    for (sender, id) in targets {
+                    for (entry, sender) in targets {
                         if let Err(send_err) =
                             sender.try_send(Arc::clone(&event))
                         {
@@ -808,20 +1135,38 @@ impl<E: Event> Sink<E> {
                                 TrySendError::Full(_) => {
                                     ctx.clean.store(false, Ordering::SeqCst);
                                     ctx.counters.inc_dropped_full();
-                                    warn!(
-                                        sink = %ctx.name,
-                                        subscriber = %id,
-                                        "Subscriber queue full, event dropped"
-                                    );
+                                    if record_sink_log(
+                                        &ctx.limiter,
+                                        &ctx.name,
+                                        Some(&entry.id),
+                                        LogCategory::QueueFull,
+                                        &"subscriber queue full",
+                                    ) {
+                                        warn!(
+                                            sink = %ctx.name,
+                                            subscriber = %entry.id,
+                                            "Subscriber queue full, event \
+                                             dropped"
+                                        );
+                                    }
                                 }
                                 TrySendError::Closed(_) => {
                                     ctx.clean.store(false, Ordering::SeqCst);
                                     ctx.counters.inc_dropped_closed();
-                                    warn!(
-                                        sink = %ctx.name,
-                                        subscriber = %id,
-                                        "Subscriber pump closed, event dropped"
-                                    );
+                                    if record_sink_log(
+                                        &ctx.limiter,
+                                        &ctx.name,
+                                        Some(&entry.id),
+                                        LogCategory::QueueClosed,
+                                        &"subscriber pump closed",
+                                    ) {
+                                        warn!(
+                                            sink = %ctx.name,
+                                            subscriber = %entry.id,
+                                            "Subscriber pump closed, event \
+                                             dropped"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -843,6 +1188,7 @@ impl<E: Event> Sink<E> {
                 lifecycle: Mutex::new(()),
                 closed: tokio::sync::Notify::new(),
                 clean: Arc::new(AtomicBool::new(true)),
+                limiter,
             }
         });
 
@@ -852,6 +1198,11 @@ impl<E: Event> Sink<E> {
     /// Return the sink's name.
     pub fn name(&self) -> &str {
         &self.inner.name
+    }
+
+    /// Returns a cheap clone of the sink name for internal snapshots.
+    pub(crate) fn name_arc(&self) -> Arc<str> {
+        Arc::clone(&self.inner.name)
     }
 
     /// Update the maximum number of concurrent subscriber deliveries.
@@ -917,7 +1268,8 @@ impl<E: Event> Sink<E> {
         }
         let (sender, receiver) =
             tokio::sync::mpsc::channel::<Arc<E>>(self.inner.buffer_capacity);
-        let handle = spawn_pump(&self.inner, receiver, entry.clone());
+        let entry = Arc::new(entry);
+        let handle = spawn_pump(&self.inner, receiver, Arc::clone(&entry));
         self.inner
             .entries
             .write()
@@ -978,7 +1330,7 @@ impl<E: Event> Sink<E> {
         let active = entries.remove(pos);
         drop(entries);
         active.handle.abort();
-        Some(active.entry)
+        Some(active.entry.as_ref().clone())
     }
 
     /// Returns the number of subscriber entries in this sink.
@@ -1019,37 +1371,66 @@ impl<E: Event> Sink<E> {
     /// matching subscriber pumps without blocking the caller. If the
     /// dispatcher queue is full the event is dropped with a warning; if an
     /// individual subscriber pump is full only that subscriber drops it.
+    ///
+    /// The first diagnostic of a category/subscriber pair is logged
+    /// immediately. Repetitions are aggregated for one second and summarized;
+    /// delivery counters and shutdown results are unaffected.
     pub fn send(&self, event: Arc<E>) {
-        if let Some(sender) = self
-            .inner
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            match sender.try_send(event) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    self.inner.counters.inc_dropped_full();
+        use tokio::sync::mpsc::error::TrySendError;
+
+        enum SendState {
+            Sent,
+            Full,
+            Closed,
+            Unavailable,
+        }
+
+        // Do not hold the sender mutex while logging: a subscriber may run
+        // arbitrary code from the tracing dispatch.
+        let state = {
+            let sender =
+                self.inner.sender.lock().unwrap_or_else(|e| e.into_inner());
+            match sender.as_ref() {
+                Some(sender) => match sender.try_send(event) {
+                    Ok(()) => SendState::Sent,
+                    Err(TrySendError::Full(_)) => SendState::Full,
+                    Err(TrySendError::Closed(_)) => SendState::Closed,
+                },
+                None => SendState::Unavailable,
+            }
+        };
+        match state {
+            SendState::Sent => {}
+            SendState::Full => {
+                self.inner.counters.inc_dropped_full();
+                if record_sink_log(
+                    &self.inner.limiter,
+                    &self.inner.name,
+                    None,
+                    LogCategory::QueueFull,
+                    &"sink buffer full",
+                ) {
                     warn!(
                         sink = %self.inner.name,
                         "Sink buffer full, event dropped"
                     );
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    self.inner.counters.inc_dropped_closed();
+            }
+            SendState::Closed | SendState::Unavailable => {
+                self.inner.counters.inc_dropped_closed();
+                if record_sink_log(
+                    &self.inner.limiter,
+                    &self.inner.name,
+                    None,
+                    LogCategory::QueueClosed,
+                    &"sink closed",
+                ) {
                     warn!(
                         sink = %self.inner.name,
                         "Sink is closed, event dropped"
                     );
                 }
             }
-        } else {
-            self.inner.counters.inc_dropped_closed();
-            warn!(
-                sink = %self.inner.name,
-                "Sink is closed, event dropped"
-            );
         }
     }
 
@@ -1061,6 +1442,9 @@ impl<E: Event> Sink<E> {
     /// Concurrent callers share the same shutdown and result.
     /// Returns `true` if everything finished cleanly, `false` if anything
     /// was aborted or a pump panicked.
+    ///
+    /// Pending diagnostic aggregates are flushed exactly once before the
+    /// shutdown completes; repeated callers do not duplicate the summary.
     pub async fn shutdown(&self, deadline: Instant) -> bool {
         {
             let _guard = self
@@ -1171,30 +1555,30 @@ impl<E: Event> Sink<E> {
                 if remaining.is_zero() {
                     handle.abort();
                     let _ = handle.await;
-                    return (entry.id, false, None);
+                    return (entry, false, None);
                 }
                 match tokio::time::timeout(remaining, &mut handle).await {
-                    Ok(Ok(())) => (entry.id, true, None),
+                    Ok(Ok(())) => (entry, true, None),
                     Ok(Err(join_error)) => {
-                        (entry.id, false, Some(join_error.to_string()))
+                        (entry, false, Some(join_error.to_string()))
                     }
                     Err(_) => {
                         handle.abort();
                         let _ = handle.await;
-                        (entry.id, false, None)
+                        (entry, false, None)
                     }
                 }
             });
         }
         while let Some(outcome) = set.join_next().await {
             match outcome {
-                Ok((subscriber, task_clean, join_error)) => {
+                Ok((entry, task_clean, join_error)) => {
                     if !task_clean {
                         clean = false;
                         if let Some(error) = join_error {
                             error!(
                                 sink = %self.inner.name,
-                                subscriber = %subscriber,
+                                subscriber = %entry.id,
                                 error = %error,
                                 "Subscriber pump panicked"
                             );
@@ -1213,6 +1597,7 @@ impl<E: Event> Sink<E> {
         }
 
         clean &= self.inner.clean.load(Ordering::SeqCst);
+        emit_log_summaries(&self.inner.name, self.inner.limiter.flush());
         self.inner.clean.store(clean, Ordering::SeqCst);
         self.inner.state.store(SINK_CLOSED, Ordering::SeqCst);
         shutdown_guard.completed = true;
@@ -1712,6 +2097,76 @@ mod tests {
         ));
         assert_eq!(sink.len(), 1);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_remove_entry_while_snapshot_in_flight() {
+        let mut sink =
+            test_sink_new::<()>("inflight", None).expect("valid sink");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let entered_filter = Arc::clone(&entered);
+        let release_filter = Arc::clone(&release_rx);
+        let entry = SinkEntry::new(
+            "inflight",
+            CountingSubscriber {
+                count: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .retry(RetryPolicy::AtMost {
+            max: 1,
+            backoff: Duration::from_millis(1),
+        })
+        .expect("valid retry policy")
+        .filter(move |_event: &()| {
+            // A blocking filter keeps the snapshot alive while the entry is
+            // removed from the registry.
+            entered_filter.notify_one();
+            let _ = release_filter.lock().unwrap().recv();
+            true
+        });
+        sink.add_entry(entry).expect("valid entry");
+
+        sink.send(Arc::new(()));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("filter must observe the in-flight event");
+
+        let removed = sink.remove_entry("inflight").expect("registered");
+        assert_eq!(removed.id, "inflight");
+        assert_eq!(
+            removed.retry_policy(),
+            RetryPolicy::AtMost {
+                max: 1,
+                backoff: Duration::from_millis(1),
+            }
+        );
+        assert_eq!(sink.len(), 0);
+
+        release_tx.send(()).expect("release the filter");
+        // The dispatcher still owns the snapshot and must finish against the
+        // closed pump without needing the registry entry back.
+        let _ = sink.shutdown(Instant::now() + Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn test_external_entry_mutation_does_not_change_registration() {
+        let mut sink = test_sink_new::<()>("owned", None).expect("valid sink");
+        let entry = SinkEntry::new(
+            "registered",
+            CountingSubscriber {
+                count: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        let mut external = entry.clone();
+        sink.add_entry(entry).expect("valid entry");
+        external.id = "external".to_owned();
+
+        assert_eq!(sink.len(), 1);
+        assert!(sink.remove_entry("external").is_none());
+        let removed = sink.remove_entry("registered").expect("registered");
+        assert_eq!(removed.id, "registered");
+    }
     #[tokio::test]
     async fn test_concurrent_shutdown_waiters_share_completion() {
         let sink =
@@ -2094,6 +2549,537 @@ mod tests {
         assert_eq!(deliveries.load(Ordering::SeqCst), 1);
         assert_eq!(weak.strong_count(), 0);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter {
+        buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl CaptureWriter {
+        fn lines(&self) -> Vec<String> {
+            let bytes = self
+                .buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn capture_dispatch() -> (CaptureWriter, tracing::Dispatch) {
+        let writer = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        (writer, tracing::Dispatch::new(subscriber))
+    }
+
+    struct CountingFailSub {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Subscriber<()> for CountingFailSub {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Functional {
+                description: "aggregated failure".to_owned(),
+            })
+        }
+    }
+
+    struct CountingPanicSub {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Subscriber<()> for CountingPanicSub {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            panic!("aggregated panic");
+        }
+    }
+
+    struct RecoveringPanicSub {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Subscriber<()> for RecoveringPanicSub {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt.is_multiple_of(2) {
+                panic!("recovered panic");
+            }
+            Ok(())
+        }
+    }
+
+    async fn wait_attempts(attempts: &Arc<AtomicUsize>, target: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while attempts.load(Ordering::SeqCst) < target {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("subscriber attempts did not reach the target");
+    }
+
+    async fn wait_started(started: &Arc<AtomicUsize>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while started.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("subscriber did not start");
+    }
+
+    fn window_summaries(lines: &[String]) -> Vec<&String> {
+        lines
+            .iter()
+            .filter(|line| line.contains("Sink log window summary"))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sink_log_limiter_window_totals_and_flush() {
+        let (writer, dispatch) = capture_dispatch();
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sink = test_sink_new::<()>("logs", Some(1)).expect("valid sink");
+        sink.add(
+            "failing",
+            CountingFailSub {
+                attempts: Arc::clone(&attempts),
+            },
+        )
+        .expect("subscriber registration");
+
+        for _ in 0..5 {
+            sink.send(Arc::new(()));
+        }
+        wait_attempts(&attempts, 5).await;
+
+        let lines = writer.lines();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Subscriber failed"))
+                .count(),
+            1,
+            "only the first occurrence is logged immediately"
+        );
+        assert!(window_summaries(&lines).is_empty(), "window is still open");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        sink.send(Arc::new(()));
+        wait_attempts(&attempts, 6).await;
+
+        let lines = writer.lines();
+        let summaries = window_summaries(&lines);
+        assert_eq!(summaries.len(), 1, "one summary per category");
+        assert!(summaries[0].contains("category=delivery_failure"));
+        assert!(summaries[0].contains("subscriber=failing"));
+        assert!(summaries[0].contains("total=5"));
+        assert!(summaries[0].contains("suppressed=4"));
+        assert!(summaries[0].contains("first_reason=aggregated failure"));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Subscriber failed"))
+                .count(),
+            2,
+            "the first event of the new window logs immediately"
+        );
+
+        assert!(
+            !sink.shutdown(Instant::now() + Duration::from_secs(2)).await,
+            "delivery failures make shutdown unclean"
+        );
+        let lines = writer.lines();
+        let summaries = window_summaries(&lines);
+        assert_eq!(summaries.len(), 1, "a single occurrence needs no summary");
+        let line_count = lines.len();
+
+        assert!(!sink.shutdown(Instant::now() + Duration::from_secs(2)).await);
+        assert_eq!(
+            writer.lines().len(),
+            line_count,
+            "a repeated shutdown must not duplicate the flushed summary"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sink_log_limiter_per_subscriber_breakdown() {
+        let (writer, dispatch) = capture_dispatch();
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sink =
+            test_sink_new::<()>("breakdown", Some(1)).expect("valid sink");
+        for id in ["first", "second"] {
+            sink.add(
+                id,
+                CountingFailSub {
+                    attempts: Arc::clone(&attempts),
+                },
+            )
+            .expect("subscriber registration");
+        }
+
+        for _ in 0..3 {
+            sink.send(Arc::new(()));
+        }
+        wait_attempts(&attempts, 6).await;
+
+        let _ = sink.shutdown(Instant::now() + Duration::from_secs(2)).await;
+        let lines = writer.lines();
+        let summaries = window_summaries(&lines);
+        assert_eq!(summaries.len(), 2);
+        for id in ["first", "second"] {
+            let summary = summaries
+                .iter()
+                .find(|summary| summary.contains(&format!("subscriber={id}")))
+                .expect("summary for each subscriber");
+            assert!(summary.contains("total=3"));
+            assert!(summary.contains("suppressed=2"));
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Subscriber failed"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sink_log_limiter_many_subscribers() {
+        let (writer, dispatch) = capture_dispatch();
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sink = test_sink_new::<()>("many", None).expect("valid sink");
+        for index in 0..1_000 {
+            sink.add(
+                format!("sub-{index}"),
+                CountingFailSub {
+                    attempts: Arc::clone(&attempts),
+                },
+            )
+            .expect("subscriber registration");
+        }
+
+        for _ in 0..3 {
+            sink.send(Arc::new(()));
+        }
+        wait_attempts(&attempts, 3_000).await;
+        let _ = sink.shutdown(Instant::now() + Duration::from_secs(5)).await;
+
+        let lines = writer.lines();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Subscriber failed"))
+                .count(),
+            1_000,
+            "one immediate line per subscriber"
+        );
+        let summaries = window_summaries(&lines);
+        assert_eq!(summaries.len(), 1_000);
+        assert!(summaries.iter().all(|summary| {
+            summary.contains("total=3") && summary.contains("suppressed=2")
+        }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sink_log_limiter_panic_category() {
+        let (writer, dispatch) = capture_dispatch();
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sink =
+            test_sink_new::<()>("panic_logs", Some(1)).expect("valid sink");
+        sink.add(
+            "panicking",
+            CountingPanicSub {
+                attempts: Arc::clone(&attempts),
+            },
+        )
+        .expect("subscriber registration");
+
+        for _ in 0..4 {
+            sink.send(Arc::new(()));
+        }
+        wait_attempts(&attempts, 4).await;
+        let _ = sink.shutdown(Instant::now() + Duration::from_secs(2)).await;
+
+        let lines = writer.lines();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Subscriber panicked"))
+                .count(),
+            1
+        );
+        let summaries = window_summaries(&lines);
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].contains("category=panic"));
+        assert!(summaries[0].contains("total=4"));
+        assert!(summaries[0].contains("suppressed=3"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sink_log_window_frequency_options() {
+        let mut emitted = Vec::new();
+        for window in [
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+        ] {
+            let limiter = SinkLogLimiter::new(window);
+            let mut first_lines = 0usize;
+            let mut summaries = 0usize;
+            for _ in 0..=100 {
+                for _ in 0..10 {
+                    let decision = limiter.record(
+                        Some("sub"),
+                        LogCategory::QueueFull,
+                        &"drop",
+                    );
+                    first_lines += usize::from(decision.first);
+                    summaries += decision.summaries.len();
+                }
+                tokio::time::advance(Duration::from_millis(50)).await;
+            }
+            summaries += limiter.flush().len();
+            assert_eq!(
+                first_lines, summaries,
+                "each window emits one first line and one flushed summary"
+            );
+            emitted.push((window, summaries));
+        }
+
+        assert_eq!(
+            emitted.iter().map(|(_, count)| *count).collect::<Vec<_>>(),
+            vec![51, 6, 1],
+            "window frequencies over five seconds: {emitted:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sink_log_limiter_single_occurrence_has_no_summary() {
+        let limiter = SinkLogLimiter::new(Duration::from_secs(1));
+        let decision = limiter.record(
+            Some("sub"),
+            LogCategory::DeliveryFailure,
+            &"one failure",
+        );
+        assert!(decision.first);
+        assert!(decision.summaries.is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            limiter.flush().is_empty(),
+            "a category seen once must not produce a redundant summary"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sink_log_limiter_queue_full_summary() {
+        let (writer, dispatch) = capture_dispatch();
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let sink = test_sink_with_buffer::<()>("queue_logs", Some(1), 1)
+            .expect("valid sink");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicBool::new(false));
+        sink.add(
+            "gate",
+            ReleaseAllSubscriber {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                open,
+            },
+        )
+        .expect("valid subscriber");
+
+        for _ in 0..32 {
+            sink.send(Arc::new(()));
+        }
+        wait_started(&started).await;
+        release.notify_one();
+        let _ = sink.shutdown(Instant::now() + Duration::from_secs(2)).await;
+
+        let lines = writer.lines();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Sink buffer full"))
+                .count(),
+            1,
+            "dispatcher drop logs only its first occurrence"
+        );
+        assert!(
+            lines
+                .iter()
+                .filter(|line| {
+                    line.contains("Subscriber queue full, event dropped")
+                })
+                .count()
+                <= 1
+        );
+        let summaries = window_summaries(&lines);
+        assert!(!summaries.is_empty());
+        for summary in &summaries {
+            assert!(summary.contains("category=queue_full"));
+            let total = summary
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("total="))
+                .and_then(|value| value.parse::<u64>().ok())
+                .expect("total field");
+            let suppressed = summary
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("suppressed="))
+                .and_then(|value| value.parse::<u64>().ok())
+                .expect("suppressed field");
+            assert_eq!(suppressed + 1, total);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sink_log_limiter_retry_category() {
+        let (writer, dispatch) = capture_dispatch();
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sink =
+            test_sink_new::<()>("retry_logs", Some(1)).expect("valid sink");
+        let entry = SinkEntry::new(
+            "retrying",
+            CountingFailSub {
+                attempts: Arc::clone(&attempts),
+            },
+        )
+        .retry(RetryPolicy::AtMost {
+            max: 1,
+            backoff: Duration::from_millis(1),
+        })
+        .expect("valid retry policy");
+        sink.add_entry(entry).expect("valid entry");
+
+        for _ in 0..3 {
+            sink.send(Arc::new(()));
+        }
+        for _ in 0..100 {
+            if attempts.load(Ordering::SeqCst) >= 6 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 6);
+        let _ = sink.shutdown(Instant::now() + Duration::from_secs(2)).await;
+
+        let lines = writer.lines();
+        let summaries = window_summaries(&lines);
+        let retry = summaries
+            .iter()
+            .find(|summary| summary.contains("category=retry"))
+            .expect("retry summary");
+        let failed = summaries
+            .iter()
+            .find(|summary| summary.contains("category=delivery_failure"))
+            .expect("failure summary");
+        assert!(retry.contains("total=3"));
+        assert!(retry.contains("suppressed=2"));
+        assert!(failed.contains("total=3"));
+        assert!(failed.contains("suppressed=2"));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Subscriber failed, retrying"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Subscriber exhausted retries"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sink_log_limiter_panic_retry_respects_level_filter() {
+        let writer = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::level_filters::LevelFilter::ERROR)
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sink = test_sink_new::<()>("panic_retry_filter", Some(1))
+            .expect("valid sink");
+        let entry = SinkEntry::new(
+            "recovering",
+            RecoveringPanicSub {
+                attempts: Arc::clone(&attempts),
+            },
+        )
+        .retry(RetryPolicy::AtMost {
+            max: 1,
+            backoff: Duration::from_millis(1),
+        })
+        .expect("valid retry policy");
+        sink.add_entry(entry).expect("valid entry");
+
+        for _ in 0..3 {
+            sink.send(Arc::new(()));
+        }
+        for _ in 0..100 {
+            if attempts.load(Ordering::SeqCst) >= 6 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 6);
+        assert!(sink.shutdown(Instant::now() + Duration::from_secs(2)).await);
+        assert!(
+            writer.lines().is_empty(),
+            "WARN retries must not produce ERROR summaries: {:?}",
+            writer.lines()
+        );
     }
 }
 

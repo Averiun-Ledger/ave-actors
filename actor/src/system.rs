@@ -4,7 +4,7 @@ use crate::{
     Actor, ActorPath, ActorRef, Error, Handler,
     instance::ActorInstanceId,
     runner::{ActorRunner, StopHandle},
-    selection::ActorSelection,
+    selection::{ActorSelection, CompiledPattern},
 };
 
 use tokio::sync::{broadcast, oneshot};
@@ -904,11 +904,14 @@ impl SystemRef {
     }
 
     /// Returns the paths of all live actors matching `pattern`.
-    pub(crate) fn matching_paths(&self, pattern: &str) -> Vec<ActorPath> {
+    pub(crate) fn matching_paths(
+        &self,
+        pattern: &CompiledPattern,
+    ) -> Vec<ActorPath> {
         self.actors
             .iter()
             .map(|entry| entry.key().clone())
-            .filter(|path| crate::selection::path_matches(pattern, path))
+            .filter(|path| pattern.matches(path))
             .collect()
     }
 
