@@ -358,6 +358,7 @@ enum ValidateMsg {
     ZeroDelay,
     ZeroPeriod,
     ExcessiveDelay,
+    ExcessivePeriod,
 }
 
 impl Message for ValidateMsg {}
@@ -409,6 +410,10 @@ impl Handler<Self> for ValidateTimerActor {
             ValidateMsg::ExcessiveDelay => ctx.schedule_once(
                 Duration::from_secs(366 * 24 * 60 * 60),
                 ValidateMsg::ExcessiveDelay,
+            ),
+            ValidateMsg::ExcessivePeriod => ctx.schedule(
+                Duration::from_secs(366 * 24 * 60 * 60),
+                ValidateMsg::ExcessivePeriod,
             ),
         };
         Ok(ValidateResponse {
@@ -484,6 +489,25 @@ async fn test_schedule_once_excessive_delay_rejected() -> Result<(), Error> {
     assert!(
         resp.error.is_some(),
         "excessive delay schedule_once should be rejected"
+    );
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[test(tokio::test)]
+async fn test_schedule_excessive_period_rejected() -> Result<(), Error> {
+    let harness = TestSystem::start();
+    let system = harness.system();
+
+    let actor = system
+        .create_root_actor("validate_excessive_period", ValidateTimerActor)
+        .await?;
+
+    let resp = actor.ask(ValidateMsg::ExcessivePeriod).await?;
+    assert!(
+        resp.error.is_some(),
+        "excessive period schedule should be rejected"
     );
 
     harness.shutdown().await;

@@ -596,6 +596,70 @@ mod tests {
     }
 
     #[test]
+    fn test_validating_constructors_and_default_strategy() {
+        let default = Strategy::default();
+        assert_eq!(default.max_retries(), 0);
+        let mut default = default;
+        assert_eq!(default.next_backoff(), None);
+
+        let no_interval =
+            NoIntervalStrategy::try_new(MAX_RETRIES).expect("boundary valid");
+        assert_eq!(no_interval.max_retries(), MAX_RETRIES);
+        assert!(
+            NoIntervalStrategy::try_new(MAX_RETRIES + 1).is_err(),
+            "retry count above the limit must be rejected"
+        );
+
+        let interval = IntervalStrategy::try_new(3, MIN_RETRY_DELAY)
+            .expect("minimum delay is valid");
+        assert_eq!(interval.max_retries(), 3);
+        let jittered = IntervalStrategy::try_with_jitter(3, MAX_RETRY_DELAY)
+            .expect("maximum delay is valid");
+        assert!(jittered.jitter);
+        assert!(IntervalStrategy::try_new(3, Duration::ZERO).is_err());
+        assert!(
+            IntervalStrategy::try_with_jitter(3, MAX_RETRY_DELAY * 2).is_err()
+        );
+
+        let exponential = ExponentialBackoffStrategy::try_new(
+            3,
+            Duration::from_millis(1),
+            Duration::from_millis(10),
+            2,
+        )
+        .expect("valid exponential strategy");
+        assert_eq!(exponential.max_retries(), 3);
+        let jittered = ExponentialBackoffStrategy::try_with_jitter(
+            3,
+            Duration::from_millis(1),
+            Duration::from_millis(10),
+            2,
+        )
+        .expect("valid jittered exponential strategy");
+        assert!(jittered.jitter);
+        assert!(
+            ExponentialBackoffStrategy::try_new(
+                3,
+                Duration::from_millis(10),
+                Duration::from_millis(1),
+                2,
+            )
+            .is_err()
+        );
+
+        let mut exponential =
+            Strategy::Exponential(ExponentialBackoffStrategy::new(
+                2,
+                Duration::from_millis(5),
+                Duration::from_millis(20),
+                2,
+            ));
+        assert_eq!(exponential.max_retries(), 2);
+        assert_eq!(exponential.next_backoff(), Some(Duration::from_millis(5)));
+        assert_eq!(exponential.next_backoff(), Some(Duration::from_millis(10)));
+    }
+
+    #[test]
     fn test_apply_jitter_preserves_sub_ms() {
         for _ in 0..100 {
             let jittered = apply_jitter(Duration::from_micros(100));

@@ -554,6 +554,23 @@ mod tests {
     }
 
     #[test]
+    fn test_machine_profiles_ram_cpu_and_display() {
+        for (profile, ram_mb, cpu_cores, name) in [
+            (MachineProfile::Nano, 512, 2, "nano"),
+            (MachineProfile::Micro, 1024, 2, "micro"),
+            (MachineProfile::Small, 2048, 2, "small"),
+            (MachineProfile::Medium, 4096, 2, "medium"),
+            (MachineProfile::Large, 8192, 2, "large"),
+            (MachineProfile::XLarge, 16384, 4, "xlarge"),
+            (MachineProfile::XXLarge, 32768, 8, "2xlarge"),
+        ] {
+            assert_eq!(profile.ram_mb(), ram_mb);
+            assert_eq!(profile.cpu_cores(), cpu_cores);
+            assert_eq!(profile.to_string(), name);
+        }
+    }
+
+    #[test]
     fn test_resolve_spec_custom() {
         let spec = resolve_spec(Some(MachineSpec::Custom {
             ram_mb: 1024,

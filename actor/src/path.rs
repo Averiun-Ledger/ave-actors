@@ -264,6 +264,14 @@ mod tests {
     fn parse_empty_string() {
         let path = ActorPath::from("");
         assert_eq!(path.0.as_ref(), &Vec::<String>::new());
+        assert_eq!(format!("{path:?}"), "/");
+    }
+
+    #[test]
+    fn test_from_owned_and_borrowed_string() {
+        let owned = String::from("/user/worker");
+        assert_eq!(ActorPath::from(owned.clone()).to_string(), "/user/worker");
+        assert_eq!(ActorPath::from(&owned).to_string(), "/user/worker");
     }
 
     #[test]

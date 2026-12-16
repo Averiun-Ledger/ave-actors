@@ -4665,6 +4665,87 @@ mod tests {
         assert_eq!(store.state_counter, 2);
     }
 
+    #[test]
+    fn test_unsupported_metadata_version_is_rejected() {
+        let manager = MemoryManager::default();
+        let mut metadata = manager
+            .create_state("store_metadata", "meta_version")
+            .unwrap();
+        let meta = StoreMetadata {
+            next_event_index: 0,
+            state_counter: 0,
+        };
+        State::put(
+            &mut metadata,
+            &encode_versioned(
+                METADATA_VERSION + 1,
+                &borsh::to_vec(&meta).unwrap(),
+            ),
+        )
+        .unwrap();
+        let result = StoreEngine::<CounterActor>::test_new(
+            "store",
+            "meta_version",
+            manager,
+            None,
+            Arc::new(CounterState::default()),
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Store {
+                operation: StoreOperation::DecodeMetadata,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_snapshot_decode_rejects_corrupt_counters_and_versions() {
+        let manager = MemoryManager::default();
+        let store = StoreEngine::<CounterActor>::test_new(
+            "store",
+            "snapshot_corrupt",
+            manager.clone(),
+            None,
+            Arc::new(CounterState::default()),
+        )
+        .unwrap();
+        let mut states = manager
+            .create_state("store_states", "snapshot_corrupt")
+            .unwrap();
+
+        State::put(&mut states, &encode_versioned(1, &[1, 2, 3])).unwrap();
+        assert!(matches!(
+            store.get_state(),
+            Err(Error::Store {
+                operation: StoreOperation::DecodeState,
+                ..
+            })
+        ));
+
+        let mut payload = 1u64.to_le_bytes().to_vec();
+        payload.extend_from_slice(
+            &borsh::to_vec(&(CounterState { value: 0 }, 2u64)).unwrap(),
+        );
+        State::put(&mut states, &encode_versioned(1, &payload)).unwrap();
+        assert!(matches!(
+            store.get_state(),
+            Err(Error::Store {
+                operation: StoreOperation::DecodeState,
+                ..
+            })
+        ));
+
+        State::put(&mut states, &encode_versioned(2, &payload)).unwrap();
+        assert!(matches!(
+            store.get_state(),
+            Err(Error::Store {
+                operation: StoreOperation::DecodeState,
+                ..
+            })
+        ));
+    }
+
     #[derive(
         Debug,
         Clone,

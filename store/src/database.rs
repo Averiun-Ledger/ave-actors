@@ -398,7 +398,7 @@ macro_rules! test_store_trait {
         #[cfg(test)]
         mod $name {
             use super::*;
-            use $crate::error::Error;
+            use $crate::error::{Error, StoreOperation};
 
             #[test]
             fn test_create_collection() {
@@ -770,7 +770,180 @@ macro_rules! test_store_trait {
                         .unwrap()
                 );
                 assert_eq!(State::get(&store).unwrap(), b"c".to_vec());
+                assert!(
+                    !State::compare_and_swap(
+                        &mut store,
+                        Some(b"stale"),
+                        b"d",
+                    )
+                    .unwrap()
+                );
+                assert_eq!(State::get(&store).unwrap(), b"c".to_vec());
                 assert!(manager.stop().is_ok())
+            }
+
+            #[test]
+            fn test_batch_write_and_fence_contract() {
+                let manager = <$type>::default();
+                let mut events = manager
+                    .create_collection("batch_events", "batch")
+                    .unwrap();
+                for (key, value) in
+                    [("0", b"e0"), ("1", b"e1"), ("2", b"e2"), ("3", b"e3")]
+                {
+                    Collection::put(&mut events, key, value).unwrap();
+                }
+                let mut states = manager
+                    .create_state("batch_states", "batch")
+                    .unwrap();
+                State::put(&mut states, b"s0").unwrap();
+                let mut other =
+                    manager.create_state("batch_other", "batch").unwrap();
+                State::put(&mut other, b"o0").unwrap();
+                let mut fence =
+                    manager.create_state("batch_fence", "batch").unwrap();
+                State::put(&mut fence, b"gen1").unwrap();
+
+                let writer = manager
+                    .batch_writer()
+                    .expect("atomic backend must expose a batch writer");
+                writer.write_batch("batch", &[]).expect("empty batch is a no-op");
+
+                writer
+                    .write_batch(
+                        "batch",
+                        &[
+                            BatchOp::CheckFence {
+                                store: "batch_fence",
+                                expected: b"gen1",
+                            },
+                            BatchOp::PutEvent {
+                                collection: "batch_events",
+                                key: "4",
+                                data: b"e4",
+                            },
+                            BatchOp::DeleteState {
+                                store: "batch_other",
+                            },
+                            BatchOp::DeleteEventRange {
+                                collection: "batch_events",
+                                start: "1",
+                                end: "2",
+                            },
+                            BatchOp::PutState {
+                                store: "batch_states",
+                                data: b"s1",
+                            },
+                        ],
+                    )
+                    .expect("all batch operations must apply");
+                assert_eq!(
+                    Collection::get(&events, "0").unwrap(),
+                    b"e0".to_vec()
+                );
+                assert!(matches!(
+                    Collection::get(&events, "1"),
+                    Err(Error::EntryNotFound { .. })
+                ));
+                assert!(matches!(
+                    Collection::get(&events, "2"),
+                    Err(Error::EntryNotFound { .. })
+                ));
+                assert_eq!(
+                    Collection::get(&events, "3").unwrap(),
+                    b"e3".to_vec()
+                );
+                assert_eq!(
+                    Collection::get(&events, "4").unwrap(),
+                    b"e4".to_vec()
+                );
+                assert!(matches!(
+                    State::get(&other),
+                    Err(Error::EntryNotFound { .. })
+                ));
+                assert_eq!(State::get(&states).unwrap(), b"s1".to_vec());
+
+                let stale = writer
+                    .write_batch(
+                        "batch",
+                        &[
+                            BatchOp::CheckFence {
+                                store: "batch_fence",
+                                expected: b"stale",
+                            },
+                            BatchOp::PutEvent {
+                                collection: "batch_events",
+                                key: "5",
+                                data: b"e5",
+                            },
+                            BatchOp::PutState {
+                                store: "batch_states",
+                                data: b"s2",
+                            },
+                        ],
+                    )
+                    .expect_err("stale fence must reject the batch");
+                assert!(
+                    matches!(
+                        stale,
+                        Error::Store {
+                            operation: StoreOperation::CheckFence,
+                            ..
+                        }
+                    ),
+                    "unexpected stale fence error: {stale:?}"
+                );
+                assert!(matches!(
+                    Collection::get(&events, "5"),
+                    Err(Error::EntryNotFound { .. })
+                ));
+                assert_eq!(State::get(&states).unwrap(), b"s1".to_vec());
+
+                let missing = writer
+                    .write_batch(
+                        "batch_missing",
+                        &[
+                            BatchOp::CheckFence {
+                                store: "batch_fence",
+                                expected: b"gen1",
+                            },
+                            BatchOp::PutEvent {
+                                collection: "batch_events",
+                                key: "9",
+                                data: b"e9",
+                            },
+                        ],
+                    )
+                    .expect_err("missing fence must reject the batch");
+                assert!(
+                    matches!(
+                        missing,
+                        Error::Store {
+                            operation: StoreOperation::CheckFence,
+                            ..
+                        }
+                    ),
+                    "unexpected missing fence error: {missing:?}"
+                );
+                assert!(matches!(
+                    Collection::get(&events, "9"),
+                    Err(Error::EntryNotFound { .. })
+                ));
+
+                assert!(
+                    writer
+                        .write_batch(
+                            "batch.missing",
+                            &[BatchOp::PutState {
+                                store: "batch_states",
+                                data: b"x",
+                            }],
+                        )
+                        .is_err(),
+                    "dotted batch prefix must be rejected"
+                );
+                assert_eq!(State::get(&states).unwrap(), b"s1".to_vec());
+                assert!(manager.stop().is_ok());
             }
         }
     };

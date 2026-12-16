@@ -1866,6 +1866,14 @@ mod tests {
         assert!(
             matches!(err, Error::InvalidConfiguration { component, .. } if component == "Sink")
         );
+        let err = sink
+            .set_max_concurrent(MAX_SINK_CONCURRENCY + 1)
+            .expect_err("excessive concurrency should be rejected");
+        assert!(
+            matches!(err, Error::InvalidConfiguration { component, .. } if component == "Sink")
+        );
+        sink.set_max_concurrent(2)
+            .expect("valid updated concurrency");
     }
 
     #[tokio::test]
@@ -1937,12 +1945,15 @@ mod tests {
 
         let mut sink =
             test_sink_new::<()>("mutable_sink", None).expect("valid sink");
+        assert!(sink.is_empty());
         sink.add("a", sub_a.clone())
             .expect("subscriber registration must succeed");
         sink.add("b", sub_b.clone())
             .expect("subscriber registration must succeed");
         sink.add("c", sub_c.clone())
             .expect("subscriber registration must succeed");
+        assert!(!sink.is_empty());
+        assert_eq!(sink.len(), 3);
 
         let removed = sink.remove_entry("b");
         assert!(removed.is_some());
@@ -1970,6 +1981,8 @@ mod tests {
         assert_eq!(sub_c.drain().await.len(), 1);
 
         sink.clear();
+        assert!(sink.is_empty());
+        assert_eq!(sink.len(), 0);
         sink.send(Arc::new(()));
         // Poll to confirm nothing is delivered after clear.
         let deadline = Instant::now() + Duration::from_millis(200);

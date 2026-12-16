@@ -306,3 +306,135 @@ async fn test_closed_waits_for_every_actor_task_handle() {
     assert_eq!(drops.load(Ordering::SeqCst), 4);
     harness.shutdown().await;
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum BlockingSpawnMsg {
+    Start,
+}
+
+impl Message for BlockingSpawnMsg {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BlockingSpawnResponse;
+
+impl Response for BlockingSpawnResponse {}
+
+struct BlockingSpawnActor {
+    started_tx: std::sync::mpsc::Sender<()>,
+    release_rx: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+    pre_stop: Arc<tokio::sync::Notify>,
+    handles: Arc<StdMutex<Vec<JoinHandle<u32>>>>,
+    finished: Arc<AtomicUsize>,
+}
+
+impl NotPersistentActor for BlockingSpawnActor {}
+
+#[async_trait]
+impl Actor for BlockingSpawnActor {
+    type Message = BlockingSpawnMsg;
+    type Response = BlockingSpawnResponse;
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("BlockingSpawnActor", id = %id)
+    }
+
+    async fn pre_stop(
+        &mut self,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.pre_stop.notify_one();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for BlockingSpawnActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        message: BlockingSpawnMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<BlockingSpawnResponse, Error> {
+        match message {
+            BlockingSpawnMsg::Start => {
+                let release_rx = self
+                    .release_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("start must run once");
+                let started_tx = self.started_tx.clone();
+                let finished = Arc::clone(&self.finished);
+                let handle = ctx.spawned_tasks().spawn_blocking(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    42
+                });
+                self.handles.lock().unwrap().push(handle);
+            }
+        }
+        Ok(BlockingSpawnResponse)
+    }
+}
+
+#[test(tokio::test)]
+async fn spawn_blocking_runs_and_stop_waits_for_blocking_task() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let pre_stop = Arc::new(tokio::sync::Notify::new());
+    let handles = Arc::new(StdMutex::new(Vec::new()));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let actor = BlockingSpawnActor {
+        started_tx,
+        release_rx: StdMutex::new(Some(release_rx)),
+        pre_stop: Arc::clone(&pre_stop),
+        handles: Arc::clone(&handles),
+        finished: Arc::clone(&finished),
+    };
+    let actor_ref = system
+        .create_root_actor("blocking_spawn", actor)
+        .await
+        .unwrap();
+
+    actor_ref.ask(BlockingSpawnMsg::Start).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        started_rx.recv_timeout(Duration::from_secs(2))
+    })
+    .await
+    .expect("join must succeed")
+    .expect("blocking task must start");
+
+    let stop = tokio::spawn({
+        let actor_ref = actor_ref.clone();
+        async move { actor_ref.ask_stop().await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), pre_stop.notified())
+        .await
+        .expect("pre_stop must run");
+    assert!(
+        !stop.is_finished(),
+        "stop must wait for the in-flight blocking task"
+    );
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), stop)
+        .await
+        .expect("stop must finish")
+        .expect("stop task must not panic")
+        .expect("ask_stop must succeed");
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+    let handle = handles.lock().unwrap().pop().expect("handle was stored");
+    assert_eq!(handle.await.expect("blocking task must not panic"), 42);
+
+    harness.shutdown().await;
+}

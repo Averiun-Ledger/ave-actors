@@ -310,12 +310,14 @@ async fn test_ask_returns_worker_response() {
 #[test(tokio::test)]
 async fn test_empty_router_errors() {
     let harness = TestSystem::start();
-    let router: ProbeRouterRef = harness
+    let router =
+        Router::<ProbeActor<Ping>>::new(vec![], RoutingStrategy::RoundRobin);
+    assert_eq!(router.len(), 0);
+    assert!(router.is_empty());
+    assert!(format!("{router:?}").contains("Router"));
+    let router = harness
         .system()
-        .create_root_actor(
-            "router",
-            Router::new(vec![], RoutingStrategy::RoundRobin),
-        )
+        .create_root_actor("router", router)
         .await
         .unwrap();
 
@@ -323,6 +325,14 @@ async fn test_empty_router_errors() {
     assert!(
         matches!(err, Error::Functional { .. }),
         "empty router must fail loudly, got {err:?}"
+    );
+    let err = router
+        .ask(RouterMsg::RouteAsync(Ping(2)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Functional { .. }),
+        "empty async router must fail loudly, got {err:?}"
     );
 
     harness.shutdown().await;
@@ -333,15 +343,13 @@ async fn test_router_new_deduplicates_same_incarnation() {
     let harness = TestSystem::start();
     let probe = TestProbe::<Ping>::new();
     let worker = probe.spawn(harness.system(), "dedup-worker").await.unwrap();
+    let deduped =
+        Router::new(vec![worker.clone(), worker], RoutingStrategy::Broadcast);
+    assert_eq!(deduped.len(), 1);
+    assert!(!deduped.is_empty());
     let router = harness
         .system()
-        .create_root_actor(
-            "dedup-router",
-            Router::new(
-                vec![worker.clone(), worker],
-                RoutingStrategy::Broadcast,
-            ),
-        )
+        .create_root_actor("dedup-router", deduped)
         .await
         .unwrap();
 
@@ -350,6 +358,41 @@ async fn test_router_new_deduplicates_same_incarnation() {
 
     router.tell(RouterMsg::RouteTell(Ping(1))).await.unwrap();
     probe.expect_count(1, Duration::from_secs(2)).await.unwrap();
+
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn test_broadcast_route_async_returns_response() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let first = system
+        .create_root_actor("async-broadcast-0", EchoWorker)
+        .await
+        .unwrap();
+    let second = system
+        .create_root_actor("async-broadcast-1", EchoWorker)
+        .await
+        .unwrap();
+    let router = system
+        .create_root_actor(
+            "async-broadcast-router",
+            Router::new(vec![first, second], RoutingStrategy::Broadcast),
+        )
+        .await
+        .unwrap();
+
+    let receiver =
+        match router.ask(RouterMsg::RouteAsync(EchoReq(7))).await.unwrap() {
+            RouterResponse::RoutedAsync(receiver) => receiver,
+            other => panic!("expected RoutedAsync, got {other:?}"),
+        };
+    let response = tokio::time::timeout(Duration::from_secs(2), receiver)
+        .await
+        .expect("broadcast response must not hang")
+        .expect("response channel must stay open")
+        .expect("worker must answer");
+    assert_eq!(response, EchoResp(7));
 
     harness.shutdown().await;
 }

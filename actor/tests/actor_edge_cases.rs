@@ -439,6 +439,12 @@ async fn test_system_helpers() {
     // Test non-existent helper
     let missing: Option<TestHelper> = system.get_helper("missing");
     assert!(missing.is_none());
+
+    // Removing returns the helper once and removes it from the registry.
+    let removed: Option<TestHelper> = system.remove_helper("test");
+    assert_eq!(removed.expect("stored helper").value, 123);
+    assert!(system.get_helper::<TestHelper>("test").is_none());
+    assert!(system.remove_helper::<TestHelper>("test").is_none());
     harness.shutdown().await;
 }
 

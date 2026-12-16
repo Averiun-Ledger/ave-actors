@@ -552,4 +552,16 @@ mod tests {
         }
         assert_eq!(probe.len(), 2_048);
     }
+
+    #[test]
+    fn test_system_start_with_config_rejects_invalid_config() {
+        let config = ActorSystemConfig {
+            system_event_buffer_size: 0,
+            ..ActorSystemConfig::default()
+        };
+        assert!(matches!(
+            TestSystem::start_with_config(config),
+            Err(Error::InvalidConfiguration { .. })
+        ));
+    }
 }

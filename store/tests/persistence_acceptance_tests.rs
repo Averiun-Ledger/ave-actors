@@ -9,6 +9,7 @@ use ave_actors_actor::{
     Error as ActorError, Event, Handler, Message, Response, SystemRef,
     TestProbe, TestSystem,
 };
+use ave_actors_rocksdb::RocksDbManager;
 use ave_actors_sqlite::{SqliteCollection, SqliteManager};
 use ave_actors_store::{
     Error as StoreError, StoreOperation,
@@ -86,6 +87,106 @@ where
         .create_root_actor(name, store)
         .await
         .expect("root store actor")
+}
+
+async fn assert_purged_store_rebinds_baseline<C, S, M>(manager: M)
+where
+    M: DbManager<C, S> + Clone + 'static,
+    C: Collection + 'static,
+    S: State + 'static,
+{
+    let harness = TestSystem::start();
+    let old_seed = Arc::new(CounterState { value: 11 });
+    let first = store_with_baseline!(
+        CounterActor,
+        "store",
+        "purge_rebind",
+        manager.clone(),
+        None,
+        old_seed,
+        None,
+    )
+    .expect("initial store");
+    let first = root_store(harness.system(), "purge-rebind-old", first).await;
+    first
+        .ask(persist_command(7, 18, None))
+        .await
+        .expect("persist old event");
+    first.ask(StoreCommand::Purge).await.expect("purge store");
+    first.ask_stop().await.expect("stop old store");
+
+    let new_seed = Arc::new(CounterState { value: 29 });
+    let reopened = store_with_baseline!(
+        CounterActor,
+        "store",
+        "purge_rebind",
+        manager.clone(),
+        None,
+        Arc::clone(&new_seed),
+        None,
+    )
+    .expect("reopened store");
+    let reopened =
+        root_store(harness.system(), "purge-rebind-new", reopened).await;
+    let recovered = reopened
+        .ask(StoreCommand::Recover)
+        .await
+        .expect("recover reopened store");
+    assert!(
+        matches!(
+            recovered,
+            StoreResponse::State(Some(state)) if state.value == 29
+        ),
+        "an empty purged prefix must recover the new initial state"
+    );
+    reopened
+        .ask(persist_command(2, 31, None))
+        .await
+        .expect("persist after rebind");
+    reopened.ask_stop().await.expect("stop reopened store");
+
+    let restarted = store_with_baseline!(
+        CounterActor,
+        "store",
+        "purge_rebind",
+        manager,
+        None,
+        new_seed,
+        None,
+    )
+    .expect("restarted store");
+    let restarted =
+        root_store(harness.system(), "purge-rebind-restarted", restarted).await;
+    let recovered = restarted
+        .ask(StoreCommand::Recover)
+        .await
+        .expect("recover restarted store");
+    assert!(
+        matches!(
+            recovered,
+            StoreResponse::State(Some(state)) if state.value == 31
+        ),
+        "events persisted after the rebind must replay onto the new baseline"
+    );
+    restarted.ask_stop().await.expect("stop restarted store");
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn purged_store_rebinds_new_initial_state_across_backends() {
+    assert_purged_store_rebinds_baseline(MemoryManager::default()).await;
+
+    let sqlite_dir = tempfile::tempdir().expect("sqlite tempdir");
+    let sqlite =
+        SqliteManager::new(sqlite_dir.path(), Durability::Relaxed, None)
+            .expect("sqlite manager");
+    assert_purged_store_rebinds_baseline(sqlite).await;
+
+    let rocksdb_dir = tempfile::tempdir().expect("rocksdb tempdir");
+    let rocksdb =
+        RocksDbManager::new(rocksdb_dir.path(), Durability::Relaxed, None)
+            .expect("rocksdb manager");
+    assert_purged_store_rebinds_baseline(rocksdb).await;
 }
 
 fn assert_store_error<A>(result: Result<StoreResponse<A>, ActorError>)
@@ -1064,6 +1165,7 @@ struct CompensationFaults {
     fail_snapshot_once: AtomicBool,
     fail_event_delete_once: AtomicBool,
     fail_metadata_once: AtomicBool,
+    fail_metadata_purge_once: AtomicBool,
     metadata_failure_consumed: AtomicBool,
     fail_restore_once: AtomicBool,
 }
@@ -1129,6 +1231,17 @@ impl State for CompensationStore {
     }
 
     fn purge(&mut self) -> Result<(), StoreError> {
+        if self.name.ends_with("_metadata")
+            && self
+                .faults
+                .fail_metadata_purge_once
+                .swap(false, Ordering::AcqRel)
+        {
+            return Err(injected_error(
+                StoreOperation::Purge,
+                "injected metadata purge failure",
+            ));
+        }
         State::purge(&mut self.inner)
     }
 
@@ -1357,6 +1470,111 @@ async fn failed_metadata_and_failed_snapshot_restore_poison_store() {
     harness.shutdown().await;
 }
 
+#[test(tokio::test)]
+async fn sequential_purge_succeeds_and_poisons_on_failures() {
+    // Success path without an atomic batch writer.
+    let manager = CompensationManager::default();
+    let harness = TestSystem::start();
+    let store = store_new!(
+        CounterActor,
+        "store",
+        "seq_purge_ok",
+        manager.clone(),
+        None,
+        Arc::new(CounterState::default()),
+    )
+    .expect("store");
+    let store = root_store(harness.system(), "seq-purge-ok", store).await;
+    store
+        .ask(persist_command(4, 4, None))
+        .await
+        .expect("persist");
+    store
+        .ask(StoreCommand::Purge)
+        .await
+        .expect("sequential purge");
+    assert!(matches!(
+        store.ask(StoreCommand::Recover).await.expect("recover"),
+        StoreResponse::State(Some(state)) if state.value == 0
+    ));
+    assert!(matches!(
+        store
+            .ask(StoreCommand::NextEventNumber)
+            .await
+            .expect("counter"),
+        StoreResponse::NextEventNumber(0)
+    ));
+    store.ask_stop().await.expect("stop");
+    harness.shutdown().await;
+
+    // A delete failure halfway through a sequential purge poisons the store.
+    let manager = CompensationManager::default();
+    let harness = TestSystem::start();
+    let store = store_new!(
+        CounterActor,
+        "store",
+        "seq_purge_delete_fail",
+        manager.clone(),
+        None,
+        Arc::new(CounterState::default()),
+    )
+    .expect("store");
+    let store =
+        root_store(harness.system(), "seq-purge-delete-fail", store).await;
+    store
+        .ask(persist_command(4, 4, None))
+        .await
+        .expect("persist");
+    manager
+        .faults
+        .fail_metadata_purge_once
+        .store(true, Ordering::Release);
+    assert_store_error(store.ask(StoreCommand::Purge).await);
+    assert_poisoned(store.ask(persist_command(1, 1, None)).await);
+    assert_poisoned(store.ask(StoreCommand::Purge).await);
+    store.ask_stop().await.expect("stop poisoned store");
+    harness.shutdown().await;
+
+    // A baseline write failure after the deletes must also poison the store.
+    let manager = CompensationManager::default();
+    let harness = TestSystem::start();
+    let store = store_new!(
+        CounterActor,
+        "store",
+        "seq_purge_baseline_fail",
+        manager.clone(),
+        None,
+        Arc::new(CounterState::default()),
+    )
+    .expect("store");
+    let store =
+        root_store(harness.system(), "seq-purge-baseline-fail", store).await;
+    store
+        .ask(persist_command(4, 4, None))
+        .await
+        .expect("persist");
+    manager
+        .faults
+        .fail_snapshot_once
+        .store(true, Ordering::Release);
+    match store.ask(StoreCommand::Purge).await {
+        Err(ActorError::StoreOperation {
+            operation, reason, ..
+        }) => {
+            assert_eq!(operation, "purge");
+            assert!(
+                reason.contains("poisoned")
+                    && reason.contains("coverage-0 baseline"),
+                "unexpected baseline failure reason: {reason}"
+            );
+        }
+        other => panic!("expected purge poison error, got {other:?}"),
+    }
+    assert_poisoned(store.ask(persist_command(1, 1, None)).await);
+    store.ask_stop().await.expect("stop poisoned store");
+    harness.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Counter boundaries and runtime restoration on an up-to-date snapshot.
 // ---------------------------------------------------------------------------
@@ -1365,6 +1583,136 @@ fn metadata_bytes(next_event_index: u64, state_counter: u64) -> Vec<u8> {
     let payload = borsh::to_vec(&(next_event_index, state_counter))
         .expect("metadata payload");
     envelope(1, &payload)
+}
+
+struct RecoveryBaselineActor {
+    state: Arc<CounterState>,
+    manager: MemoryManager,
+}
+
+impl std::fmt::Debug for RecoveryBaselineActor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryBaselineActor")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Actor for RecoveryBaselineActor {
+    type Message = CounterMessage;
+    type Response = CounterResponse;
+    type Event = CounterEvent;
+    type SinkEvent = Self::Event;
+    type ChildError = ActorError;
+    type ChildFault = ActorError;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("RecoveryBaselineActor", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), ActorError> {
+        let manager = self.manager.clone();
+        self.start_store("store", Some("baseline_hook"), ctx, manager, None)
+            .await
+    }
+}
+
+#[async_trait]
+impl PersistentActor for RecoveryBaselineActor {
+    type InitParams = MemoryManager;
+    type State = CounterState;
+
+    fn create_initial(manager: MemoryManager) -> Self {
+        Self {
+            state: Arc::new(CounterState::default()),
+            manager,
+        }
+    }
+
+    fn recovery_baseline(&self) -> Option<Arc<Self::State>> {
+        Some(Arc::new(CounterState { value: 100 }))
+    }
+
+    fn apply(
+        state: Arc<Self::State>,
+        event: &Self::Event,
+    ) -> Result<Arc<Self::State>, ActorError> {
+        let mut next = Arc::clone(&state);
+        Arc::make_mut(&mut next).value += event.0;
+        Ok(next)
+    }
+
+    fn state(&self) -> Arc<Self::State> {
+        Arc::clone(&self.state)
+    }
+
+    fn set_state(&mut self, state: Arc<Self::State>) {
+        self.state = state;
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for RecoveryBaselineActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        message: CounterMessage,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<CounterResponse, ActorError> {
+        match message {
+            CounterMessage::Add(value) => {
+                self.persist(CounterEvent(value), ctx).await?;
+                Ok(CounterResponse::Done)
+            }
+            CounterMessage::Get => Ok(CounterResponse::Value(self.state.value)),
+        }
+    }
+}
+
+#[test(tokio::test)]
+async fn persistent_actor_recovery_baseline_hook_recovers_event_only_log() {
+    let manager = MemoryManager::default();
+    let mut events = manager
+        .create_collection("store_events", "baseline_hook")
+        .unwrap();
+    let event =
+        envelope(1, &borsh::to_vec(&CounterEvent(5)).expect("event bytes"));
+    Collection::put(&mut events, &event_key(0), &event).unwrap();
+    let mut metadata = manager
+        .create_state("store_metadata", "baseline_hook")
+        .unwrap();
+    State::put(&mut metadata, &metadata_bytes(1, 0)).unwrap();
+
+    let harness = TestSystem::start();
+    let actor = harness
+        .system()
+        .create_root_actor(
+            "baseline_hook_actor",
+            RecoveryBaselineActor::initial(manager.clone()),
+        )
+        .await
+        .expect("actor recovers from the recovery_baseline hook");
+    assert_eq!(
+        actor.ask(CounterMessage::Get).await.unwrap(),
+        CounterResponse::Value(105)
+    );
+    assert_eq!(
+        actor.ask(CounterMessage::Add(2)).await.unwrap(),
+        CounterResponse::Done
+    );
+    assert_eq!(
+        actor.ask(CounterMessage::Get).await.unwrap(),
+        CounterResponse::Value(107)
+    );
+    actor.ask_stop().await.expect("stop");
+    harness.shutdown().await;
 }
 
 #[test(tokio::test)]

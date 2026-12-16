@@ -1502,6 +1502,47 @@ async fn retry_external_current_cycle_and_stale_controls_do_not_spend_budget() {
     harness.shutdown().await;
 }
 
+#[test(tokio::test(start_paused = true))]
+async fn retry_completion_waits_for_final_response_window() {
+    let harness = Harness::new();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let retry = RetryActor::new(
+        CountingRetryTarget {
+            attempts: Arc::clone(&attempts),
+        },
+        RetryTargetMessage,
+        Strategy::Interval(IntervalStrategy::new(1, Duration::from_millis(20))),
+    );
+    let completion = retry.completion();
+    let retry = harness
+        .system()
+        .create_root_actor("retry-final-window", retry)
+        .await
+        .unwrap();
+    retry.tell(RetryMessage::Retry).await.unwrap();
+    wait_for_atomic(&attempts, 1, "target must receive the attempt").await;
+
+    let waiter = tokio::spawn(completion.wait());
+    tokio::time::sleep(Duration::from_millis(19)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "completion must wait for the final response window"
+    );
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, waiter)
+        .await
+        .expect("completion must resolve")
+        .expect("completion waiter must not panic");
+    assert!(matches!(outcome, RetryOutcome::Completed));
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "the final response window must not send another attempt"
+    );
+    harness.shutdown().await;
+}
+
 #[derive(Clone, Debug)]
 enum RetryParentMessage {
     Gate,

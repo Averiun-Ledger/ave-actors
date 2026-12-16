@@ -882,6 +882,26 @@ mod tests {
 
     #[test(tokio::test(start_paused = true))]
     async fn test_retry_target_timeout_is_configurable() {
+        assert!(
+            RetryActor::new(
+                PassiveTarget,
+                PassiveMessage,
+                Strategy::NoInterval(NoIntervalStrategy::new(1)),
+            )
+            .with_ack_timeouts(Duration::ZERO, Duration::from_secs(1))
+            .is_err(),
+            "zero target timeout must be rejected"
+        );
+        assert!(
+            RetryActor::new(
+                PassiveTarget,
+                PassiveMessage,
+                Strategy::NoInterval(NoIntervalStrategy::new(1)),
+            )
+            .with_ack_timeouts(Duration::from_secs(1), Duration::ZERO)
+            .is_err(),
+            "zero completion timeout must be rejected"
+        );
         let retry = RetryActor::new(
             SlowTarget,
             CountMessage,
@@ -990,6 +1010,220 @@ mod tests {
             .expect("retry actor should stop after target becomes unavailable");
 
         assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Clone)]
+    struct FlakyTarget {
+        attempts: Arc<AtomicUsize>,
+        always_fail: bool,
+    }
+
+    impl NotPersistentActor for FlakyTarget {}
+
+    impl Actor for FlakyTarget {
+        type Message = CountMessage;
+        type Response = ();
+        type Event = ();
+        type SinkEvent = Self::Event;
+        type ChildError = Error;
+        type ChildFault = Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            info_span!("FlakyTarget", id = %id)
+        }
+    }
+
+    #[async_trait]
+    impl Handler<Self> for FlakyTarget {
+        async fn handle_message(
+            &mut self,
+            _path: ActorPath,
+            _message: CountMessage,
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.always_fail || attempt == 0 {
+                Err(Error::Functional {
+                    description: "handler failure".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test(tokio::test)]
+    async fn test_retry_handler_errors_exhaust_and_can_recover() {
+        let (system, mut runner) = ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        tokio::spawn(async move {
+            runner.run().await;
+        });
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let retry = RetryActor::new(
+            FlakyTarget {
+                attempts: Arc::clone(&attempts),
+                always_fail: true,
+            },
+            CountMessage,
+            Strategy::NoInterval(NoIntervalStrategy::new(2)),
+        );
+        let completion = retry.completion();
+        let retry_ref = system
+            .create_root_actor("retry_errors", retry)
+            .await
+            .unwrap();
+        retry_ref.tell(RetryMessage::Retry).await.unwrap();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(2), completion.wait())
+                .await
+                .expect("completion must publish");
+        assert!(matches!(
+            outcome,
+            RetryOutcome::Failed(Error::Functional { .. })
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let retry = RetryActor::new(
+            FlakyTarget {
+                attempts: Arc::clone(&attempts),
+                always_fail: false,
+            },
+            CountMessage,
+            Strategy::NoInterval(NoIntervalStrategy::new(2)),
+        );
+        let completion = retry.completion();
+        let retry_ref = system
+            .create_root_actor("retry_recovers", retry)
+            .await
+            .unwrap();
+        retry_ref.tell(RetryMessage::Retry).await.unwrap();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(2), completion.wait())
+                .await
+                .expect("completion must publish");
+        assert!(matches!(outcome, RetryOutcome::Completed));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        system.stop_system();
+    }
+
+    #[derive(Clone)]
+    struct SlowCompletionParent {
+        completion: Arc<std::sync::Mutex<Option<RetryCompletion>>>,
+    }
+
+    #[derive(Debug, Clone)]
+    enum SlowCompletionMessage {
+        Start,
+        Finished,
+    }
+
+    impl Message for SlowCompletionMessage {}
+
+    impl NotPersistentActor for SlowCompletionParent {}
+
+    #[async_trait]
+    impl Actor for SlowCompletionParent {
+        type Message = SlowCompletionMessage;
+        type Response = ();
+        type Event = ();
+        type SinkEvent = ();
+        type ChildError = Error;
+        type ChildFault = Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            info_span!("SlowCompletionParent", id = %id)
+        }
+
+        async fn pre_start(
+            &mut self,
+            ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            let retry = RetryActor::new_with_parent_message::<Self>(
+                PassiveTarget,
+                PassiveMessage,
+                Strategy::NoInterval(NoIntervalStrategy::new(1)),
+                SlowCompletionMessage::Finished,
+            )
+            .with_ack_timeouts(
+                Duration::from_secs(1),
+                Duration::from_millis(20),
+            )?;
+            *self.completion.lock().unwrap() = Some(retry.completion());
+            ctx.create_child("retry", retry).await?;
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Handler<Self> for SlowCompletionParent {
+        async fn handle_message(
+            &mut self,
+            _path: ActorPath,
+            message: SlowCompletionMessage,
+            ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            match message {
+                SlowCompletionMessage::Start => {
+                    let retry = ctx
+                        .get_child::<RetryActor<PassiveTarget>>("retry")
+                        .await?;
+                    retry.tell(RetryMessage::Retry).await?;
+                }
+                SlowCompletionMessage::Finished => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test(tokio::test(start_paused = true))]
+    async fn test_parent_completion_timeout_is_configurable() {
+        let (system, mut runner) = ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        tokio::spawn(async move {
+            runner.run().await;
+        });
+        let completion = Arc::new(std::sync::Mutex::new(None));
+        let parent = system
+            .create_root_actor(
+                "slow_completion_parent",
+                SlowCompletionParent {
+                    completion: Arc::clone(&completion),
+                },
+            )
+            .await
+            .unwrap();
+        let completion = completion
+            .lock()
+            .unwrap()
+            .take()
+            .expect("parent stored retry completion");
+
+        parent.tell(SlowCompletionMessage::Start).await.unwrap();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(2), completion.wait())
+                .await
+                .expect("completion must publish");
+        assert!(matches!(
+            outcome,
+            RetryOutcome::NotificationFailed(Error::Timeout { .. })
+        ));
+        system.stop_system();
     }
 
     #[test(tokio::test)]
@@ -1324,7 +1558,7 @@ mod tests {
     async fn wait_for_counter(counter: &AtomicUsize, expected: usize) {
         tokio::time::timeout(Duration::from_secs(2), async {
             while counter.load(Ordering::SeqCst) < expected {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -1418,6 +1652,7 @@ mod tests {
                 Duration::from_millis(20),
             )),
         );
+        let completion = retry_actor.completion();
         let retry_ref: ActorRef<RetryActor<BlockingTarget>> = system
             .create_root_actor("retry_blocking", retry_actor)
             .await
@@ -1438,6 +1673,64 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), retry_ref.closed())
             .await
             .expect("completion must follow the final response window");
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(2), completion.wait())
+                .await
+                .expect("completion must publish its outcome");
+        assert!(matches!(outcome, RetryOutcome::Completed));
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+
+        system.stop_system();
+    }
+
+    #[test(tokio::test(start_paused = true))]
+    async fn test_end_cancels_final_response_window() {
+        let (system, mut runner) = ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        tokio::spawn(async move {
+            runner.run().await;
+        });
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let retry_actor = RetryActor::new(
+            BlockingTarget {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                deliveries: Arc::clone(&deliveries),
+            },
+            BlockMessage,
+            Strategy::Interval(IntervalStrategy::new(
+                1,
+                Duration::from_secs(3600),
+            )),
+        );
+        let completion = retry_actor.completion();
+        let retry_ref: ActorRef<RetryActor<BlockingTarget>> = system
+            .create_root_actor("retry_end_window", retry_actor)
+            .await
+            .unwrap();
+
+        retry_ref.tell(RetryMessage::Retry).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("target must receive the attempt");
+        release.notify_one();
+        wait_for_counter(&deliveries, 1).await;
+        assert!(!retry_ref.is_closed());
+
+        retry_ref.tell(RetryMessage::End).await.unwrap();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(1), completion.wait())
+                .await
+                .expect("End must cancel the final response window");
+        assert!(matches!(outcome, RetryOutcome::Completed));
+        tokio::time::timeout(Duration::from_secs(1), retry_ref.closed())
+            .await
+            .expect("retry actor must stop after End");
         assert_eq!(deliveries.load(Ordering::SeqCst), 1);
 
         system.stop_system();

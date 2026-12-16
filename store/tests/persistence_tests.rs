@@ -15,7 +15,7 @@ use ave_actors_store::{
     database::{Collection, DbManager},
     default_store_prefix,
     memory::MemoryManager,
-    store::{PersistentActor, StoreCommand, StoreResponse},
+    store::{PersistentActor, Store, StoreCommand, StoreResponse},
 };
 use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ struct StandardActorState {
 enum StandardMessage {
     Increment(i32),
     Get,
+    Purge,
 }
 
 impl Message for StandardMessage {}
@@ -85,12 +86,12 @@ impl Actor for StandardActor {
 
 #[async_trait]
 impl PersistentActor for StandardActor {
-    type InitParams = ();
+    type InitParams = i32;
     type State = StandardActorState;
 
-    fn create_initial(_: ()) -> Self {
+    fn create_initial(counter: i32) -> Self {
         Self {
-            state: Arc::new(StandardActorState::default()),
+            state: Arc::new(StandardActorState { counter }),
         }
     }
 
@@ -132,6 +133,11 @@ impl Handler<Self> for StandardActor {
             StandardMessage::Get => {
                 Ok(StandardResponse::Counter(self.state.counter))
             }
+            StandardMessage::Purge => {
+                let store = ctx.get_child::<Store<Self>>("store").await?;
+                store.ask(StoreCommand::Purge).await?;
+                Ok(StandardResponse::Counter(self.state.counter))
+            }
         }
     }
 }
@@ -144,7 +150,7 @@ async fn test_persistence_actor_recovers_from_snapshot_and_events() {
     system.add_helper("db", MemoryManager::default());
 
     let actor_ref = system
-        .create_root_actor("full-recover", StandardActor::initial(()))
+        .create_root_actor("full-recover", StandardActor::initial(0))
         .await
         .unwrap();
 
@@ -159,7 +165,7 @@ async fn test_persistence_actor_recovers_from_snapshot_and_events() {
     actor_ref.ask_stop().await.unwrap();
 
     let actor_ref = system
-        .create_root_actor("full-recover", StandardActor::initial(()))
+        .create_root_actor("full-recover", StandardActor::initial(0))
         .await
         .unwrap();
 
@@ -179,7 +185,7 @@ async fn test_persistence_actor_keeps_event_history() {
     system.add_helper("db", manager.clone());
 
     let actor_ref = system
-        .create_root_actor("full-history", StandardActor::initial(()))
+        .create_root_actor("full-history", StandardActor::initial(0))
         .await
         .unwrap();
 
@@ -357,6 +363,11 @@ impl Handler<Self> for StandardActorEvery5 {
             StandardMessage::Get => {
                 Ok(StandardResponse::Counter(self.state.counter))
             }
+            StandardMessage::Purge => {
+                let store = ctx.get_child::<Store<Self>>("store").await?;
+                store.ask(StoreCommand::Purge).await?;
+                Ok(StandardResponse::Counter(self.state.counter))
+            }
         }
     }
 }
@@ -370,7 +381,7 @@ async fn test_persistence_actor_snapshot_every_respected() {
     system.add_helper("db", manager.clone());
 
     let actor_ref = system
-        .create_root_actor("full-every2", StandardActor::initial(()))
+        .create_root_actor("full-every2", StandardActor::initial(0))
         .await
         .unwrap();
 
@@ -465,6 +476,52 @@ async fn test_persistence_actor_snapshot_on_stop() {
     harness.shutdown().await;
 }
 
+#[test(tokio::test)]
+async fn test_purged_actor_rebinds_recreated_initial_state() {
+    let manager = MemoryManager::default();
+    let harness = TestSystem::start();
+    let system = harness.system();
+    system.add_helper("db", manager);
+
+    let actor_ref = system
+        .create_root_actor("rebind-purged", StandardActor::initial(11))
+        .await
+        .unwrap();
+    assert_eq!(
+        actor_ref.ask(StandardMessage::Increment(7)).await.unwrap(),
+        StandardResponse::Counter(18)
+    );
+    actor_ref.ask(StandardMessage::Purge).await.unwrap();
+    actor_ref.ask_stop().await.unwrap();
+
+    let actor_ref = system
+        .create_root_actor("rebind-purged", StandardActor::initial(29))
+        .await
+        .unwrap();
+    assert_eq!(
+        actor_ref.ask(StandardMessage::Get).await.unwrap(),
+        StandardResponse::Counter(29),
+        "an empty purged prefix must rebind to the recreated actor's initial state"
+    );
+    assert_eq!(
+        actor_ref.ask(StandardMessage::Increment(2)).await.unwrap(),
+        StandardResponse::Counter(31)
+    );
+    actor_ref.ask_stop().await.unwrap();
+
+    let actor_ref = system
+        .create_root_actor("rebind-purged", StandardActor::initial(29))
+        .await
+        .unwrap();
+    assert_eq!(
+        actor_ref.ask(StandardMessage::Get).await.unwrap(),
+        StandardResponse::Counter(31),
+        "events persisted after the rebind must replay onto the new baseline"
+    );
+    actor_ref.ask_stop().await.unwrap();
+    harness.shutdown().await;
+}
+
 // Non-persistent parent that hosts a persistent child named "counter".
 // Two parents ("p1", "p2") yield children at `/user/p1/counter` and
 // `/user/p2/counter`: same leaf, different full paths.
@@ -493,7 +550,7 @@ impl Actor for BranchParent {
         &mut self,
         ctx: &mut ActorContext<Self>,
     ) -> Result<(), ActorError> {
-        ctx.create_child("counter", StandardActor::initial(()))
+        ctx.create_child("counter", StandardActor::initial(0))
             .await?;
         Ok(())
     }
@@ -514,8 +571,9 @@ impl Handler<Self> for BranchParent {
                 description: "counter child missing".to_owned(),
             })?;
         match msg {
-            StandardMessage::Increment(_) => child.ask(msg).await,
-            StandardMessage::Get => child.ask(msg).await,
+            StandardMessage::Increment(_)
+            | StandardMessage::Get
+            | StandardMessage::Purge => child.ask(msg).await,
         }
     }
 
