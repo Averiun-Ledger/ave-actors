@@ -47,7 +47,7 @@ where
 }
 
 /// Serializes every engine access on one blocking drain at a time.
-pub(crate) struct StoreWorker<A>
+pub struct StoreWorker<A>
 where
     A: PersistentActor,
     A::Event: BorshSerialize + BorshDeserialize,
@@ -185,12 +185,11 @@ where
         }
 
         self.ensure_drain();
-        match result.await {
-            Ok(result) => result,
-            Err(_) => Err(worker_error(
+        result.await.unwrap_or_else(|_| {
+            Err(worker_error(
                 "store worker ended without replying to the command",
-            )),
-        }
+            ))
+        })
     }
 
     fn ensure_drain(self: &Arc<Self>) {
@@ -221,10 +220,14 @@ where
     fn drain(self: Arc<Self>) {
         let mut engine = self.engine.blocking_lock().take();
         loop {
-            let job = {
+            let (command, reply, permit) = {
                 let mut queue = self.queue.blocking_lock();
                 match queue.pop_front() {
-                    Some(job) => job,
+                    Some(QueuedCommand {
+                        command,
+                        reply,
+                        _permit: permit,
+                    }) => (command, reply, permit),
                     None => {
                         // Return ownership before publishing idle: completion
                         // observers may immediately release backend managers.
@@ -233,6 +236,7 @@ where
                         }
                         self.running.store(false, Ordering::Release);
                         if queue.is_empty() {
+                            drop(queue);
                             self.idle.notify_waiters();
                             return;
                         }
@@ -245,17 +249,12 @@ where
                 }
             };
 
-            let QueuedCommand {
-                command,
-                reply,
-                _permit: permit,
-            } = job;
             let shutdown = matches!(&command, WorkerCommand::Shutdown);
             let result = if shutdown {
                 Ok(StoreResponse::None)
             } else if let Some(store) = engine.as_mut() {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || match command {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match command {
                         WorkerCommand::Command(command) => {
                             store.execute(command)
                         }
@@ -269,13 +268,11 @@ where
                                 )
                             }),
                         WorkerCommand::Shutdown => Ok(StoreResponse::None),
-                    },
-                )) {
-                    Ok(result) => result,
-                    Err(_) => Err(worker_error(
-                        "store engine panicked while draining",
-                    )),
-                }
+                    }
+                }))
+                .unwrap_or_else(|_| {
+                    Err(worker_error("store engine panicked while draining"))
+                })
             } else {
                 Err(worker_error("store engine is shut down"))
             };

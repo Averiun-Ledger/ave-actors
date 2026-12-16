@@ -297,7 +297,7 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Actor for Router<W> {
 impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
     async fn watch_worker(
         &self,
-        ctx: &mut ActorContext<Self>,
+        ctx: &ActorContext<Self>,
         worker: &ActorRef<W>,
     ) {
         if self.pool_factories.is_empty() {

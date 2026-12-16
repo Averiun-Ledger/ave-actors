@@ -21,7 +21,7 @@ const DEFAULT_TELL_TIMEOUT: Duration = Duration::from_secs(5);
 /// allocates. Segment text is owned so a selection does not borrow the
 /// original pattern string.
 #[derive(Clone, Debug)]
-pub(crate) struct CompiledPattern {
+pub struct CompiledPattern {
     segments: Vec<CompiledSegment>,
 }
 

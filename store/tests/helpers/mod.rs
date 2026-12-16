@@ -45,8 +45,7 @@ macro_rules! store_new {
             {
                 ::ave_actors_store::store::Store::<$type>::new(
                     $($arg),*,
-                    ::std::option::Option::None,
-                    ::std::sync::Arc::from("/test"),
+                    ::ave_actors_store::StoreMetricsConfig::disabled("/test"),
                 )
             }
             #[cfg(not(feature = "prometheus"))]

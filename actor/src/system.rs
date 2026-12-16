@@ -209,7 +209,7 @@ impl ActorSystem {
     ) -> (SystemRef, SystemRunner) {
         let config = ActorSystemConfig::default();
         let (system, shutdown_complete, shutdown_reason) =
-            SystemRef::new(config, graceful_token.clone(), crash_token.clone());
+            SystemRef::new(config, graceful_token, crash_token);
         let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
         (system, runner)
     }
@@ -225,7 +225,7 @@ impl ActorSystem {
     ) -> Result<(SystemRef, SystemRunner), Error> {
         config.validate()?;
         let (system, shutdown_complete, shutdown_reason) =
-            SystemRef::new(config, graceful_token.clone(), crash_token.clone());
+            SystemRef::new(config, graceful_token, crash_token);
         let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
         Ok((system, runner))
     }
@@ -244,7 +244,7 @@ impl ActorSystem {
         let metrics = Arc::new(crate::metrics::ActorMetrics::new());
         metrics.register_into(registry);
         let (mut system, shutdown_complete, shutdown_reason) =
-            SystemRef::new(config, graceful_token.clone(), crash_token.clone());
+            SystemRef::new(config, graceful_token, crash_token);
         system.actor_metrics = Some(metrics);
         let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
         (system, runner)
@@ -722,6 +722,7 @@ impl SystemRef {
             entered: entered_sender,
             release: release_receiver,
         });
+        drop(armed);
         SystemPause { entered, release }
     }
 

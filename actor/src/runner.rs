@@ -177,6 +177,7 @@ impl StopSender {
             entered: entered_sender,
             release: release_receiver,
         });
+        drop(failpoint);
         TerminationFailpoint { entered, release }
     }
 
@@ -239,7 +240,7 @@ pub struct StopHandle {
 }
 
 impl StopHandle {
-    pub fn new(sender: StopSender, timeout: Option<Duration>) -> Self {
+    pub const fn new(sender: StopSender, timeout: Option<Duration>) -> Self {
         Self { sender, timeout }
     }
 
@@ -307,15 +308,15 @@ impl StopHandle {
 /// used for the mailbox, timers, stop handles and timeouts are the validated
 /// ones.
 #[derive(Clone, Debug)]
-pub(crate) struct ActorRuntimeConfig {
-    pub(crate) mailbox_capacity: usize,
-    pub(crate) overflow_strategy: OverflowStrategy,
-    pub(crate) startup_timeout: Option<Duration>,
-    pub(crate) stop_timeout: Option<Duration>,
-    pub(crate) mailbox_drain_timeout: Duration,
-    pub(crate) event_drain_timeout: Duration,
-    pub(crate) max_timers: usize,
-    pub(crate) supervision_strategy: SupervisionStrategy,
+pub struct ActorRuntimeConfig {
+    pub mailbox_capacity: usize,
+    pub overflow_strategy: OverflowStrategy,
+    pub startup_timeout: Option<Duration>,
+    pub stop_timeout: Option<Duration>,
+    pub mailbox_drain_timeout: Duration,
+    pub event_drain_timeout: Duration,
+    pub max_timers: usize,
+    pub supervision_strategy: SupervisionStrategy,
 }
 
 /// Actor runner.
@@ -418,16 +419,17 @@ impl<A: Actor + Handler<A>> RunnerCleanup<A> {
         // Spawning from a Drop guard must not panic if the runtime is already
         // shutting down. If cleanup cannot start, the actor remains registered
         // and its completion remains pending instead of reporting a false end.
-        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
             runtime.spawn(run_cleanup(resources))
-        })) {
-            Ok(handle) => Some(handle),
-            Err(_) => {
+        }))
+        .map_or_else(
+            |_| {
                 incomplete.store(true, Ordering::SeqCst);
                 error!(path = %path, "Could not spawn actor cleanup task");
                 None
-            }
-        }
+            },
+            Some,
+        )
     }
 
     async fn finish(mut self) {
@@ -1158,7 +1160,7 @@ where
     /// completed `pre_start`/`pre_restart`. Children, timers, spawned tasks
     /// and sinks are still cleaned so the next attempt does not hit `Exists`
     /// or keep an old fence alive.
-    async fn cleanup_failed_attempt(&mut self, ctx: &mut ActorContext<A>) {
+    async fn cleanup_failed_attempt(&self, ctx: &mut ActorContext<A>) {
         ctx.timer_scheduler.cancel_all();
         ctx.abort_and_wait_spawned_tasks().await;
         ctx.stop_children().await;
@@ -1491,7 +1493,6 @@ where
                         *retries = 0;
                         self.supervision_strategy =
                             self.config.supervision_strategy.clone();
-                        SupervisionOutcome::Restarted
                     }
                     Err(err) => {
                         error!(error = %err, "Actor failed to restart");
@@ -1502,9 +1503,9 @@ where
                             SupervisionStrategy::Retry(retry_strategy);
                         // Stay in Restarted: the next loop iteration applies
                         // the remaining budget or stops.
-                        SupervisionOutcome::Restarted
                     }
                 }
+                SupervisionOutcome::Restarted
             }
         }
     }
@@ -1527,12 +1528,11 @@ where
                     Err(_) => Err(Error::Timeout { duration: timeout }),
                 }
             }
-            None => match catch_panic(future).await {
-                Ok(result) => result,
-                Err(_) => Err(Error::FunctionalCritical {
+            None => catch_panic(future).await.unwrap_or_else(|_| {
+                Err(Error::FunctionalCritical {
                     description: "pre_restart panicked".to_owned(),
-                }),
-            },
+                })
+            }),
         };
         result?;
         self.ever_started = true;

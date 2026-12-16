@@ -55,6 +55,34 @@ const STORE_DURATION_BUCKETS: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
+/// Optional Prometheus metrics configuration for store constructors.
+#[cfg(feature = "prometheus")]
+pub struct StoreMetricsConfig {
+    /// Shared metrics collection, or `None` to disable metric recording.
+    pub metrics: Option<Arc<StoreMetrics>>,
+    /// Actor path used as the label for per-actor metrics.
+    pub actor_path: Arc<str>,
+}
+
+#[cfg(feature = "prometheus")]
+impl StoreMetricsConfig {
+    /// Creates a metrics configuration for `actor_path`.
+    pub fn new(
+        metrics: Option<Arc<StoreMetrics>>,
+        actor_path: impl Into<Arc<str>>,
+    ) -> Self {
+        Self {
+            metrics,
+            actor_path: actor_path.into(),
+        }
+    }
+
+    /// Creates a configuration with metric recording disabled.
+    pub fn disabled(actor_path: impl Into<Arc<str>>) -> Self {
+        Self::new(None, actor_path)
+    }
+}
+
 /// Prometheus metrics exported by the persistence layer.
 #[cfg(feature = "prometheus")]
 pub struct StoreMetrics {

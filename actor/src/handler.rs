@@ -16,20 +16,20 @@ use tracing::error;
 
 /// Identity of one timer delivery, checked again by the receiving runner.
 #[derive(Clone, Debug)]
-pub(crate) struct TimerDelivery {
-    pub(crate) instance: ActorInstanceId,
-    pub(crate) epoch: u64,
-    pub(crate) key: TimerKey,
-    pub(crate) active:
+pub struct TimerDelivery {
+    pub instance: ActorInstanceId,
+    pub epoch: u64,
+    pub key: TimerKey,
+    pub active:
         std::sync::Arc<std::sync::Mutex<std::collections::HashSet<TimerKey>>>,
-    pub(crate) running: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) current_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    pub(crate) key_cancels: std::sync::Arc<
+    pub running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub current_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub key_cancels: std::sync::Arc<
         std::sync::Mutex<
             std::collections::HashMap<TimerKey, CancellationToken>,
         >,
     >,
-    pub(crate) one_shot: bool,
+    pub one_shot: bool,
 }
 
 impl TimerDelivery {
@@ -138,7 +138,7 @@ impl<A: Actor + Handler<A>> Envelope<A> {
         }
     }
 
-    pub(crate) fn timer(
+    pub(crate) const fn timer(
         message: A::Message,
         sender: ActorPath,
         metadata: MessageMetadata,
@@ -420,9 +420,9 @@ where
         correlation_id: Option<u64>,
         timer: Option<(TimerDelivery, CancellationToken, CancellationToken)>,
     ) -> Result<(), Error> {
-        let metadata = || match correlation_id {
-            Some(id) => MessageMetadata::correlated(id),
-            None => MessageMetadata::root(),
+        let metadata = || {
+            correlation_id
+                .map_or_else(MessageMetadata::root, MessageMetadata::correlated)
         };
         let cancelled = || {
             timer.as_ref().is_some_and(|(_, epoch, key)| {
@@ -622,9 +622,9 @@ where
         // message. Use backpressure for asks under `DropNewest`; only `Fail`
         // returns `MailboxFull` immediately.
         let (response_sender, response_receiver) = oneshot::channel();
-        let metadata = || match correlation_id {
-            Some(id) => MessageMetadata::correlated(id),
-            None => MessageMetadata::root(),
+        let metadata = || {
+            correlation_id
+                .map_or_else(MessageMetadata::root, MessageMetadata::correlated)
         };
         match self.strategy {
             OverflowStrategy::Backpressure | OverflowStrategy::DropNewest => {

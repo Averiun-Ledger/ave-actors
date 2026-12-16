@@ -402,12 +402,12 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
         if active.remove(&key) {
             cancelled.insert(key);
         }
-        if let Some(token) = self
+        let token = self
             .key_cancels
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&key)
-        {
+            .remove(&key);
+        if let Some(token) = token {
             token.cancel();
         }
         // Compact lazily once cancelled nodes are a significant part of a
@@ -451,14 +451,9 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        {
-            let mut heap = self.lock_heap();
-            let mut cancelled = self.lock_cancelled();
-            let mut active = self.lock_active();
-            heap.clear();
-            cancelled.clear();
-            active.clear();
-        }
+        self.lock_heap().clear();
+        self.lock_cancelled().clear();
+        self.lock_active().clear();
         self.notify.notify_one();
     }
 
@@ -620,6 +615,9 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
                 to_fire.push(entry);
             }
         }
+        drop(active);
+        drop(cancelled);
+        drop(heap);
     }
 
     for entry in to_fire {

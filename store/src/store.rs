@@ -3,6 +3,8 @@
 //! This module provides a Copy-on-Write style persistence trait where actor
 //! state is managed as `Arc<State>`, eliminating deep clones on the hot path.
 
+#[cfg(feature = "prometheus")]
+use crate::metrics::StoreMetricsConfig;
 use crate::{
     database::{BatchOp, BatchWrite, Collection, DbManager, State},
     error::{Error, StoreOperation},
@@ -430,6 +432,7 @@ where
             })
             .await
             .map_err(|e| actor_store_error(StoreOperation::Persist, e))?;
+        drop(store);
 
         match response {
             StoreResponse::Persisted => {
@@ -469,6 +472,7 @@ where
             .ask(StoreCommand::Snapshot(state))
             .await
             .map_err(|e| actor_store_error(StoreOperation::Snapshot, e))?;
+        drop(store);
         Ok(())
     }
 
@@ -528,34 +532,26 @@ where
         );
 
         #[cfg(feature = "prometheus")]
-        let store = {
-            let metrics = ctx
-                .system()
+        let metrics = StoreMetricsConfig::new(
+            ctx.system()
                 .get_helper::<Arc<crate::metrics::StoreMetrics>>(
                     crate::metrics::STORE_METRICS_HELPER,
-                );
-            Store::<Self>::start_with_baseline(
-                name,
-                prefix,
-                manager,
-                key_box,
-                self.state(),
-                self.recovery_baseline(),
-                ctx.spawned_tasks(),
-                metrics,
-                Arc::from(ctx.path().to_string()),
-            )
-            .await
+                ),
+            Arc::from(ctx.path().to_string()),
+        );
+        let seed = StoreSeed {
+            key_box,
+            initial_state: self.state(),
+            recovery_baseline: self.recovery_baseline(),
         };
-        #[cfg(not(feature = "prometheus"))]
         let store = Store::<Self>::start_with_baseline(
             name,
             prefix,
             manager,
-            key_box,
-            self.state(),
-            self.recovery_baseline(),
+            seed,
             ctx.spawned_tasks(),
+            #[cfg(feature = "prometheus")]
+            metrics,
         )
         .await;
 
@@ -567,6 +563,7 @@ where
         })?;
         let store = ctx.create_child("store", store).await?;
         let response = store.ask(StoreCommand::Recover).await?;
+        drop(store);
 
         if let StoreResponse::State(Some(state)) = response {
             self.set_state(state);
@@ -830,6 +827,17 @@ fn fnv1a128_hex(data: &[u8]) -> String {
     format!("{first:016x}{second:016x}")
 }
 
+/// Initial state and recovery inputs shared by store constructors.
+struct StoreSeed<A>
+where
+    A: PersistentActor,
+    A::Event: BorshSerialize + BorshDeserialize,
+{
+    key_box: Option<EncryptedKey>,
+    initial_state: Arc<A::State>,
+    recovery_baseline: Option<Arc<A::State>>,
+}
+
 impl<A> StoreEngine<A>
 where
     A: PersistentActor,
@@ -842,17 +850,13 @@ where
     /// must use [`Store::new_with_baseline`], which requires an atomic batch
     /// writer and atomic compare-and-swap for fencing. That constructor also
     /// accepts an explicit baseline for a log with events but no snapshot.
-    #[allow(clippy::too_many_arguments)]
     pub fn new<C, S>(
         name: &str,
         prefix: &str,
         manager: impl DbManager<C, S>,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
-        #[cfg(feature = "prometheus")] metrics: Option<
-            Arc<crate::metrics::StoreMetrics>,
-        >,
-        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+        #[cfg(feature = "prometheus")] metrics: StoreMetricsConfig,
     ) -> Result<Self, Error>
     where
         C: Collection + 'static,
@@ -862,15 +866,15 @@ where
             name,
             prefix,
             manager,
-            key_box,
-            initial_state,
-            None,
+            StoreSeed {
+                key_box,
+                initial_state,
+                recovery_baseline: None,
+            },
             true,
             false,
             #[cfg(feature = "prometheus")]
             metrics,
-            #[cfg(feature = "prometheus")]
-            actor_path,
         )
     }
 
@@ -883,7 +887,6 @@ where
     /// rejected with [`Error::InvalidConfiguration`] before any write; a
     /// `State` without atomic compare-and-swap fails fence adoption at
     /// startup.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_baseline<C, S>(
         name: &str,
         prefix: &str,
@@ -891,10 +894,7 @@ where
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
         recovery_baseline: Option<Arc<A::State>>,
-        #[cfg(feature = "prometheus")] metrics: Option<
-            Arc<crate::metrics::StoreMetrics>,
-        >,
-        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+        #[cfg(feature = "prometheus")] metrics: StoreMetricsConfig,
     ) -> Result<Self, Error>
     where
         C: Collection + 'static,
@@ -904,37 +904,41 @@ where
             name,
             prefix,
             manager,
-            key_box,
-            initial_state,
-            recovery_baseline,
+            StoreSeed {
+                key_box,
+                initial_state,
+                recovery_baseline,
+            },
             true,
             true,
             #[cfg(feature = "prometheus")]
             metrics,
-            #[cfg(feature = "prometheus")]
-            actor_path,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new_inner<C, S>(
         name: &str,
         prefix: &str,
         manager: impl DbManager<C, S>,
-        key_box: Option<EncryptedKey>,
-        initial_state: Arc<A::State>,
-        recovery_baseline: Option<Arc<A::State>>,
+        seed: StoreSeed<A>,
         write_baseline: bool,
         require_atomic: bool,
-        #[cfg(feature = "prometheus")] metrics: Option<
-            Arc<crate::metrics::StoreMetrics>,
-        >,
-        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+        #[cfg(feature = "prometheus")] metrics: StoreMetricsConfig,
     ) -> Result<Self, Error>
     where
         C: Collection + 'static,
         S: State + 'static,
     {
+        let StoreSeed {
+            key_box,
+            initial_state,
+            recovery_baseline,
+        } = seed;
+        #[cfg(feature = "prometheus")]
+        let StoreMetricsConfig {
+            metrics,
+            actor_path,
+        } = metrics;
         validate_store_name(name)?;
         validate_store_prefix(prefix)?;
 
@@ -1138,34 +1142,20 @@ where
         C: Collection + 'static,
         S: State + 'static,
     {
-        #[cfg(feature = "prometheus")]
-        {
-            Self::new_inner(
-                name,
-                prefix,
-                manager,
+        Self::new_inner(
+            name,
+            prefix,
+            manager,
+            StoreSeed {
                 key_box,
                 initial_state,
-                None,
-                false,
-                false,
-                None,
-                Arc::from("/test"),
-            )
-        }
-        #[cfg(not(feature = "prometheus"))]
-        {
-            Self::new_inner(
-                name,
-                prefix,
-                manager,
-                key_box,
-                initial_state,
-                None,
-                false,
-                false,
-            )
-        }
+                recovery_baseline: None,
+            },
+            false,
+            false,
+            #[cfg(feature = "prometheus")]
+            StoreMetricsConfig::disabled("/test"),
+        )
     }
 
     #[cfg(test)]
@@ -1181,34 +1171,20 @@ where
         C: Collection + 'static,
         S: State + 'static,
     {
-        #[cfg(feature = "prometheus")]
-        {
-            Self::new_inner(
-                name,
-                prefix,
-                manager,
+        Self::new_inner(
+            name,
+            prefix,
+            manager,
+            StoreSeed {
                 key_box,
                 initial_state,
                 recovery_baseline,
-                true,
-                false,
-                None,
-                Arc::from("/test"),
-            )
-        }
-        #[cfg(not(feature = "prometheus"))]
-        {
-            Self::new_inner(
-                name,
-                prefix,
-                manager,
-                key_box,
-                initial_state,
-                recovery_baseline,
-                true,
-                false,
-            )
-        }
+            },
+            true,
+            false,
+            #[cfg(feature = "prometheus")]
+            StoreMetricsConfig::disabled("/test"),
+        )
     }
 
     /// Test-only constructor without an initial baseline: recovery must
@@ -1226,34 +1202,20 @@ where
         C: Collection + 'static,
         S: State + 'static,
     {
-        #[cfg(feature = "prometheus")]
-        {
-            Self::new_inner(
-                name,
-                prefix,
-                manager,
+        Self::new_inner(
+            name,
+            prefix,
+            manager,
+            StoreSeed {
                 key_box,
                 initial_state,
                 recovery_baseline,
-                false,
-                false,
-                None,
-                Arc::from("/test"),
-            )
-        }
-        #[cfg(not(feature = "prometheus"))]
-        {
-            Self::new_inner(
-                name,
-                prefix,
-                manager,
-                key_box,
-                initial_state,
-                recovery_baseline,
-                false,
-                false,
-            )
-        }
+            },
+            false,
+            false,
+            #[cfg(feature = "prometheus")]
+            StoreMetricsConfig::disabled("/test"),
+        )
     }
 
     const fn pending_events_since_snapshot(&self) -> u64 {
@@ -1371,7 +1333,7 @@ where
     /// Call before every mutating write. A missing fence or a generation
     /// mismatch fails with `operation`: a running store never re-adopts
     /// ownership silently.
-    fn check_fence(&mut self, operation: StoreOperation) -> Result<(), Error> {
+    fn check_fence(&self, operation: StoreOperation) -> Result<(), Error> {
         match self.fence.get() {
             Ok(bytes) => {
                 let current: u64 = borsh::from_slice(&bytes).map_err(|e| {
@@ -1488,13 +1450,12 @@ where
     }
 
     fn ensure_healthy(&self, operation: StoreOperation) -> Result<(), Error> {
-        match &self.poisoned {
-            Some(reason) => Err(Error::Poisoned {
+        self.poisoned.as_ref().map_or(Ok(()), |reason| {
+            Err(Error::Poisoned {
                 operation,
                 reason: reason.clone(),
-            }),
-            None => Ok(()),
-        }
+            })
+        })
     }
 
     /// Marks the store unusable and reports both the original and the
@@ -2498,27 +2459,30 @@ where
 
         let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
             .map_err(|e| store_error(StoreOperation::ValidateKeyLength, e))?;
-        let plaintext = match aad {
-            Some(aad) => cipher.decrypt(
-                &nonce,
-                Payload {
-                    msg: ciphertext_data,
-                    aad,
+        let plaintext = aad
+            .map_or_else(
+                || cipher.decrypt(&nonce, ciphertext_data),
+                |aad| {
+                    cipher.decrypt(
+                        &nonce,
+                        Payload {
+                            msg: ciphertext_data,
+                            aad,
+                        },
+                    )
                 },
-            ),
-            None => cipher.decrypt(&nonce, ciphertext_data),
-        }
-        .map_err(|e| {
-            warn!(
-                error = %e,
-                aad = aad.is_some(),
-                "Decryption failed, possible tampering or corruption"
-            );
-            store_error(
-                StoreOperation::DecryptData,
-                format!("Decryption failed (possible tampering): {}", e),
             )
-        })?;
+            .map_err(|e| {
+                warn!(
+                    error = %e,
+                    aad = aad.is_some(),
+                    "Decryption failed, possible tampering or corruption"
+                );
+                store_error(
+                    StoreOperation::DecryptData,
+                    format!("Decryption failed (possible tampering): {}", e),
+                )
+            })?;
 
         Ok(plaintext)
     }
@@ -2602,17 +2566,13 @@ where
     /// Actor commands are still offloaded. [`PersistentActor::start_store`]
     /// uses the asynchronous constructor below so backend initialization never
     /// stalls an async runtime worker.
-    #[allow(clippy::too_many_arguments)]
     pub fn new<C, S>(
         name: &str,
         prefix: &str,
         manager: impl DbManager<C, S>,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
-        #[cfg(feature = "prometheus")] metrics: Option<
-            Arc<crate::metrics::StoreMetrics>,
-        >,
-        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+        #[cfg(feature = "prometheus")] metrics: StoreMetricsConfig,
     ) -> Result<Self, Error>
     where
         C: Collection + 'static,
@@ -2626,14 +2586,11 @@ where
             initial_state,
             #[cfg(feature = "prometheus")]
             metrics,
-            #[cfg(feature = "prometheus")]
-            actor_path,
         )
         .map(Self::from_engine)
     }
 
     /// Synchronous concurrent-store constructor with an explicit baseline.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_baseline<C, S>(
         name: &str,
         prefix: &str,
@@ -2641,10 +2598,7 @@ where
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
         recovery_baseline: Option<Arc<A::State>>,
-        #[cfg(feature = "prometheus")] metrics: Option<
-            Arc<crate::metrics::StoreMetrics>,
-        >,
-        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+        #[cfg(feature = "prometheus")] metrics: StoreMetricsConfig,
     ) -> Result<Self, Error>
     where
         C: Collection + 'static,
@@ -2659,26 +2613,18 @@ where
             recovery_baseline,
             #[cfg(feature = "prometheus")]
             metrics,
-            #[cfg(feature = "prometheus")]
-            actor_path,
         )
         .map(Self::from_engine)
     }
 
     /// Initializes the complete engine on a blocking thread and awaits it.
-    #[allow(clippy::too_many_arguments)]
     async fn start_with_baseline<C, S>(
         name: &str,
         prefix: &str,
         manager: impl DbManager<C, S> + 'static,
-        key_box: Option<EncryptedKey>,
-        initial_state: Arc<A::State>,
-        recovery_baseline: Option<Arc<A::State>>,
+        seed: StoreSeed<A>,
         spawner: Arc<ave_actors_actor::SpawnedTasks>,
-        #[cfg(feature = "prometheus")] metrics: Option<
-            Arc<crate::metrics::StoreMetrics>,
-        >,
-        #[cfg(feature = "prometheus")] actor_path: Arc<str>,
+        #[cfg(feature = "prometheus")] metrics: StoreMetricsConfig,
     ) -> Result<Self, Error>
     where
         C: Collection + 'static,
@@ -2686,6 +2632,11 @@ where
     {
         let name = name.to_owned();
         let prefix = prefix.to_owned();
+        let StoreSeed {
+            key_box,
+            initial_state,
+            recovery_baseline,
+        } = seed;
         let worker = StoreWorker::start(spawner, move || {
             StoreEngine::new_with_baseline(
                 &name,
@@ -2696,8 +2647,6 @@ where
                 recovery_baseline,
                 #[cfg(feature = "prometheus")]
                 metrics,
-                #[cfg(feature = "prometheus")]
-                actor_path,
             )
         })
         .await?;
@@ -4037,7 +3986,6 @@ mod tests {
     #[test]
     fn test_concurrent_store_requires_batch_writer() {
         let initial = Arc::new(CounterState { value: 0 });
-        #[cfg(feature = "prometheus")]
         let result = Store::<CounterActor>::new_with_baseline(
             "store",
             "test",
@@ -4045,17 +3993,8 @@ mod tests {
             None,
             initial,
             None,
-            None,
-            Arc::from("/test"),
-        );
-        #[cfg(not(feature = "prometheus"))]
-        let result = Store::<CounterActor>::new_with_baseline(
-            "store",
-            "test",
-            MetadataFailManager::default(),
-            None,
-            initial,
-            None,
+            #[cfg(feature = "prometheus")]
+            StoreMetricsConfig::disabled("/test"),
         );
         assert!(matches!(
             result,
@@ -5092,8 +5031,10 @@ mod tests {
                 MemoryManager::default(),
                 None,
                 initial,
-                Some(metrics.clone()),
-                Arc::clone(&path),
+                StoreMetricsConfig::new(
+                    Some(metrics.clone()),
+                    Arc::clone(&path),
+                ),
             )
             .expect("store should be created");
 

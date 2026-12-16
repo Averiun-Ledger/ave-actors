@@ -68,6 +68,9 @@ pub use ave_actors_sqlite::{SqliteCollection, SqliteManager};
 pub use ave_actors_sqlite::rusqlite;
 
 #[cfg(feature = "prometheus")]
+pub use ave_actors_store::StoreMetricsConfig;
+
+#[cfg(feature = "prometheus")]
 pub mod prometheus {
     pub use prometheus_client::encoding::text::encode;
     pub use prometheus_client::registry::Registry;

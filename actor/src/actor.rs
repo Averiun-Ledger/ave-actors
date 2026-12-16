@@ -404,7 +404,7 @@ where
 
     /// Clears the message metadata before a message-less hook or after a
     /// handled message, so hooks never observe a stale correlation id.
-    pub(crate) fn clear_current_metadata(&mut self) {
+    pub(crate) const fn clear_current_metadata(&mut self) {
         self.current_metadata = None;
     }
 

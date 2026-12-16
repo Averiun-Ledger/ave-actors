@@ -40,8 +40,7 @@ macro_rules! store_with_baseline {
         {
             ::ave_actors_store::store::Store::<$type>::new_with_baseline(
                 $($arg),*,
-                ::std::option::Option::None,
-                ::std::sync::Arc::from("/test"),
+                ::ave_actors_store::StoreMetricsConfig::disabled("/test"),
             )
         }
         #[cfg(not(feature = "prometheus"))]

@@ -412,19 +412,21 @@ impl State for MemoryStore {
             operation: StoreOperation::LockData,
             reason: e.to_string(),
         })?;
-        match (lock.get(&self.prefix), old) {
+        let swapped = match (lock.get(&self.prefix), old) {
             (None, None) => {
                 lock.insert(self.prefix.clone(), new.to_vec());
-                Ok(true)
+                true
             }
             (Some(current), Some(expected))
                 if current.as_slice() == expected =>
             {
                 lock.insert(self.prefix.clone(), new.to_vec());
-                Ok(true)
+                true
             }
-            _ => Ok(false),
-        }
+            _ => false,
+        };
+        drop(lock);
+        Ok(swapped)
     }
 }
 

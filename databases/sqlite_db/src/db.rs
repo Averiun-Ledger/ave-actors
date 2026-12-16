@@ -154,7 +154,7 @@ impl std::ops::DerefMut for PooledConnection {
 impl PooledConnection {
     /// Marks the connection unsafe to reuse (for example after a failed
     /// ROLLBACK left it inside a transaction).
-    fn discard_on_drop(&mut self) {
+    const fn discard_on_drop(&mut self) {
         self.discard = true;
     }
 }
@@ -667,6 +667,7 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                 identifier,
                 &[("prefix", "TEXT", 1), ("value", "BLOB", 0)],
             )?;
+            drop(conn);
             if self.pool.closing.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(Error::CreateStore {
                     reason: "SQLite manager is shutting down; state creation \
@@ -734,6 +735,7 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                     ("value", "BLOB", 0),
                 ],
             )?;
+            drop(conn);
             if self.pool.closing.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(Error::CreateStore {
                     reason: "SQLite manager is shutting down; collection \

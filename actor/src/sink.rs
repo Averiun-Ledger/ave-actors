@@ -408,20 +408,22 @@ impl SinkLogLimiter {
                 &mut state.dispatcher[category.index()],
                 reason,
             ),
-            Some(subscriber) => match state.subscribers.get_mut(subscriber) {
-                Some(slots) => {
+            Some(subscriber) => state
+                .subscribers
+                .get_mut(subscriber)
+                .map(|slots| {
                     Self::record_slot(&mut slots[category.index()], reason)
-                }
-                None => {
+                })
+                .unwrap_or_else(|| {
                     let mut slots: [Option<LogAggregate>; LogCategory::COUNT] =
                         std::array::from_fn(|_| None);
                     let first =
                         Self::record_slot(&mut slots[category.index()], reason);
                     state.subscribers.insert(Arc::from(subscriber), slots);
                     first
-                }
-            },
+                }),
         };
+        drop(state);
         LogDecision { summaries, first }
     }
 
@@ -557,10 +559,6 @@ impl PumpContext {
             }
         }
     }
-
-    fn inc_delivery_failure(&self) {
-        self.counters.inc_delivery_failure();
-    }
 }
 
 struct SinkInner<E: Event> {
@@ -652,7 +650,7 @@ async fn deliver<E: Event>(
                             "Subscriber failed"
                         );
                     }
-                    ctx.inc_delivery_failure();
+                    ctx.counters.inc_delivery_failure();
                     false
                 }
                 Err(_) => {
@@ -669,7 +667,7 @@ async fn deliver<E: Event>(
                             "Subscriber panicked"
                         );
                     }
-                    ctx.inc_delivery_failure();
+                    ctx.counters.inc_delivery_failure();
                     false
                 }
             }
@@ -701,7 +699,7 @@ async fn deliver<E: Event>(
                                     "Subscriber exhausted retries"
                                 );
                             }
-                            ctx.inc_delivery_failure();
+                            ctx.counters.inc_delivery_failure();
                             return false;
                         }
                         if record_sink_log(
@@ -736,7 +734,7 @@ async fn deliver<E: Event>(
                                      retries"
                                 );
                             }
-                            ctx.inc_delivery_failure();
+                            ctx.counters.inc_delivery_failure();
                             return false;
                         }
                         if record_sink_log(
@@ -1390,14 +1388,14 @@ impl<E: Event> Sink<E> {
         let state = {
             let sender =
                 self.inner.sender.lock().unwrap_or_else(|e| e.into_inner());
-            match sender.as_ref() {
-                Some(sender) => match sender.try_send(event) {
+            sender.as_ref().map_or(
+                SendState::Unavailable,
+                |sender| match sender.try_send(event) {
                     Ok(()) => SendState::Sent,
                     Err(TrySendError::Full(_)) => SendState::Full,
                     Err(TrySendError::Closed(_)) => SendState::Closed,
                 },
-                None => SendState::Unavailable,
-            }
+            )
         };
         match state {
             SendState::Sent => {}

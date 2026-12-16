@@ -44,7 +44,8 @@ impl RetryCompletion {
     /// Waits until the cycle publishes a result or the actor disappears.
     pub async fn wait(mut self) -> RetryOutcome {
         loop {
-            if let Some(outcome) = self.receiver.borrow().clone() {
+            let current = self.receiver.borrow().clone();
+            if let Some(outcome) = current {
                 return outcome;
             }
             if self.receiver.changed().await.is_err() {

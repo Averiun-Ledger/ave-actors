@@ -13,4 +13,4 @@ pub use error::{Error, StoreOperation};
 pub use store::{InitializedActor, default_store_prefix};
 
 #[cfg(feature = "prometheus")]
-pub use metrics::StoreMetrics;
+pub use metrics::{StoreMetrics, StoreMetricsConfig};
