@@ -1076,7 +1076,19 @@ where
         // never replays events onto the live state, which would duplicate
         // non-idempotent effects after a restart. Logs with events but no
         // snapshot require an explicit baseline from the actor.
-        if write_baseline && existing_snapshot.is_none() {
+        //
+        // A purge leaves a coverage-0 baseline from the purging instance.
+        // With no events at all, that snapshot only carries the purging
+        // instance's transient initial state, so reopening the prefix must
+        // rebind the baseline to the new actor's initial state instead of
+        // resurrecting the purged instance's seed.
+        let empty_purged_prefix = existing_snapshot.is_some()
+            && last_event_counter == 0
+            && store.event_counter == 0
+            && store.state_counter == 0;
+        if write_baseline
+            && (existing_snapshot.is_none() || empty_purged_prefix)
+        {
             let baseline = if last_event_counter == 0 {
                 Some(Arc::clone(&store.initial_state))
             } else {
@@ -4167,6 +4179,53 @@ mod tests {
             .unwrap();
         let state = recovered.recover().unwrap().expect("recovered state");
         assert_eq!(state.value, 7);
+    }
+
+    #[test]
+    fn test_purged_store_reopened_with_new_initial_state_rebinds_baseline() {
+        let manager = MemoryManager::default();
+        let old_seed = Arc::new(CounterState { value: 11 });
+        let mut store = StoreEngine::<CounterActor>::test_new_with_baseline(
+            "store",
+            "rebind",
+            manager.clone(),
+            None,
+            old_seed,
+            None,
+        )
+        .unwrap();
+        store.persist(&CounterEvent(7)).unwrap();
+        store.purge().unwrap();
+        drop(store);
+
+        let new_seed = Arc::new(CounterState { value: 29 });
+        let mut reopened = StoreEngine::<CounterActor>::test_new_with_baseline(
+            "store",
+            "rebind",
+            manager.clone(),
+            None,
+            Arc::clone(&new_seed),
+            None,
+        )
+        .unwrap();
+        let state = reopened.recover().unwrap().expect("recovered state");
+        assert_eq!(
+            state.value, 29,
+            "an empty purged prefix must recover the new actor's seed"
+        );
+        reopened.persist(&CounterEvent(2)).unwrap();
+        drop(reopened);
+
+        let mut restarted =
+            StoreEngine::<CounterActor>::test_new_with_baseline(
+                "store", "rebind", manager, None, new_seed, None,
+            )
+            .unwrap();
+        let recovered = restarted.recover().unwrap().expect("recovered state");
+        assert_eq!(
+            recovered.value, 31,
+            "events persisted after the rebind replay onto the new baseline"
+        );
     }
 
     #[test]

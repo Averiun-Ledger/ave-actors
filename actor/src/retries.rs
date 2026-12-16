@@ -112,6 +112,10 @@ where
 /// enqueued; a target that does not answer within the bound ends the cycle
 /// instead of blocking the retry actor forever.
 ///
+/// After the final successful attempt, the configured schedule provides one
+/// last response window before completion. No additional message is sent
+/// during that window.
+///
 /// A handler error counts as a failed attempt and consumes the retry budget,
 /// except for transport-level errors (`ActorStopped`, `Send`, `MailboxFull`,
 /// `Timeout`), which end the cycle immediately because the target is gone or
@@ -335,12 +339,9 @@ where
             .await;
         match result {
             Ok(_) => {
-                if self.retries >= max_retries {
-                    self.finish_retry_cycle(ctx, RetryOutcome::Completed)
-                        .await?;
-                } else {
-                    self.schedule_continue(ctx).await?;
-                }
+                // Keep the response window after the final attempt too:
+                // delivery to a network target is not the protocol response.
+                self.schedule_continue(ctx).await?;
             }
             Err(
                 err @ (Error::ActorStopped
@@ -1196,9 +1197,202 @@ mod tests {
         }
     }
 
-    #[test(tokio::test)]
-    async fn test_completion_waits_for_final_processing_without_extra_backoff()
-    {
+    #[derive(Clone, Default)]
+    struct ProtocolProbe {
+        deliveries: Arc<AtomicUsize>,
+        exhaustions: Arc<AtomicUsize>,
+        completions_after_ack: Arc<AtomicUsize>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[derive(Debug, Clone)]
+    enum ProtocolMessage {
+        Start,
+        Ack,
+        RetryFinished,
+    }
+
+    impl Message for ProtocolMessage {}
+
+    /// Models a coordinator whose local send finishes before the remote ACK.
+    struct ProtocolParent {
+        probe: ProtocolProbe,
+        response_window: Duration,
+        acked: bool,
+    }
+
+    impl NotPersistentActor for ProtocolParent {}
+
+    #[async_trait]
+    impl Actor for ProtocolParent {
+        type Message = ProtocolMessage;
+        type Response = ();
+        type Event = ();
+        type SinkEvent = Self::Event;
+        type ChildError = Error;
+        type ChildFault = Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            info_span!("ProtocolParent", id = %id)
+        }
+
+        async fn pre_start(
+            &mut self,
+            ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            let target = BlockingTarget {
+                entered: Arc::clone(&self.probe.entered),
+                release: Arc::clone(&self.probe.release),
+                deliveries: Arc::clone(&self.probe.deliveries),
+            };
+            let retry = RetryActor::new_with_parent_message::<Self>(
+                target,
+                BlockMessage,
+                Strategy::Interval(IntervalStrategy::new(
+                    1,
+                    self.response_window,
+                )),
+                ProtocolMessage::RetryFinished,
+            );
+            ctx.create_child("retry", retry).await?;
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Handler<Self> for ProtocolParent {
+        async fn handle_message(
+            &mut self,
+            _path: ActorPath,
+            message: ProtocolMessage,
+            ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            match message {
+                ProtocolMessage::Start => {
+                    let retry = ctx
+                        .get_child::<RetryActor<BlockingTarget>>("retry")
+                        .await?;
+                    retry.tell(RetryMessage::Retry).await?;
+                }
+                ProtocolMessage::Ack => {
+                    self.acked = true;
+                    let retry = ctx
+                        .get_child::<RetryActor<BlockingTarget>>("retry")
+                        .await?;
+                    retry.tell(RetryMessage::End).await?;
+                }
+                ProtocolMessage::RetryFinished => {
+                    if self.acked {
+                        self.probe
+                            .completions_after_ack
+                            .fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        self.probe.exhaustions.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    async fn spawn_protocol_parent(
+        name: &str,
+        response_window: Duration,
+    ) -> (crate::SystemRef, ActorRef<ProtocolParent>, ProtocolProbe) {
+        let (system, mut runner) = ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        tokio::spawn(async move {
+            runner.run().await;
+        });
+
+        let probe = ProtocolProbe::default();
+        let parent = ProtocolParent {
+            probe: probe.clone(),
+            response_window,
+            acked: false,
+        };
+        let parent_ref = system.create_root_actor(name, parent).await.unwrap();
+        (system, parent_ref, probe)
+    }
+
+    async fn wait_for_counter(counter: &AtomicUsize, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while counter.load(Ordering::SeqCst) < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("counter must reach its expected value");
+    }
+
+    #[test(tokio::test(start_paused = true))]
+    async fn test_final_window_accepts_independent_ack_before_exhaustion() {
+        let (system, parent, probe) =
+            spawn_protocol_parent("protocol_ack", Duration::from_secs(3600))
+                .await;
+        parent.tell(ProtocolMessage::Start).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), probe.entered.notified())
+            .await
+            .expect("target must receive the attempt");
+
+        probe.release.notify_one();
+        wait_for_counter(&probe.deliveries, 1).await;
+        // Let the local delivery finish. A premature completion would notify
+        // exhaustion here, before the independent protocol ACK is sent.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(probe.exhaustions.load(Ordering::SeqCst), 0);
+
+        parent.tell(ProtocolMessage::Ack).await.unwrap();
+        wait_for_counter(&probe.completions_after_ack, 1).await;
+        assert_eq!(probe.deliveries.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.exhaustions.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.completions_after_ack.load(Ordering::SeqCst), 1);
+
+        system.stop_system();
+    }
+
+    #[test(tokio::test(start_paused = true))]
+    async fn test_final_window_expires_once_without_ack() {
+        let (system, parent, probe) = spawn_protocol_parent(
+            "protocol_timeout",
+            Duration::from_millis(20),
+        )
+        .await;
+        parent.tell(ProtocolMessage::Start).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), probe.entered.notified())
+            .await
+            .expect("target must receive the attempt");
+
+        probe.release.notify_one();
+        wait_for_counter(&probe.deliveries, 1).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(
+            probe.exhaustions.load(Ordering::SeqCst),
+            0,
+            "the cycle must not exhaust before the response window expires"
+        );
+
+        tokio::time::advance(Duration::from_millis(20)).await;
+        wait_for_counter(&probe.exhaustions, 1).await;
+        assert_eq!(probe.deliveries.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.completions_after_ack.load(Ordering::SeqCst), 0);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(probe.deliveries.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.exhaustions.load(Ordering::SeqCst), 1);
+
+        system.stop_system();
+    }
+
+    #[test(tokio::test(start_paused = true))]
+    async fn test_completion_waits_for_final_attempt_and_backoff() {
         let (system, mut runner) = ActorSystem::create(
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1217,11 +1411,11 @@ mod tests {
                 deliveries: Arc::clone(&deliveries),
             },
             BlockMessage,
-            // A one-hour interval with max_retries = 1: completion must not
-            // wait for another backoff after the final attempt.
+            // The final response window is part of the cycle: completing it
+            // immediately would drop a response sent to a network peer.
             Strategy::Interval(IntervalStrategy::new(
                 1,
-                Duration::from_secs(3600),
+                Duration::from_millis(20),
             )),
         );
         let retry_ref: ActorRef<RetryActor<BlockingTarget>> = system
@@ -1233,21 +1427,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), entered.notified())
             .await
             .expect("target must receive the attempt");
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !retry_ref.is_closed(),
-            "completion must wait until the target processed the message"
-        );
-        assert_eq!(deliveries.load(Ordering::SeqCst), 0);
+        assert!(!retry_ref.is_closed());
 
         release.notify_one();
+        assert!(
+            !retry_ref.is_closed(),
+            "completion must include the final response window"
+        );
+        tokio::time::advance(Duration::from_millis(20)).await;
         tokio::time::timeout(Duration::from_secs(2), retry_ref.closed())
             .await
-            .expect(
-                "completion must not wait for a backoff after the last \
-                 attempt",
-            );
+            .expect("completion must follow the final response window");
         assert_eq!(deliveries.load(Ordering::SeqCst), 1);
 
         system.stop_system();
