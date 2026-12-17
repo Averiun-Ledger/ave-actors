@@ -185,6 +185,39 @@ fn sqlite_store_error(operation: StoreOperation, error: SqliteError) -> Error {
     }
 }
 
+/// Builds a read error while preserving the SQLite extended result code.
+fn sqlite_get_error(key: String, error: SqliteError) -> Error {
+    match error {
+        SqliteError::QueryReturnedNoRows => Error::EntryNotFound { key },
+        other => {
+            let code = other.sqlite_extended_error_code();
+            Error::Get {
+                key,
+                reason: format!("{}", other),
+                code,
+            }
+        }
+    }
+}
+
+/// Re-labels a store error without dropping its structured backend code.
+fn with_sqlite_operation(operation: StoreOperation, error: Error) -> Error {
+    match error {
+        Error::Store {
+            reason,
+            source,
+            code,
+            ..
+        } => Error::Store {
+            source,
+            operation,
+            reason,
+            code,
+        },
+        other => other,
+    }
+}
+
 /// SQLite database manager for persistent actor storage.
 /// Manages SQLite database connections and provides factory methods
 /// for creating collections (event storage) and state storage (snapshots).
@@ -942,12 +975,7 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
         }
         let mut conn = self.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for purge");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| {
             error!(error = %e, "Failed to begin purge transaction");
@@ -1311,12 +1339,7 @@ impl BatchWrite for SqliteBatchWriter {
 
         let mut conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for batch");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| {
@@ -1583,13 +1606,7 @@ impl SqliteCollection {
     }
 
     fn map_get_error(&self, error: SqliteError, key: String) -> Error {
-        match error {
-            SqliteError::QueryReturnedNoRows => Error::EntryNotFound { key },
-            other => Error::Get {
-                key,
-                reason: format!("{}", other),
-            },
-        }
+        sqlite_get_error(key, error)
     }
 }
 
@@ -1636,12 +1653,7 @@ impl SqliteChunkedIterator {
     fn fetch_chunk(&mut self) -> Result<(), Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(table = %self.table, error = %e, "Failed to check out connection for chunk fetch");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::LockConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::LockConnection, e)
         })?;
 
         let rows: Vec<(String, Vec<u8>)> = match &self.last_key {
@@ -1659,10 +1671,7 @@ impl SqliteChunkedIterator {
                 })
                 .map_err(|e| {
                     error!(table = %self.table, error = %e, "Failed to fetch first chunk from DB");
-                    Error::Get {
-                        key: self.prefix.clone(),
-                        reason: format!("{}", e),
-                    }
+                    sqlite_get_error(self.prefix.clone(), e)
                 })?
             }
             Some(last) => {
@@ -1680,10 +1689,7 @@ impl SqliteChunkedIterator {
                 })
                 .map_err(|e| {
                     error!(table = %self.table, error = %e, "Failed to fetch next chunk from DB");
-                    Error::Get {
-                        key: self.prefix.clone(),
-                        reason: format!("{}", e),
-                    }
+                    sqlite_get_error(self.prefix.clone(), e)
                 })?
             }
         };
@@ -1755,12 +1761,7 @@ impl SqliteRangeChunkedIterator {
     fn fetch_chunk(&mut self) -> Result<(), Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(table = %self.table, error = %e, "Failed to check out connection for range chunk fetch");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::LockConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::LockConnection, e)
         })?;
 
         let rows: Vec<(String, Vec<u8>)> = match &self.last_key {
@@ -1779,10 +1780,7 @@ impl SqliteRangeChunkedIterator {
                 })
                 .map_err(|e| {
                     error!(table = %self.table, error = %e, "Failed to fetch first range chunk from DB");
-                    Error::Get {
-                        key: self.prefix.clone(),
-                        reason: format!("{}", e),
-                    }
+                    sqlite_get_error(self.prefix.clone(), e)
                 })?
             }
             Some(last) => {
@@ -1801,10 +1799,7 @@ impl SqliteRangeChunkedIterator {
                 })
                 .map_err(|e| {
                     error!(table = %self.table, error = %e, "Failed to fetch next range chunk from DB");
-                    Error::Get {
-                        key: self.prefix.clone(),
-                        reason: format!("{}", e),
-                    }
+                    sqlite_get_error(self.prefix.clone(), e)
                 })?
             }
         };
@@ -1840,12 +1835,7 @@ impl State for SqliteCollection {
         let key = self.state_key();
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for state get");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         let row: Vec<u8> = conn
@@ -1860,12 +1850,7 @@ impl State for SqliteCollection {
     fn put(&mut self, data: &[u8]) -> Result<(), Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for state put");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         conn.prepare_cached(&self.statements.state_put)
@@ -1884,12 +1869,7 @@ sqlite_store_error(StoreOperation::Insert, e)
     fn del(&mut self) -> Result<(), Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for state delete");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         let mut stmt = conn
@@ -1914,12 +1894,7 @@ sqlite_store_error(StoreOperation::Delete, e)
     fn purge(&mut self) -> Result<(), Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for state purge");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         let mut stmt = conn
@@ -1947,12 +1922,7 @@ sqlite_store_error(StoreOperation::Purge, e)
     ) -> Result<bool, Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for state CAS");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
         let sql = if old.is_some() {
             &self.statements.state_cas_update
@@ -1982,12 +1952,7 @@ impl Collection for SqliteCollection {
         let collection_key = self.collection_key(key);
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection get");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         let row: Vec<u8> = conn
@@ -2002,12 +1967,7 @@ impl Collection for SqliteCollection {
     fn put(&mut self, key: &str, data: &[u8]) -> Result<(), Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection put");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         conn.prepare_cached(&self.statements.collection_put)
@@ -2026,12 +1986,7 @@ sqlite_store_error(StoreOperation::Insert, e)
     fn del(&mut self, key: &str) -> Result<(), Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection delete");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         let affected_rows = conn
@@ -2057,12 +2012,7 @@ sqlite_store_error(StoreOperation::Delete, e)
     fn purge(&mut self) -> Result<(), Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection purge");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         let mut stmt = conn
@@ -2085,12 +2035,7 @@ sqlite_store_error(StoreOperation::Purge, e)
         // 1000-row chunk to return one entry, on the hot recovery path.
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection last");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         let mut stmt = conn
@@ -2150,12 +2095,7 @@ sqlite_store_error(StoreOperation::GetLatestEvents, e)
         let limit = quantity.unsigned_abs().min(i64::MAX as usize) as i64;
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection range");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         if let Some(key) = from {
@@ -2211,12 +2151,7 @@ sqlite_store_error(StoreOperation::GetEventsRange, e)
     fn del_range(&mut self, start: &str, end: &str) -> Result<(), Error> {
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection del_range");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            with_sqlite_operation(StoreOperation::OpenConnection, e)
         })?;
 
         let mut stmt = conn
@@ -2261,12 +2196,7 @@ fn open_with_tuning<P: AsRef<Path>>(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
     let conn = Connection::open_with_flags(path, flags).map_err(|e| {
         error!(path = %path.display(), error = %e, "Failed to open SQLite database");
-        Error::Store {
-                source: None,
-                code: None,
-            operation: StoreOperation::OpenConnection,
-            reason: format!("{}", e),
-        }
+        sqlite_store_error(StoreOperation::OpenConnection, e)
     })?;
 
     // Set the busy handler BEFORE any statement: the very first PRAGMA
@@ -2276,12 +2206,7 @@ fn open_with_tuning<P: AsRef<Path>>(
     conn.busy_timeout(remaining.min(Duration::from_millis(5000)))
         .map_err(|e| {
             error!(error = %e, "Failed to set SQLite busy timeout");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::OpenConnection,
-                reason: format!("{}", e),
-            }
+            sqlite_store_error(StoreOperation::OpenConnection, e)
         })?;
 
     // Setup is idempotent (PRAGMAs included), so transient lock contention
@@ -2301,12 +2226,7 @@ fn open_with_tuning<P: AsRef<Path>>(
         conn.busy_timeout(remaining.min(Duration::from_millis(5000)))
             .map_err(|e| {
                 error!(error = %e, "Failed to set SQLite busy timeout");
-                Error::Store {
-                    source: None,
-                    code: None,
-                    operation: StoreOperation::OpenConnection,
-                    reason: format!("{}", e),
-                }
+                sqlite_store_error(StoreOperation::OpenConnection, e)
             })?;
         match apply_pragmas(&conn, durability, tuning, full_setup, deadline) {
             Ok(()) => {
@@ -2592,7 +2512,11 @@ mod tests {
         });
 
         let result = pool.checkout();
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(Error::Store { code: Some(code), .. })
+                if code == rusqlite::ffi::SQLITE_CANTOPEN
+        ));
     }
 
     #[test]
@@ -3519,6 +3443,69 @@ mod sqlite_code_tests {
             SqliteError::QueryReturnedNoRows,
         ) {
             Error::Store { code, .. } => assert_eq!(code, None),
+            other => panic!("expected Store error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_sqlite_get_error_preserves_extended_code() {
+        let busy = SqliteError::SqliteFailure(
+            FfiError {
+                code: ErrorCode::DatabaseBusy,
+                extended_code: rusqlite::ffi::SQLITE_BUSY,
+            },
+            None,
+        );
+        match sqlite_get_error("key".to_owned(), busy) {
+            Error::Get { key, code, .. } => {
+                assert_eq!(key, "key");
+                assert_eq!(code, Some(rusqlite::ffi::SQLITE_BUSY));
+            }
+            other => panic!("expected Get error, got {other:?}"),
+        }
+
+        let corrupt = SqliteError::SqliteFailure(
+            FfiError {
+                code: ErrorCode::DatabaseCorrupt,
+                extended_code: rusqlite::ffi::SQLITE_CORRUPT,
+            },
+            None,
+        );
+        match sqlite_get_error("key".to_owned(), corrupt) {
+            Error::Get { code, .. } => {
+                assert_eq!(code, Some(rusqlite::ffi::SQLITE_CORRUPT));
+            }
+            other => panic!("expected Get error, got {other:?}"),
+        }
+
+        assert!(matches!(
+            sqlite_get_error(
+                "missing".to_owned(),
+                SqliteError::QueryReturnedNoRows
+            ),
+            Error::EntryNotFound { key } if key == "missing"
+        ));
+    }
+
+    #[test]
+    fn test_with_sqlite_operation_preserves_extended_code() {
+        let busy = sqlite_store_error(
+            StoreOperation::OpenConnection,
+            SqliteError::SqliteFailure(
+                FfiError {
+                    code: ErrorCode::DatabaseBusy,
+                    extended_code: rusqlite::ffi::SQLITE_BUSY,
+                },
+                None,
+            ),
+        );
+        match with_sqlite_operation(StoreOperation::LockConnection, busy) {
+            Error::Store {
+                operation, code, ..
+            } => {
+                assert_eq!(operation, StoreOperation::LockConnection);
+                assert_eq!(code, Some(rusqlite::ffi::SQLITE_BUSY));
+            }
             other => panic!("expected Store error, got {other:?}"),
         }
     }

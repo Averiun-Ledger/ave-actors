@@ -445,6 +445,40 @@ async fn test_system_helpers() {
     assert_eq!(removed.expect("stored helper").value, 123);
     assert!(system.get_helper::<TestHelper>("test").is_none());
     assert!(system.remove_helper::<TestHelper>("test").is_none());
+
+    // A mismatched type returns None without removing the stored helper.
+    system.add_helper("typed", 42u32);
+    assert!(system.remove_helper::<String>("typed").is_none());
+    assert_eq!(system.get_helper::<u32>("typed"), Some(42));
+    assert_eq!(system.remove_helper::<u32>("typed"), Some(42));
+    assert!(system.get_helper::<u32>("typed").is_none());
+
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn test_remove_helper_is_atomic_under_contention() {
+    let harness = TestSystem::start();
+    let system = harness.system().clone();
+    system.add_helper("racy", 7u32);
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let system = system.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            system.remove_helper::<u32>("racy")
+        }));
+    }
+    let mut removed = 0;
+    for task in tasks {
+        if task.await.expect("remove task") == Some(7) {
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 1, "exactly one caller may take the helper");
+    assert!(system.get_helper::<u32>("racy").is_none());
     harness.shutdown().await;
 }
 

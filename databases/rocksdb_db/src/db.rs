@@ -874,6 +874,7 @@ impl State for RocksDbStore {
                     Error::Get {
                         key: self.prefix.clone(),
                         reason: format!("{:?}", e),
+                        code: None,
                     }
                 })?;
             result.map_or_else(
@@ -934,6 +935,7 @@ impl State for RocksDbStore {
                     Error::Get {
                         key: key.clone(),
                         reason: format!("{:?}", e),
+                        code: None,
                     }
                 })?
                 .is_some();
@@ -1014,6 +1016,7 @@ impl State for RocksDbStore {
                     Error::Get {
                         key: self.prefix.clone(),
                         reason: format!("{e:?}"),
+                        code: None,
                     }
                 })?;
             let matches = match (current.as_deref(), old) {
@@ -1072,6 +1075,7 @@ impl Collection for RocksDbStore {
                 return Err(Error::Get {
                     key: String::from_utf8_lossy(&prefix_dot).into_owned(),
                     reason: format!("{}", e),
+                    code: None,
                 });
             }
             Some(Ok((key, value))) => decode_entry(&prefix_dot, &key, &value),
@@ -1093,7 +1097,11 @@ impl Collection for RocksDbStore {
                 .get_cf(&handle, &full_key)
                 .map_err(|e| {
                     error!(cf = %self.name, key = %full_key, error = %e, "Failed to get collection entry");
-                    Error::Get { key: full_key.clone(), reason: format!("{:?}", e) }
+                    Error::Get {
+                        key: full_key.clone(),
+                        reason: format!("{:?}", e),
+                        code: None,
+                    }
                 })?;
             result
                 .map_or_else(|| Err(Error::EntryNotFound { key: full_key }), Ok)
@@ -1148,6 +1156,7 @@ impl Collection for RocksDbStore {
                     Error::Get {
                         key: key.clone(),
                         reason: format!("{:?}", e),
+                        code: None,
                     }
                 })?
                 .is_some();
@@ -1305,6 +1314,7 @@ impl Collection for RocksDbStore {
                 .map_err(|e| Error::Get {
                     key: physical.clone(),
                     reason: format!("{e:?}"),
+                    code: None,
                 })?
                 .is_none()
             {
@@ -1351,6 +1361,7 @@ impl Collection for RocksDbStore {
                 Error::Get {
                     key: self.prefix.clone(),
                     reason: format!("{:?}", e),
+                    code: None,
                 }
             })?;
             let Some(decoded) = decode_entry(&prefix_dot, &key, &value) else {
@@ -1431,6 +1442,7 @@ fn decode_entry(
             return Some(Err(Error::Get {
                 key: String::from_utf8_lossy(key).into_owned(),
                 reason: format!("{}", error),
+                code: None,
             }));
         }
     };
@@ -1487,6 +1499,7 @@ impl Iterator for RocksDbIterator<'_> {
                 Some(Err(Error::Get {
                     key: String::from_utf8_lossy(&self.prefix_dot).into_owned(),
                     reason: format!("{}", e),
+                    code: None,
                 }))
             }
         }
@@ -1574,6 +1587,7 @@ impl Iterator for RocksDbRangeIterator<'_> {
                 Some(Err(Error::Get {
                     key: String::from_utf8_lossy(&self.prefix_dot).into_owned(),
                     reason: format!("{}", e),
+                    code: None,
                 }))
             }
         }

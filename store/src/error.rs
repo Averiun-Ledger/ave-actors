@@ -116,8 +116,15 @@ pub enum Error {
     ///
     /// Indicates an I/O or backend error while reading; the key may exist but
     /// is not readable. Use [`EntryNotFound`](Error::EntryNotFound) when a key is simply absent.
+    /// `code` carries an optional backend-specific numeric code (for example
+    /// the SQLite extended result code) so read failures remain distinguishable
+    /// without parsing `reason`.
     #[error("failed to get data for key '{key}': {reason}")]
-    Get { key: String, reason: String },
+    Get {
+        key: String,
+        reason: String,
+        code: Option<i32>,
+    },
 
     /// The requested `key` does not exist in the store.
     #[error("entry not found: {key}")]

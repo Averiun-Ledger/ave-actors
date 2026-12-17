@@ -1756,3 +1756,56 @@ async fn persistent_actor_restart_uses_new_store_incarnation() {
     assert_eq!(last.0, "00000000000000000001");
     harness.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// SQLite read failures keep their structured result code through the store
+// ---------------------------------------------------------------------------
+
+#[test(tokio::test)]
+async fn sqlite_read_error_preserves_extended_code_through_store_actor() {
+    let dir = tempfile::tempdir().expect("sqlite tempdir");
+    let manager = SqliteManager::new(dir.path(), Durability::Relaxed, None)
+        .expect("sqlite manager");
+    let harness = TestSystem::start();
+    let store = Store::<RegressionActor>::new(
+        "store",
+        "sqlite_error_codes",
+        manager,
+        None,
+        Arc::new(RegressionState { value: 0 }),
+        #[cfg(feature = "prometheus")]
+        ave_actors_store::StoreMetricsConfig::disabled("/test"),
+    )
+    .expect("store");
+    let store = root_store(harness.system(), "sqlite-error-store", store).await;
+
+    // Remove the snapshot table underneath the live store so Recover hits a
+    // real SQLite read failure with an extended result code.
+    let conn = ave_actors_sqlite::rusqlite::Connection::open(
+        dir.path().join("database.db"),
+    )
+    .expect("raw sqlite connection");
+    conn.execute_batch("DROP TABLE store_states")
+        .expect("drop snapshot table");
+    drop(conn);
+
+    let error = store
+        .ask(StoreCommand::Recover)
+        .await
+        .expect_err("recover must fail when the snapshot table is missing");
+    match error {
+        ActorError::StoreOperation {
+            operation, code, ..
+        } => {
+            assert_eq!(operation, "recover");
+            assert_eq!(
+                code,
+                Some(ave_actors_sqlite::rusqlite::ffi::SQLITE_ERROR),
+                "SQLite extended code must survive the actor mapping"
+            );
+        }
+        other => panic!("expected StoreOperation error, got {other:?}"),
+    }
+    store.abort().await;
+    harness.shutdown().await;
+}

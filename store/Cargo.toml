@@ -28,7 +28,7 @@ prometheus = ["dep:prometheus-client", "ave-actors-actor/prometheus"]
 
 [dev-dependencies]
 ave-actors-rocksdb = { path = "../databases/rocksdb_db", features = ["rocksdb"] }
-ave-actors-sqlite = { path = "../databases/sqlite_db", features = ["sqlite"] }
+ave-actors-sqlite = { path = "../databases/sqlite_db", features = ["sqlite", "export-sqlite"] }
 criterion = { workspace = true }
 tempfile = { workspace = true }
 test-log = { workspace = true }

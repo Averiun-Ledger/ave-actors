@@ -602,11 +602,7 @@ where
     pub async fn stop(&self, sender: Option<oneshot::Sender<()>>) {
         self.stop.request_stop();
         if let Some(sender) = sender {
-            let stop = self.stop.clone();
-            tokio::spawn(async move {
-                stop.closed().await;
-                let _ = sender.send(());
-            });
+            self.stop.register_stop_waiter(sender);
         }
     }
 
@@ -788,12 +784,17 @@ where
 
     /// Looks up a running child actor by its id and returns a typed handle.
     ///
-    /// Returns an error if no child with `id` exists or if the child's message
-    /// type does not match the requested actor type `C`.
+    /// `name` must be a single valid path segment (the same rule used by
+    /// [`create_child`](Self::create_child)); empty names, separators, and
+    /// surrounding whitespace are rejected with
+    /// [`Error::InvalidConfiguration`]. Returns [`Error::NotFound`] if no
+    /// child with that name exists or if the child's message type does not
+    /// match the requested actor type `C`.
     pub async fn get_child<C>(&self, name: &str) -> Result<ActorRef<C>, Error>
     where
         C: Actor + Handler<C>,
     {
+        ActorPath::validate_segment(name)?;
         let path = self.path.clone() / name;
         self.system.get_actor(&path).await
     }
@@ -809,6 +810,7 @@ where
     where
         C: Actor + Handler<C>,
     {
+        ActorPath::validate_segment(name)?;
         let valid = self
             .child_cache
             .get(name)
@@ -1756,7 +1758,7 @@ mod test {
 
     #[test(tokio::test)]
     async fn test_actor() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),

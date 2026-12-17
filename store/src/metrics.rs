@@ -125,6 +125,9 @@ impl StoreMetrics {
     }
 
     /// Records that a store operation failed.
+    ///
+    /// This public helper derives the scope and resolves the metric family
+    /// on every call; the runtime store uses an internal pre-resolved cache.
     pub fn inc_errors(&self, path: &Arc<str>, operation: &'static str) {
         self.store_errors_total
             .get_or_create(&StoreErrorLabels {
@@ -135,6 +138,9 @@ impl StoreMetrics {
     }
 
     /// Observes the duration of a store operation in seconds.
+    ///
+    /// This public helper derives the scope and resolves the metric family
+    /// on every call; the runtime store uses an internal pre-resolved cache.
     pub fn observe_operation_duration(
         &self,
         path: &Arc<str>,
@@ -167,17 +173,53 @@ impl StoreMetrics {
     }
 }
 
+/// Fixed set of store operations recorded by the runtime cache.
+#[cfg(feature = "prometheus")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreMetricOperation {
+    Persist,
+    Snapshot,
+    Recover,
+    GetEventsRange,
+    LastEvent,
+    GetLatestEvents,
+    Purge,
+}
+
+#[cfg(feature = "prometheus")]
+impl StoreMetricOperation {
+    const COUNT: usize = 7;
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Persist => "persist",
+            Self::Snapshot => "snapshot",
+            Self::Recover => "recover",
+            Self::GetEventsRange => "get_events_range",
+            Self::LastEvent => "last_event",
+            Self::GetLatestEvents => "get_latest_events",
+            Self::Purge => "purge",
+        }
+    }
+}
+
 /// Pre-created metric handles for one store.
 ///
 /// Like the actor runtime cache: per-operation `get_or_create` costs a
-/// hash + lock on every persist, so handles are resolved once here.
+/// hash + lock on every persist, so handles are resolved once into
+/// fixed-size arrays indexed by a small enum. Hits perform a single array
+/// index without cloning the scope or hashing an operation string.
 /// Owned by the [`Store`](crate::store::Store), which persists
 /// sequentially.
 #[cfg(feature = "prometheus")]
 pub(crate) struct StoreMetricsCache {
     scope: Arc<str>,
-    errors: std::collections::HashMap<&'static str, Counter>,
-    durations: std::collections::HashMap<&'static str, Histogram>,
+    errors: [Option<Counter>; StoreMetricOperation::COUNT],
+    durations: [Option<Histogram>; StoreMetricOperation::COUNT],
     pending: Option<Gauge>,
 }
 
@@ -190,8 +232,8 @@ impl StoreMetricsCache {
     ) -> Self {
         Self {
             scope: scope_of(actor_path),
-            errors: std::collections::HashMap::new(),
-            durations: std::collections::HashMap::new(),
+            errors: std::array::from_fn(|_| None),
+            durations: std::array::from_fn(|_| None),
             pending: detailed.then(|| {
                 metrics
                     .store_pending_events
@@ -206,35 +248,37 @@ impl StoreMetricsCache {
     pub(crate) fn record(
         &mut self,
         metrics: &StoreMetrics,
-        operation: &'static str,
+        operation: StoreMetricOperation,
         seconds: f64,
         failed: bool,
     ) {
-        let scope = Arc::clone(&self.scope);
-        let error_handle = self.errors.entry(operation).or_insert_with(|| {
-            metrics
+        let index = operation.index();
+        if self.errors[index].is_none() {
+            let counter = metrics
                 .store_errors_total
                 .get_or_create(&StoreErrorLabels {
-                    scope: Arc::clone(&scope),
-                    operation,
+                    scope: Arc::clone(&self.scope),
+                    operation: operation.label(),
                 })
-                .clone()
-        });
-        if failed {
-            error_handle.inc();
+                .clone();
+            self.errors[index] = Some(counter);
         }
-        self.durations
-            .entry(operation)
-            .or_insert_with(|| {
-                metrics
-                    .store_operation_duration_seconds
-                    .get_or_create(&StoreDurationLabels {
-                        scope: Arc::clone(&scope),
-                        operation,
-                    })
-                    .clone()
-            })
-            .observe(seconds);
+        if failed && let Some(counter) = &self.errors[index] {
+            counter.inc();
+        }
+        if self.durations[index].is_none() {
+            let histogram = metrics
+                .store_operation_duration_seconds
+                .get_or_create(&StoreDurationLabels {
+                    scope: Arc::clone(&self.scope),
+                    operation: operation.label(),
+                })
+                .clone();
+            self.durations[index] = Some(histogram);
+        }
+        if let Some(histogram) = &self.durations[index] {
+            histogram.observe(seconds);
+        }
     }
 
     pub(crate) fn set_pending(&self, count: i64) {

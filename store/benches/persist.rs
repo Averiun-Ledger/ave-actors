@@ -618,6 +618,78 @@ fn bench_persist_encrypted(c: &mut Criterion) {
     system.stop_system();
 }
 
+fn bench_store_metrics_cache(c: &mut Criterion) {
+    #[cfg(feature = "prometheus")]
+    {
+        use ave_actors_store::StoreMetricsConfig;
+        use ave_actors_store::metrics::StoreMetrics;
+        for (label, enabled) in [("disabled", false), ("enabled", true)] {
+            let (system, _runner, rt) = system();
+            let metrics = enabled.then(|| Arc::new(StoreMetrics::new()));
+            let config =
+                StoreMetricsConfig::new(metrics, "/user/metrics-bench");
+            let store = Store::<BenchActor>::new(
+                "bench",
+                "metrics",
+                MemoryManager::default(),
+                None,
+                Arc::new(BenchState::default()),
+                config,
+            )
+            .expect("store");
+            let store_ref = rt
+                .block_on(system.create_root_actor("store", store))
+                .expect("root");
+            let mut group =
+                c.benchmark_group(format!("persist_memory_metrics_{label}"));
+            group.sample_size(20);
+            group.bench_function("persist_20", |b| {
+                b.to_async(&rt).iter(|| async {
+                    for _ in 0..20 {
+                        store_ref
+                            .ask(StoreCommand::Persist {
+                                event: Arc::new(BenchPersistEvent { delta: 1 }),
+                                state: Arc::new(BenchState::default()),
+                                snapshot_every: None,
+                            })
+                            .await
+                            .expect("persist");
+                    }
+                });
+            });
+            group.finish();
+
+            rt.block_on(async {
+                for _ in 0..200 {
+                    store_ref
+                        .ask(StoreCommand::Persist {
+                            event: Arc::new(BenchPersistEvent { delta: 1 }),
+                            state: Arc::new(BenchState::default()),
+                            snapshot_every: None,
+                        })
+                        .await
+                        .expect("fill persist");
+                }
+            });
+            let mut group =
+                c.benchmark_group(format!("recover_metrics_{label}"));
+            group.sample_size(10);
+            group.bench_function("recover_200", |b| {
+                b.to_async(&rt).iter(|| async {
+                    store_ref
+                        .ask(StoreCommand::Recover)
+                        .await
+                        .expect("recover");
+                });
+            });
+            group.finish();
+            system.stop_system();
+        }
+    }
+    #[cfg(not(feature = "prometheus"))]
+    let _ = c;
+}
+
 criterion_group!(
     benches,
     bench_persist_memory,
@@ -630,5 +702,6 @@ criterion_group!(
     bench_memory_backend,
     bench_persist_sqlite,
     bench_persist_encrypted,
+    bench_store_metrics_cache,
 );
 criterion_main!(benches);

@@ -4,11 +4,13 @@
 
 use async_trait::async_trait;
 use ave_actors_actor::{
-    Actor, ActorContext, ActorPath, ActorSystem, Error, Handler, Message,
-    NotPersistentActor, OverflowStrategy, Response,
+    Actor, ActorContext, ActorPath, ActorRef, ActorSystem, ChildAction, Error,
+    Handler, Message, NoIntervalStrategy, NotPersistentActor, OverflowStrategy,
+    Response, Strategy, SupervisionStrategy,
 };
 use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use test_log::test;
 use tokio::sync::Notify;
@@ -73,6 +75,32 @@ fn encode_registry(registry: &Registry) -> String {
     prometheus_client::encoding::text::encode(&mut body, registry)
         .expect("prometheus registry should encode to text");
     body
+}
+
+fn metric_value(body: &str, metric: &str, labels: &[&str]) -> f64 {
+    body.lines()
+        .find_map(|line| {
+            let matches_metric =
+                line.strip_prefix(metric).is_some_and(|rest| {
+                    rest.starts_with('{') || rest.starts_with("_total{")
+                });
+            if !matches_metric
+                || !labels.iter().all(|label| line.contains(label))
+            {
+                return None;
+            }
+            line.rsplit_once(' ')
+                .and_then(|(_, value)| value.parse::<f64>().ok())
+        })
+        .unwrap_or(0.0)
+}
+
+fn actor_active_value(body: &str, actor_type: &str) -> f64 {
+    metric_value(
+        body,
+        "ave_actors_actor_active",
+        &[&format!("actor_type=\"{actor_type}\"")],
+    )
 }
 
 #[test(tokio::test)]
@@ -265,6 +293,10 @@ impl Actor for FullActor {
         OverflowStrategy::Fail
     }
 
+    fn detailed_metrics() -> bool {
+        true
+    }
+
     fn get_span(
         id: &str,
         _parent_span: Option<tracing::Span>,
@@ -332,6 +364,25 @@ async fn mailbox_full_metric_is_emitted() -> Result<(), Error> {
     assert!(
         body.contains("ave_actors_actor_mailbox_full_total"),
         "expected mailbox full metric in output: {body}"
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "ave_actors_actor_mailbox_full_total",
+            &[&format!(
+                "actor_type=\"{}\"",
+                std::any::type_name::<FullActor>()
+            )],
+        ),
+        49.0
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "ave_actors_actor_mailbox_full_detail_total",
+            &["path=\"/user/full\""],
+        ),
+        49.0
     );
     Ok(())
 }
@@ -414,6 +465,28 @@ async fn detailed_metrics_add_path_series() -> Result<(), Error> {
     assert!(
         body.contains("/user/doomed"),
         "expected doomed path in detail series: {body}"
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "ave_actors_actor_failed_total",
+            &[
+                &format!(
+                    "actor_type=\"{}\"",
+                    std::any::type_name::<DoomedActor>()
+                ),
+                "phase=\"pre_start\"",
+            ],
+        ),
+        1.0
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "ave_actors_actor_failed_detail_total",
+            &["path=\"/user/doomed\"", "phase=\"pre_start\""],
+        ),
+        1.0
     );
     Ok(())
 }
@@ -515,6 +588,31 @@ async fn mailbox_detail_metric_is_emitted_when_opted_in() -> Result<(), Error> {
     assert!(
         body.contains("/user/detailed-dropper"),
         "expected dropper path in detail series: {body}"
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "ave_actors_actor_mailbox_dropped_total",
+            &[
+                &format!(
+                    "actor_type=\"{}\"",
+                    std::any::type_name::<DetailedDropActor>()
+                ),
+                "reason=\"overflow_drop\"",
+            ],
+        ),
+        49.0
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "ave_actors_actor_mailbox_dropped_detail_total",
+            &[
+                "path=\"/user/detailed-dropper\"",
+                "reason=\"overflow_drop\"",
+            ],
+        ),
+        49.0
     );
     Ok(())
 }
@@ -648,5 +746,600 @@ async fn is_critical_runs_only_when_message_metrics_are_installed()
     join_runner(handle).await?;
     let body = encode_registry(&registry);
     assert!(body.contains("ave_actors_actor_messages_processed_total"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Restart, drain, and active-gauge behavior
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ForcedMsg {
+    Fault,
+    Ping,
+}
+
+impl Message for ForcedMsg {}
+
+#[derive(Clone)]
+struct ForcedChild;
+
+impl NotPersistentActor for ForcedChild {}
+
+#[async_trait]
+impl Actor for ForcedChild {
+    type Message = ForcedMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ForcedChild", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ForcedChild {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        message: ForcedMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        if matches!(message, ForcedMsg::Fault)
+            && let Ok(parent) = ctx.get_parent::<ForcedParent>().await
+        {
+            let _ = parent
+                .emit_fail(Error::Functional {
+                    description: "forced restart fault".to_owned(),
+                })
+                .await;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct ForcedParent;
+
+impl NotPersistentActor for ForcedParent {}
+
+#[async_trait]
+impl Actor for ForcedParent {
+    type Message = ForcedMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ForcedParent", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        ctx.create_child("child", ForcedChild).await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ForcedParent {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _message: ForcedMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn on_child_fault(
+        &mut self,
+        _error: Error,
+        _ctx: &mut ActorContext<Self>,
+    ) -> ChildAction {
+        ChildAction::Restart
+    }
+}
+
+#[test(tokio::test)]
+async fn forced_restart_counts_as_forced_restart_metric() -> Result<(), Error> {
+    let mut registry = Registry::default();
+    let (system, mut runner) = ActorSystem::create_with_registry(
+        CancellationToken::new(),
+        CancellationToken::new(),
+        &mut registry,
+    );
+    let runner_handle = tokio::spawn(async move { runner.run().await });
+
+    let _parent = system
+        .create_root_actor::<ForcedParent, _>("forced-parent", ForcedParent)
+        .await?;
+    let child: ActorRef<ForcedChild> = system
+        .get_actor(&ActorPath::from("/user/forced-parent/child"))
+        .await?;
+    child.tell(ForcedMsg::Fault).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if child.ask(ForcedMsg::Ping).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("forced restart must keep the child responding");
+
+    system.stop_system();
+    join_runner(runner_handle).await?;
+    let body = encode_registry(&registry);
+    assert_eq!(
+        metric_value(
+            &body,
+            "ave_actors_actor_restarted_total",
+            &[
+                &format!(
+                    "actor_type=\"{}\"",
+                    std::any::type_name::<ForcedChild>()
+                ),
+                "strategy=\"Forced\"",
+            ],
+        ),
+        1.0,
+        "forced restart must increment the restart counter: {body}"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum DrainPanicMsg {
+    Block,
+    Panic,
+}
+
+impl Message for DrainPanicMsg {
+    fn is_critical(&self) -> bool {
+        matches!(self, Self::Panic)
+    }
+}
+
+#[derive(Clone)]
+struct DrainPanicActor {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl NotPersistentActor for DrainPanicActor {}
+
+#[async_trait]
+impl Actor for DrainPanicActor {
+    type Message = DrainPanicMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn detailed_metrics() -> bool {
+        true
+    }
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("DrainPanicActor", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for DrainPanicActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        message: DrainPanicMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        match message {
+            DrainPanicMsg::Block => {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            DrainPanicMsg::Panic => panic!("drained handler panic"),
+        }
+        Ok(())
+    }
+}
+
+#[test(tokio::test)]
+async fn drained_handler_panic_counts_once_and_answers_ask() -> Result<(), Error>
+{
+    let mut registry = Registry::default();
+    let (system, mut runner) = ActorSystem::create_with_registry(
+        CancellationToken::new(),
+        CancellationToken::new(),
+        &mut registry,
+    );
+    let runner_handle = tokio::spawn(async move { runner.run().await });
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let actor = system
+        .create_root_actor::<DrainPanicActor, _>(
+            "drain-panic",
+            DrainPanicActor {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        )
+        .await?;
+    actor.tell(DrainPanicMsg::Block).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("blocking handler must start");
+
+    let mut ask = {
+        let actor = actor.clone();
+        tokio::spawn(async move { actor.ask(DrainPanicMsg::Panic).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut ask)
+            .await
+            .is_err(),
+        "critical ask must be queued while the actor is blocked"
+    );
+    actor.tell_stop().await;
+    release.notify_one();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), ask)
+        .await
+        .expect("drain must finish")
+        .expect("ask task must not panic")
+        .expect_err("panicking handler must answer ask with an error");
+    assert!(matches!(response, Error::FunctionalCritical { .. }));
+    tokio::time::timeout(std::time::Duration::from_secs(2), actor.closed())
+        .await
+        .expect("actor must close after drain");
+
+    system.stop_system();
+    join_runner(runner_handle).await?;
+    let body = encode_registry(&registry);
+    assert_eq!(
+        metric_value(
+            &body,
+            "ave_actors_actor_mailbox_dropped_total",
+            &[
+                &format!(
+                    "actor_type=\"{}\"",
+                    std::any::type_name::<DrainPanicActor>()
+                ),
+                "reason=\"drain_panic\"",
+            ],
+        ),
+        1.0,
+        "drain panic must be counted once: {body}"
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "ave_actors_actor_mailbox_dropped_detail_total",
+            &["path=\"/user/drain-panic\"", "reason=\"drain_panic\"",],
+        ),
+        1.0
+    );
+    Ok(())
+}
+
+#[test(tokio::test)]
+async fn actor_active_drops_to_zero_when_runner_is_aborted() -> Result<(), Error>
+{
+    let mut registry = Registry::default();
+    let (system, mut runner) = ActorSystem::create_with_registry(
+        CancellationToken::new(),
+        CancellationToken::new(),
+        &mut registry,
+    );
+    let runner_handle = tokio::spawn(async move { runner.run().await });
+    let actor = system
+        .create_root_actor::<PingActor, _>("abort-active", PingActor)
+        .await?;
+    actor.abort().await;
+
+    system.stop_system();
+    join_runner(runner_handle).await?;
+    let body = encode_registry(&registry);
+    assert_eq!(
+        actor_active_value(&body, std::any::type_name::<PingActor>()),
+        0.0,
+        "aborted runner must decrement actor_active: {body}"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StopBlockMsg;
+
+impl Message for StopBlockMsg {}
+
+#[derive(Clone)]
+struct StopBlockActor {
+    entered: Arc<Notify>,
+}
+
+impl NotPersistentActor for StopBlockActor {}
+
+#[async_trait]
+impl Actor for StopBlockActor {
+    type Message = StopBlockMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn stop_timeout() -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_millis(20))
+    }
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("StopBlockActor", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for StopBlockActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _message: StopBlockMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.entered.notify_one();
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+#[test(tokio::test)]
+async fn actor_active_drops_to_zero_after_stop_timeout_abort()
+-> Result<(), Error> {
+    let mut registry = Registry::default();
+    let (system, mut runner) = ActorSystem::create_with_registry(
+        CancellationToken::new(),
+        CancellationToken::new(),
+        &mut registry,
+    );
+    let runner_handle = tokio::spawn(async move { runner.run().await });
+    let entered = Arc::new(Notify::new());
+    let actor = system
+        .create_root_actor::<StopBlockActor, _>(
+            "stop-timeout-active",
+            StopBlockActor {
+                entered: Arc::clone(&entered),
+            },
+        )
+        .await?;
+    actor.tell(StopBlockMsg).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("blocked handler must start");
+
+    system.stop_system();
+    join_runner(runner_handle).await?;
+    let body = encode_registry(&registry);
+    assert_eq!(
+        actor_active_value(&body, std::any::type_name::<StopBlockActor>()),
+        0.0,
+        "stop-timeout abort must decrement actor_active: {body}"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ActiveRestartMsg {
+    Fault,
+    Ping,
+}
+
+impl Message for ActiveRestartMsg {}
+
+#[derive(Clone)]
+struct ActiveRestartChild {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl NotPersistentActor for ActiveRestartChild {}
+
+#[async_trait]
+impl Actor for ActiveRestartChild {
+    type Message = ActiveRestartMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn supervision_strategy() -> SupervisionStrategy {
+        SupervisionStrategy::Retry(Strategy::NoInterval(
+            NoIntervalStrategy::new(1),
+        ))
+    }
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ActiveRestartChild", id = %id)
+    }
+
+    async fn pre_restart(
+        &mut self,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ActiveRestartChild {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        message: ActiveRestartMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        if matches!(message, ActiveRestartMsg::Fault)
+            && let Ok(parent) = ctx.get_parent::<ActiveRestartParent>().await
+        {
+            let _ = parent
+                .emit_fail(Error::Functional {
+                    description: "active restart fault".to_owned(),
+                })
+                .await;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct ActiveRestartParent {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl NotPersistentActor for ActiveRestartParent {}
+
+#[async_trait]
+impl Actor for ActiveRestartParent {
+    type Message = ActiveRestartMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ActiveRestartParent", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        ctx.create_child(
+            "child",
+            ActiveRestartChild {
+                entered: Arc::clone(&self.entered),
+                release: Arc::clone(&self.release),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ActiveRestartParent {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _message: ActiveRestartMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn on_child_fault(
+        &mut self,
+        _error: Error,
+        _ctx: &mut ActorContext<Self>,
+    ) -> ChildAction {
+        ChildAction::Delegate
+    }
+}
+
+#[test(tokio::test)]
+async fn actor_active_stays_one_during_supervised_restart() -> Result<(), Error>
+{
+    let mut registry = Registry::default();
+    let (system, mut runner) = ActorSystem::create_with_registry(
+        CancellationToken::new(),
+        CancellationToken::new(),
+        &mut registry,
+    );
+    let runner_handle = tokio::spawn(async move { runner.run().await });
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let _parent = system
+        .create_root_actor::<ActiveRestartParent, _>(
+            "active-restart-parent",
+            ActiveRestartParent {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        )
+        .await?;
+    let child: ActorRef<ActiveRestartChild> = system
+        .get_actor(&ActorPath::from("/user/active-restart-parent/child"))
+        .await?;
+    let child_type = std::any::type_name::<ActiveRestartChild>();
+    assert_eq!(
+        actor_active_value(&encode_registry(&registry), child_type),
+        1.0
+    );
+
+    child.tell(ActiveRestartMsg::Fault).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("child must enter pre_restart");
+    assert_eq!(
+        actor_active_value(&encode_registry(&registry), child_type),
+        1.0,
+        "active gauge must remain one while pre_restart is pending"
+    );
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if child.ask(ActiveRestartMsg::Ping).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("child must resume after restart");
+    assert_eq!(
+        actor_active_value(&encode_registry(&registry), child_type),
+        1.0,
+        "active gauge must stay one across the successful restart"
+    );
+
+    system.stop_system();
+    join_runner(runner_handle).await?;
+    assert_eq!(
+        actor_active_value(&encode_registry(&registry), child_type),
+        0.0
+    );
     Ok(())
 }

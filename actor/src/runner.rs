@@ -51,7 +51,6 @@ pub fn actor_type_name<A: Actor>() -> Arc<str> {
     Arc::from(std::any::type_name::<A>())
 }
 
-#[cfg(feature = "prometheus")]
 const fn strategy_label(strategy: &SupervisionStrategy) -> &'static str {
     match strategy {
         SupervisionStrategy::Stop => "Stop",
@@ -115,6 +114,12 @@ impl Drop for TerminationFailpoint {
     }
 }
 
+/// Shared termination bookkeeping cold-path state.
+struct TerminationState {
+    failpoint: Option<ArmedTerminationFailpoint>,
+    stop_waiters: Vec<oneshot::Sender<()>>,
+}
+
 /// Cloneable stop channel handle plus the incarnation lifecycle tokens.
 ///
 /// `termination_started` fires before watcher notification so `watch` can
@@ -129,7 +134,10 @@ pub struct StopSender {
     termination_started: CancellationToken,
     completion: CancellationToken,
     shutdown_incomplete: Arc<AtomicBool>,
-    termination_failpoint: Arc<Mutex<Option<ArmedTerminationFailpoint>>>,
+    /// Test failpoint plus confirmations registered by
+    /// `ActorContext::stop(Some(...))`; resolved by cleanup without spawning
+    /// one task per waiter.
+    termination_state: Arc<Mutex<TerminationState>>,
     abort: Arc<Mutex<Option<AbortHandle>>>,
 }
 
@@ -146,8 +154,24 @@ impl StopSender {
             termination_started,
             completion,
             shutdown_incomplete: Arc::new(AtomicBool::new(false)),
-            termination_failpoint: Arc::new(Mutex::new(None)),
+            termination_state: Arc::new(Mutex::new(TerminationState {
+                failpoint: None,
+                stop_waiters: Vec::new(),
+            })),
             abort: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn register_stop_waiter(&self, waiter: oneshot::Sender<()>) {
+        let mut state = self
+            .termination_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.completion.is_cancelled() {
+            drop(state);
+            let _ = waiter.send(());
+        } else {
+            state.stop_waiters.push(waiter);
         }
     }
 
@@ -166,18 +190,18 @@ impl StopSender {
     pub(crate) fn arm_termination_failpoint(&self) -> TerminationFailpoint {
         let (entered_sender, entered) = std::sync::mpsc::channel();
         let (release, release_receiver) = std::sync::mpsc::channel();
-        let mut failpoint = self
-            .termination_failpoint
+        let mut state = self
+            .termination_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if failpoint.is_some() {
+        if state.failpoint.is_some() {
             warn!("Replacing an already armed termination failpoint");
         }
-        *failpoint = Some(ArmedTerminationFailpoint {
+        state.failpoint = Some(ArmedTerminationFailpoint {
             entered: entered_sender,
             release: release_receiver,
         });
-        drop(failpoint);
+        drop(state);
         TerminationFailpoint { entered, release }
     }
 
@@ -362,6 +386,9 @@ pub struct ActorRunner<A: Actor> {
     /// Pre-created per-message metric handles (hot path without lookups).
     #[cfg(feature = "prometheus")]
     message_metrics: Option<crate::metrics::MessageMetricHandles>,
+    /// Pre-resolved opt-in failure and drain detail counters.
+    #[cfg(feature = "prometheus")]
+    detail_metrics: Option<crate::metrics::RunnerDetailMetricHandles>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,6 +405,44 @@ enum SupervisionOutcome {
     Interrupted(StopSignal),
 }
 
+/// Keeps `actor_active` at one for the lifetime of a started runner.
+///
+/// The guard is stored with the cleanup resources, so aborting the runner
+/// future still runs `Drop` after cleanup and supervised restarts never
+/// oscillate the gauge.
+#[cfg(feature = "prometheus")]
+struct ActiveMetricGuard {
+    metrics: Arc<crate::metrics::ActorMetrics>,
+    scope: Arc<str>,
+    actor_type: Arc<str>,
+}
+
+#[cfg(feature = "prometheus")]
+impl ActiveMetricGuard {
+    fn new(
+        metrics: &Arc<crate::metrics::ActorMetrics>,
+        scope: &Arc<str>,
+        actor_type: &Arc<str>,
+    ) -> Self {
+        metrics.inc_actor_active(Arc::clone(scope), Arc::clone(actor_type));
+        Self {
+            metrics: Arc::clone(metrics),
+            scope: Arc::clone(scope),
+            actor_type: Arc::clone(actor_type),
+        }
+    }
+}
+
+#[cfg(feature = "prometheus")]
+impl Drop for ActiveMetricGuard {
+    fn drop(&mut self) {
+        self.metrics.dec_actor_active(
+            Arc::clone(&self.scope),
+            Arc::clone(&self.actor_type),
+        );
+    }
+}
+
 /// Resources whose asynchronous cleanup must finish before completion.
 struct CleanupResources<A: Actor + Handler<A>> {
     path: ActorPath,
@@ -390,7 +455,9 @@ struct CleanupResources<A: Actor + Handler<A>> {
     termination_started: CancellationToken,
     completion: CancellationToken,
     shutdown_incomplete: Arc<AtomicBool>,
-    termination_failpoint: Arc<Mutex<Option<ArmedTerminationFailpoint>>>,
+    termination_state: Arc<Mutex<TerminationState>>,
+    #[cfg(feature = "prometheus")]
+    active_metric: Option<ActiveMetricGuard>,
 }
 
 /// Guarantees cleanup when `init` returns, panics or is aborted.
@@ -467,7 +534,9 @@ async fn run_cleanup<A: Actor + Handler<A>>(resources: CleanupResources<A>) {
         termination_started,
         completion,
         shutdown_incomplete,
-        termination_failpoint,
+        termination_state,
+        #[cfg(feature = "prometheus")]
+            active_metric: _active_metric,
     } = resources;
 
     // Signal every resource before waiting for any one of them.
@@ -530,15 +599,27 @@ async fn run_cleanup<A: Actor + Handler<A>>(resources: CleanupResources<A>) {
     system.remove_actor(&path, instance);
     termination_started.cancel();
     system.notify_watchers(&path, instance);
-    let failpoint = termination_failpoint
+    let failpoint = termination_state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .failpoint
         .take();
     if let Some(failpoint) = failpoint {
         let _ = failpoint.entered.send(());
         let _ = failpoint.release.recv();
     }
+    #[cfg(feature = "prometheus")]
+    drop(_active_metric);
     completion.cancel();
+    let waiters = {
+        let mut state = termination_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut state.stop_waiters)
+    };
+    for waiter in waiters {
+        let _ = waiter.send(());
+    }
 }
 
 impl<A> ActorRunner<A>
@@ -639,6 +720,11 @@ where
             completion.clone(),
             sinks.clone(),
         );
+        #[cfg(feature = "prometheus")]
+        let detail_metrics = metrics
+            .as_ref()
+            .filter(|_| A::detailed_metrics())
+            .map(|m| crate::metrics::RunnerDetailMetricHandles::new(m, &path));
         let runner: Self = Self {
             path,
             instance,
@@ -673,6 +759,8 @@ where
                     &actor_type,
                 )
             }),
+            #[cfg(feature = "prometheus")]
+            detail_metrics,
         };
 
         Ok((runner, actor_ref, stop_sender))
@@ -716,8 +804,7 @@ where
         let spawned_tasks = Arc::new(SpawnedTasks::new());
         let termination_started = stop_sender.termination_started.clone();
         let shutdown_incomplete = Arc::clone(&stop_sender.shutdown_incomplete);
-        let termination_failpoint =
-            Arc::clone(&stop_sender.termination_failpoint);
+        let termination_state = Arc::clone(&stop_sender.termination_state);
 
         // Create the actor context.
         let mut ctx: ActorContext<A> =
@@ -736,7 +823,7 @@ where
 
         // Declared after `ctx` so it drops first, guaranteeing cleanup before
         // the context (and its channel handles) disappear.
-        let _cleanup = RunnerCleanup {
+        let mut _cleanup = RunnerCleanup {
             resources: Some(CleanupResources {
                 path: self.path.clone(),
                 instance: self.instance,
@@ -748,7 +835,9 @@ where
                 termination_started,
                 completion: self.completion.clone(),
                 shutdown_incomplete,
-                termination_failpoint,
+                termination_state,
+                #[cfg(feature = "prometheus")]
+                active_metric: None,
             }),
         };
 
@@ -792,26 +881,23 @@ where
                 }
                 // State: STARTED
                 ActorLifecycle::Started => {
+                    #[cfg(feature = "prometheus")]
+                    if let Some(resources) = _cleanup.resources.as_mut()
+                        && resources.active_metric.is_none()
+                        && let Some(metrics) = &self.metrics
+                    {
+                        resources.active_metric = Some(ActiveMetricGuard::new(
+                            metrics,
+                            &self.scope,
+                            &self.actor_type,
+                        ));
+                    }
                     if let Some(sender) = sender.take()
                         && let Err(err) = sender.send(Ok(()))
                     {
                         error!(error = ?err, "Failed to send start signal");
                     }
-                    #[cfg(feature = "prometheus")]
-                    if let Some(m) = &self.metrics {
-                        m.inc_actor_active(
-                            Arc::clone(&self.scope),
-                            Arc::clone(&self.actor_type),
-                        );
-                    }
                     let fault = self.run(&mut ctx).await;
-                    #[cfg(feature = "prometheus")]
-                    if let Some(m) = &self.metrics {
-                        m.dec_actor_active(
-                            Arc::clone(&self.scope),
-                            Arc::clone(&self.actor_type),
-                        );
-                    }
                     if fault {
                         self.record_startup_failure("fault");
                         self.lifecycle = ActorLifecycle::Failed;
@@ -911,19 +997,23 @@ where
                     debug!("Actor terminated");
                     ctx.timer_scheduler.shutdown();
                     ctx.abort_spawned_tasks();
-                    let init_err = ctx.startup_error().unwrap_or_else(|| {
-                        Error::FunctionalCritical {
-                            description: format!(
-                                "Actor '{}' terminated without startup error \
-                                 context",
-                                self.path
-                            ),
+                    if let Some(sender) = sender.take() {
+                        let init_err =
+                            ctx.startup_error().unwrap_or_else(|| {
+                                Error::FunctionalCritical {
+                                    description: format!(
+                                        "Actor '{}' terminated without startup \
+                                     error context",
+                                        self.path
+                                    ),
+                                }
+                            });
+                        if let Err(err) = sender.send(Err(init_err)) {
+                            error!(
+                                error = ?err,
+                                "Failed to send termination signal"
+                            );
                         }
-                    });
-                    if let Some(sender) = sender.take()
-                        && let Err(err) = sender.send(Err(init_err))
-                    {
-                        error!(error = ?err, "Failed to send termination signal");
                     }
                     break;
                 }
@@ -1023,8 +1113,12 @@ where
                             if let Ok(mut envelope) =
                                 self.receiver.try_recv()
                             {
-                                self.handle_envelope(&mut envelope, ctx)
-                                    .await;
+                                self.handle_envelope(
+                                    &mut envelope,
+                                    ctx,
+                                    false,
+                                )
+                                .await;
                             }
                             error_budget = 8;
                         }
@@ -1037,7 +1131,8 @@ where
                 msg = self.receiver.recv(), if !self.stop_signal => {
                     match msg {
                         Some(mut envelope) => {
-                            self.handle_envelope(&mut envelope, ctx).await;
+                            self.handle_envelope(&mut envelope, ctx, false)
+                                .await;
                             error_budget = 8;
                         }
                         None => {
@@ -1051,11 +1146,16 @@ where
     }
 
     /// Handles one envelope with panic boundaries and metadata hygiene.
+    ///
+    /// Returns `true` when the handler panicked and its pending ask, if any,
+    /// was answered with an error. The caller uses this to record drain
+    /// failures without answering the caller twice.
     async fn handle_envelope(
         &mut self,
         envelope: &mut Envelope<A>,
         ctx: &mut ActorContext<A>,
-    ) {
+        drain: bool,
+    ) -> bool {
         let metadata = envelope.metadata();
         ctx.set_current_metadata(metadata);
         // Middleware is opt-in: with an empty registry this is one branch and
@@ -1118,14 +1218,24 @@ where
         // A panicking handler must not kill the actor task: answer pending
         // asks with an error and keep the mailbox running under the usual
         // error semantics.
+        let mut panicked = false;
         let result =
             match catch_panic(envelope.handle(&mut self.actor, ctx)).await {
                 Ok(result) => result,
                 Err(_) => {
-                    error!(
-                        path = %self.path,
-                        "Message handler panicked; answering with an error"
-                    );
+                    panicked = true;
+                    if drain {
+                        error!(
+                            path = %self.path,
+                            "Message handler panicked during drain"
+                        );
+                    } else {
+                        error!(
+                            path = %self.path,
+                            "Message handler panicked; answering with an \
+                             error"
+                        );
+                    }
                     envelope.respond_error(Error::FunctionalCritical {
                         description: "message handler panicked".to_owned(),
                     });
@@ -1178,6 +1288,7 @@ where
                 handles.wait(kind, critical).observe(wait_seconds);
             }
         }
+        panicked
     }
 
     /// Releases resources created by a failed startup/restart attempt before
@@ -1341,17 +1452,22 @@ where
 
             match tokio::time::timeout(
                 remaining,
-                catch_panic(self.handle_envelope(&mut msg, ctx)),
+                catch_panic(self.handle_envelope(&mut msg, ctx, true)),
             )
             .await
             {
-                Ok(Ok(())) => {}
+                Ok(Ok(true)) => {
+                    // The handler panicked mid-drain and `respond_error`
+                    // already answered any pending ask.
+                    self.record_drain_drop("drain_panic");
+                }
+                Ok(Ok(false)) => {}
                 Ok(Err(_)) => {
-                    // The handler panicked mid-drain: answer and keep
-                    // draining instead of killing the shutdown path.
+                    // A panic outside the handler boundary (for example in
+                    // envelope bookkeeping) still answers and keeps draining.
                     error!(
                         path = %self.path,
-                        "Message handler panicked during drain"
+                        "Message handling panicked during drain"
                     );
                     msg.respond_error(Error::FunctionalCritical {
                         description: "message handler panicked".to_owned(),
@@ -1376,8 +1492,8 @@ where
                 Arc::clone(&self.actor_type),
                 reason,
             );
-            if A::detailed_metrics() {
-                m.inc_mailbox_dropped_detailed(&self.path, reason);
+            if let Some(detail) = &self.detail_metrics {
+                detail.inc_dropped(reason);
             }
         }
     }
@@ -1393,8 +1509,8 @@ where
                 Arc::clone(&self.actor_type),
                 hook,
             );
-            if A::detailed_metrics() {
-                m.inc_actor_failed_detailed(&self.path, hook);
+            if let Some(detail) = &self.detail_metrics {
+                detail.inc_failed(hook);
             }
         }
     }
@@ -1439,7 +1555,10 @@ where
         if self.restart_mode == RestartMode::Forced {
             self.restart_mode = RestartMode::Normal;
             return match self.attempt_restart(ctx).await {
-                Ok(()) => SupervisionOutcome::Restarted,
+                Ok(()) => {
+                    self.finish_restart_success(ctx, retries, "Forced");
+                    SupervisionOutcome::Restarted
+                }
                 Err(err) => {
                     error!(error = %err, "Forced restart failed");
                     self.cleanup_failed_attempt(ctx).await;
@@ -1455,7 +1574,6 @@ where
             &mut self.supervision_strategy,
             SupervisionStrategy::Stop,
         );
-        #[cfg(feature = "prometheus")]
         let restart_strategy_label = strategy_label(&strategy);
 
         match strategy {
@@ -1510,19 +1628,11 @@ where
                 *retries += 1;
                 match self.attempt_restart(ctx).await {
                     Ok(()) => {
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_actor_restarted(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                                restart_strategy_label,
-                            );
-                        }
-                        self.pending_fault = None;
-                        ctx.clean_startup_error();
-                        *retries = 0;
-                        self.supervision_strategy =
-                            self.config.supervision_strategy.clone();
+                        self.finish_restart_success(
+                            ctx,
+                            retries,
+                            restart_strategy_label,
+                        );
                     }
                     Err(err) => {
                         error!(error = %err, "Actor failed to restart");
@@ -1538,6 +1648,34 @@ where
                 SupervisionOutcome::Restarted
             }
         }
+    }
+
+    /// Resets supervision state after any successful restart.
+    ///
+    /// Normal retries and parent-forced restarts share one path so a forced
+    /// restart restores the configured strategy and retry budget and clears
+    /// stale startup errors. The metric label is `"Forced"` for a
+    /// parent-requested restart and the supervision strategy name otherwise.
+    fn finish_restart_success(
+        &mut self,
+        ctx: &mut ActorContext<A>,
+        retries: &mut usize,
+        strategy: &'static str,
+    ) {
+        self.pending_fault = None;
+        ctx.clean_startup_error();
+        *retries = 0;
+        self.supervision_strategy = self.config.supervision_strategy.clone();
+        #[cfg(feature = "prometheus")]
+        if let Some(m) = &self.metrics {
+            m.inc_actor_restarted(
+                Arc::clone(&self.scope),
+                Arc::clone(&self.actor_type),
+                strategy,
+            );
+        }
+        #[cfg(not(feature = "prometheus"))]
+        let _ = strategy;
     }
 
     /// Runs `pre_restart` with a panic boundary and the validated startup
@@ -1706,7 +1844,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_actor_root_failed() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1895,7 +2033,7 @@ mod tests {
     /// tell/ask to a fully stopped actor must return Error::ActorStopped.
     #[test(tokio::test)]
     async fn test_send_to_stopped_actor_returns_actor_stopped() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -1934,7 +2072,7 @@ mod tests {
     ///     drain runs → Normal discarded, Critical processed.
     #[test(tokio::test)]
     async fn test_drain_critical_processed_normal_stopped() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -2000,7 +2138,7 @@ mod tests {
     /// callers receive Error::ActorStopped.
     #[test(tokio::test)]
     async fn test_mailbox_drain_timeout_drops_slow_critical() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -2097,7 +2235,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_max_retries_exceeded() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -2176,7 +2314,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_apply_stop_strategy() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -2242,7 +2380,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_mailbox_closed_stops_actor() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -2337,7 +2475,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_pre_restart_error() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -2428,7 +2566,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_apply_retry_strategy_success() {
-        let (system, _, _) = SystemRef::new(
+        let (system, _) = SystemRef::new(
             ActorSystemConfig::default(),
             CancellationToken::new(),
             CancellationToken::new(),
@@ -2474,6 +2612,154 @@ mod tests {
             .await
             .expect("actor should stop");
         handle.await.unwrap();
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    enum StaleStateMsg {
+        Fault,
+        Check,
+    }
+
+    impl Message for StaleStateMsg {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct StaleStateResponse(bool);
+
+    impl crate::Response for StaleStateResponse {}
+
+    #[derive(Clone)]
+    struct StaleStateChild;
+
+    impl crate::NotPersistentActor for StaleStateChild {}
+
+    #[async_trait]
+    impl Actor for StaleStateChild {
+        type Message = StaleStateMsg;
+        type Response = StaleStateResponse;
+        type Event = ();
+        type SinkEvent = ();
+        type ChildError = Error;
+        type ChildFault = Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            info_span!("StaleStateChild", id = %id)
+        }
+    }
+
+    #[async_trait]
+    impl Handler<Self> for StaleStateChild {
+        async fn handle_message(
+            &mut self,
+            _sender: ActorPath,
+            message: StaleStateMsg,
+            ctx: &mut ActorContext<Self>,
+        ) -> Result<StaleStateResponse, Error> {
+            match message {
+                StaleStateMsg::Fault => {
+                    ctx.set_startup_error(Error::Functional {
+                        description: "stale startup error".to_owned(),
+                    });
+                    if let Ok(parent) =
+                        ctx.get_parent::<StaleStateParent>().await
+                    {
+                        let _ = parent
+                            .emit_fail(Error::Functional {
+                                description: "force restart".to_owned(),
+                            })
+                            .await;
+                    }
+                    Ok(StaleStateResponse(false))
+                }
+                StaleStateMsg::Check => {
+                    Ok(StaleStateResponse(ctx.startup_error().is_none()))
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct StaleStateParent;
+
+    impl crate::NotPersistentActor for StaleStateParent {}
+
+    #[async_trait]
+    impl Actor for StaleStateParent {
+        type Message = StaleStateMsg;
+        type Response = StaleStateResponse;
+        type Event = ();
+        type SinkEvent = ();
+        type ChildError = Error;
+        type ChildFault = Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            info_span!("StaleStateParent", id = %id)
+        }
+
+        async fn pre_start(
+            &mut self,
+            ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            ctx.create_child("child", StaleStateChild).await?;
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Handler<Self> for StaleStateParent {
+        async fn handle_message(
+            &mut self,
+            _sender: ActorPath,
+            _message: StaleStateMsg,
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<StaleStateResponse, Error> {
+            Ok(StaleStateResponse(false))
+        }
+
+        async fn on_child_fault(
+            &mut self,
+            _error: Error,
+            _ctx: &mut ActorContext<Self>,
+        ) -> ChildAction {
+            ChildAction::Restart
+        }
+    }
+
+    #[test(tokio::test)]
+    async fn forced_restart_success_clears_stale_startup_error() {
+        let (system, mut runner) = crate::ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        let runner_handle = tokio::spawn(async move { runner.run().await });
+        let _parent = system
+            .create_root_actor("stale-state-parent", StaleStateParent)
+            .await
+            .expect("parent");
+        let child: ActorRef<StaleStateChild> = system
+            .get_actor(&ActorPath::from("/user/stale-state-parent/child"))
+            .await
+            .expect("child");
+        child.tell(StaleStateMsg::Fault).await.expect("fault");
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            child.ask(StaleStateMsg::Check),
+        )
+        .await
+        .expect("check must finish")
+        .expect("check must respond");
+        assert!(
+            response.0,
+            "forced restart success must clear stale startup_error"
+        );
+        system.stop_system();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), runner_handle).await;
     }
 }
 
@@ -2559,13 +2845,13 @@ mod prometheus_tests {
         metrics.register_into(registry);
         let graceful = CancellationToken::new();
         let crash = CancellationToken::new();
-        let (mut system, shutdown_complete, shutdown_reason) = SystemRef::new(
+        let (mut system, shutdown) = SystemRef::new(
             ActorSystemConfig::default(),
             graceful.clone(),
             crash.clone(),
         );
         system.actor_metrics = Some(metrics.clone());
-        let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
+        let runner = SystemRunner::new(shutdown);
         (system, runner, metrics, graceful, crash)
     }
 

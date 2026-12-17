@@ -16,6 +16,8 @@
 //!   spawn <tasks> <iters>
 //!   path <parent|div|relationships> <iters>
 //!   registry <actors> <iters>
+//!   lifecycle <actors> <iters>
+//!   detail <true|false> <events> <iters>   (requires `prometheus` feature)
 //!
 //! `mode` is `send`, `all` or `filtered` for sinks; `resolve`, `fresh`,
 //! `construct`, `clone` or `hold` for patterns; `success` or `failure` for
@@ -25,6 +27,8 @@
 //! disabled outside the measured interval so setup stays out of the numbers.
 
 use async_trait::async_trait;
+#[cfg(feature = "prometheus")]
+use ave_actors_actor::OverflowStrategy;
 use ave_actors_actor::{
     Actor, ActorContext, ActorPath, ActorRef, ActorSystem, Error, Event,
     Handler, Message, NotPersistentActor, Response, Router, RouterMsg,
@@ -1755,6 +1759,284 @@ fn run_registry(args: &[String]) {
 }
 
 // ---------------------------------------------------------------------------
+// Normal actor create/stop allocation cost
+// ---------------------------------------------------------------------------
+
+fn run_lifecycle(args: &[String]) {
+    let actors = parse_usize(args, 0, "actors");
+    let iters = parse_usize(args, 1, "iters");
+    let warmup = 2;
+    let (system, _runner, rt) = system();
+    let mut samples = Vec::with_capacity(iters);
+    for iteration in 0..(warmup + iters) {
+        let measured = iteration >= warmup;
+        let alloc = if measured {
+            Some(begin_measurement())
+        } else {
+            None
+        };
+        let start = Instant::now();
+        rt.block_on(async {
+            let mut actors_refs = Vec::with_capacity(actors);
+            for index in 0..actors {
+                let actor = system
+                    .create_root_actor(&format!("lifecycle-{index}"), NullActor)
+                    .await
+                    .expect("create lifecycle actor");
+                actors_refs.push(actor);
+            }
+            for actor in actors_refs {
+                actor.ask_stop().await.expect("stop lifecycle actor");
+            }
+            black_box(actors);
+        });
+        let elapsed = start.elapsed();
+        if let Some(alloc) = alloc {
+            let alloc = end_measurement(alloc);
+            samples.push((
+                elapsed.as_nanos() as f64,
+                alloc.allocations,
+                alloc.bytes,
+                alloc.retained(),
+                alloc.peak_extra(),
+                0,
+            ));
+        }
+    }
+    let params = format!("actors={actors}");
+    report_samples("lifecycle", &params, &samples);
+    for (index, (ns, alloc, bytes, retained, peak, _)) in
+        samples.iter().enumerate()
+    {
+        println!(
+            "SAMPLE scenario=lifecycle iter={index} ns={ns:.0} alloc={alloc} \
+             bytes={bytes} retained={retained} peak={peak}"
+        );
+    }
+    system.stop_system();
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in detailed metric allocation comparison
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "prometheus")]
+#[derive(Debug, Clone, Copy)]
+enum DetailBenchMsg {
+    Block,
+    Probe,
+    Barrier,
+}
+
+#[cfg(feature = "prometheus")]
+impl Message for DetailBenchMsg {}
+
+#[cfg(feature = "prometheus")]
+macro_rules! detail_actor {
+    ($name:ident, $detailed:expr) => {
+        #[derive(Clone)]
+        struct $name {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl NotPersistentActor for $name {}
+
+        #[async_trait]
+        impl Actor for $name {
+            type Message = DetailBenchMsg;
+            type Response = ();
+            type Event = ();
+            type SinkEvent = ();
+            type ChildError = Error;
+            type ChildFault = Error;
+
+            fn mailbox_capacity() -> usize {
+                1
+            }
+
+            fn mailbox_overflow_strategy() -> OverflowStrategy {
+                OverflowStrategy::DropNewest
+            }
+
+            fn detailed_metrics() -> bool {
+                $detailed
+            }
+
+            fn get_span(
+                id: &str,
+                _parent_span: Option<tracing::Span>,
+            ) -> tracing::Span {
+                info_span!(stringify!($name), id = %id)
+            }
+        }
+
+        #[async_trait]
+        impl Handler<Self> for $name {
+            async fn handle_message(
+                &mut self,
+                _sender: ActorPath,
+                message: DetailBenchMsg,
+                _ctx: &mut ActorContext<Self>,
+            ) -> Result<(), Error> {
+                match message {
+                    DetailBenchMsg::Block => {
+                        self.entered.notify_one();
+                        self.release.notified().await;
+                    }
+                    DetailBenchMsg::Probe
+                    | DetailBenchMsg::Barrier => {}
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+#[cfg(feature = "prometheus")]
+detail_actor!(CompactDetailActor, false);
+#[cfg(feature = "prometheus")]
+detail_actor!(DetailedDetailActor, true);
+
+#[cfg(feature = "prometheus")]
+fn run_detail(args: &[String]) {
+    let detailed = match args.first().map(String::as_str) {
+        Some("true") => true,
+        Some("false") => false,
+        other => panic!("invalid detail mode: {other:?}"),
+    };
+    let events = parse_usize(args, 1, "events");
+    let iters = parse_usize(args, 2, "iters");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .expect("bench runtime");
+    let mut registry = prometheus_client::registry::Registry::default();
+    let (system, mut runner) = rt.block_on(async {
+        ActorSystem::create_with_registry(
+            CancellationToken::new(),
+            CancellationToken::new(),
+            &mut registry,
+        )
+    });
+    let runner = rt.spawn(async move { runner.run().await });
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let samples = if detailed {
+        measure_detail(
+            &rt,
+            &system,
+            DetailedDetailActor {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+            &entered,
+            &release,
+            events,
+            iters,
+        )
+    } else {
+        measure_detail(
+            &rt,
+            &system,
+            CompactDetailActor {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+            &entered,
+            &release,
+            events,
+            iters,
+        )
+    };
+    let params = format!("detailed={detailed} events={events}");
+    report_samples("detail", &params, &samples);
+    for (index, (ns, alloc, bytes, retained, peak, _)) in
+        samples.iter().enumerate()
+    {
+        println!(
+            "SAMPLE scenario=detail iter={index} ns={ns:.0} alloc={alloc} \
+             bytes={bytes} retained={retained} peak={peak}"
+        );
+    }
+    system.stop_system();
+    let _ = rt.block_on(runner);
+}
+
+#[cfg(feature = "prometheus")]
+fn measure_detail<A>(
+    rt: &tokio::runtime::Runtime,
+    system: &SystemRef,
+    actor: A,
+    entered: &Arc<tokio::sync::Notify>,
+    release: &Arc<tokio::sync::Notify>,
+    events: usize,
+    iters: usize,
+) -> Vec<(f64, u64, u64, i64, i64, u64)>
+where
+    A: Actor<
+            Message = DetailBenchMsg,
+            Response = (),
+            Event = (),
+            SinkEvent = (),
+        > + Handler<A>
+        + NotPersistentActor
+        + Send
+        + 'static,
+{
+    const WARMUP: usize = 5;
+    let actor_ref = rt
+        .block_on(system.create_root_actor("detail-actor", actor))
+        .expect("detail actor");
+    let mut samples = Vec::with_capacity(iters);
+    for iteration in 0..(WARMUP + iters) {
+        rt.block_on(async {
+            actor_ref
+                .tell(DetailBenchMsg::Block)
+                .await
+                .expect("block actor");
+            entered.notified().await;
+        });
+        let measured = iteration >= WARMUP;
+        let alloc = if measured {
+            Some(begin_measurement())
+        } else {
+            None
+        };
+        let start = Instant::now();
+        rt.block_on(async {
+            for _ in 0..events {
+                actor_ref
+                    .tell(DetailBenchMsg::Probe)
+                    .await
+                    .expect("probe tell");
+            }
+        });
+        let elapsed = start.elapsed();
+        if let Some(alloc) = alloc {
+            let alloc = end_measurement(alloc);
+            samples.push((
+                elapsed.as_nanos() as f64,
+                alloc.allocations,
+                alloc.bytes,
+                alloc.retained(),
+                alloc.peak_extra(),
+                0,
+            ));
+        }
+        rt.block_on(async {
+            release.notify_one();
+            actor_ref
+                .ask(DetailBenchMsg::Barrier)
+                .await
+                .expect("detail barrier");
+        });
+    }
+    samples
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
@@ -1798,6 +2080,9 @@ fn main() {
         "spawn" => run_spawn(rest),
         "path" => run_path(rest),
         "registry" => run_registry(rest),
+        "lifecycle" => run_lifecycle(rest),
+        #[cfg(feature = "prometheus")]
+        "detail" => run_detail(rest),
         other => panic!("unknown scenario: {other}"),
     }
 }
@@ -1815,6 +2100,8 @@ fn print_usage() {
          spawn <tasks> <iters>\n\
          path <parent|div|relationships> <iters>\n\
          registry <actors> <iters>\n\
+         lifecycle <actors> <iters>\n\
+         detail <true|false> <events> <iters> (requires prometheus)\n\
          OPT_TRACING=counter|none|fmt; OPT_LOG_MODE=fail|drop"
     );
 }

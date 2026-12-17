@@ -351,6 +351,7 @@ impl SinkLogLimiter {
         }
     }
 
+    /// Collects summaries and releases the subscriber map's peak capacity.
     fn drain(state: &mut LogWindow) -> Vec<LogSummary> {
         let mut summaries = Vec::new();
         let mut push = |subscriber: Option<Arc<str>>,
@@ -371,7 +372,8 @@ impl SinkLogLimiter {
                 push(None, LogCategory::from_index(index), aggregate);
             }
         }
-        for (subscriber, slots) in state.subscribers.drain() {
+        let subscribers = std::mem::take(&mut state.subscribers);
+        for (subscriber, slots) in subscribers {
             for (index, aggregate) in slots.into_iter().enumerate() {
                 if let Some(aggregate) = aggregate {
                     push(
@@ -451,6 +453,15 @@ impl SinkLogLimiter {
         }
     }
 
+    /// Releases diagnostics retained for a subscriber that left the sink.
+    fn remove_subscriber(&self, id: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.subscribers.remove(id);
+    }
+
     fn flush(&self) -> Vec<LogSummary> {
         let mut state = self
             .state
@@ -527,6 +538,13 @@ struct PumpContext {
     counters: SinkCounters,
     clean: Arc<AtomicBool>,
     limiter: Arc<SinkLogLimiter>,
+    detached: Arc<AtomicBool>,
+}
+
+impl PumpContext {
+    fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
 }
 
 /// Small context owned by the dispatcher while it runs user filters.
@@ -635,6 +653,90 @@ struct SinkInner<E: Event> {
     limiter: Arc<SinkLogLimiter>,
 }
 
+/// Shared delivery state for one subscriber queue.
+///
+/// The dispatcher snapshots these handles while filtering user events.
+/// Removal marks the handle detached and drops its sender under the same lock
+/// used to attempt a send, so an in-flight snapshot is linearly delivered
+/// before removal or skipped once removal commits; a removed subscriber never
+/// turns the sink dirty or creates stale closed-queue diagnostics.
+struct SubDelivery<E: Event> {
+    entry: Arc<SinkEntry<E>>,
+    state: Mutex<SubDeliveryState<E>>,
+    detached: Arc<AtomicBool>,
+}
+
+struct SubDeliveryState<E: Event> {
+    sender: Option<tokio::sync::mpsc::Sender<Arc<E>>>,
+}
+
+enum DeliveryAttempt {
+    Sent,
+    Full,
+    Closed,
+    Detached,
+}
+
+impl<E: Event> SubDelivery<E> {
+    fn new(
+        entry: Arc<SinkEntry<E>>,
+        sender: tokio::sync::mpsc::Sender<Arc<E>>,
+    ) -> Self {
+        Self {
+            entry,
+            state: Mutex::new(SubDeliveryState {
+                sender: Some(sender),
+            }),
+            detached: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    fn try_send(&self, event: Arc<E>) -> DeliveryAttempt {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.detached.load(Ordering::Acquire) {
+            return DeliveryAttempt::Detached;
+        }
+        let Some(sender) = state.sender.as_ref() else {
+            return DeliveryAttempt::Closed;
+        };
+        match sender.try_send(event) {
+            Ok(()) => DeliveryAttempt::Sent,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                DeliveryAttempt::Full
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                DeliveryAttempt::Closed
+            }
+        }
+    }
+
+    /// Marks the subscriber as intentionally removed and releases its sender.
+    fn detach(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.detached.store(true, Ordering::Release);
+        state.sender.take();
+    }
+
+    /// Closes the queue without marking intentional removal (graceful drain).
+    fn close_sender(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sender
+            .take();
+    }
+}
+
 /// A subscriber entry with its dedicated delivery pump.
 ///
 /// The pump owns the receiving end of a bounded queue and notifies its
@@ -642,14 +744,12 @@ struct SinkInner<E: Event> {
 /// subscriber only fills its own queue; other pumps are unaffected, which
 /// removes the head-of-line blocking of a single shared worker.
 struct ActiveSub<E: Event> {
-    entry: Arc<SinkEntry<E>>,
-    sender: tokio::sync::mpsc::Sender<Arc<E>>,
+    delivery: Arc<SubDelivery<E>>,
     handle: AbortOnDropJoinHandle,
 }
 
-/// Snapshot entry shared by the dispatcher: immutable subscriber data and
-/// the queue its pump owns.
-type SnapshotEntry<E> = (Arc<SinkEntry<E>>, tokio::sync::mpsc::Sender<Arc<E>>);
+/// Snapshot entry shared by the dispatcher while it filters user events.
+type SnapshotEntry<E> = Arc<SubDelivery<E>>;
 
 impl<E: Event> SinkInner<E> {
     /// Aborts the dispatcher and pumps and marks the sink closed uncleanly.
@@ -672,9 +772,8 @@ impl<E: Event> SinkInner<E> {
             .drain(..)
             .collect();
         for active in drained {
+            active.delivery.detach();
             active.handle.abort();
-            drop(active.sender);
-            drop(active.handle);
         }
         emit_log_summaries(&self.name, self.limiter.flush());
         self.state.store(SINK_CLOSED, Ordering::SeqCst);
@@ -708,13 +807,22 @@ async fn deliver<E: Event>(
     entry: &SinkEntry<E>,
     event: Arc<E>,
 ) -> bool {
+    if ctx.is_detached() {
+        return true;
+    }
     match entry.retry {
         RetryPolicy::None => {
             let permit = ctx.acquire().await;
+            if ctx.is_detached() {
+                return true;
+            }
             let result =
                 crate::handler::catch_panic(entry.subscriber.notify(event))
                     .await;
             drop(permit);
+            if ctx.is_detached() {
+                return true;
+            }
             match result {
                 Ok(Ok(())) => true,
                 Ok(Err(err)) => {
@@ -756,12 +864,21 @@ async fn deliver<E: Event>(
         }
         RetryPolicy::AtMost { max, backoff } => {
             for attempt in 0..=max {
+                if ctx.is_detached() {
+                    return true;
+                }
                 let permit = ctx.acquire().await;
+                if ctx.is_detached() {
+                    return true;
+                }
                 let result = crate::handler::catch_panic(
                     entry.subscriber.notify(Arc::clone(&event)),
                 )
                 .await;
                 drop(permit);
+                if ctx.is_detached() {
+                    return true;
+                }
                 match result {
                     Ok(Ok(())) => return true,
                     Ok(Err(err)) => {
@@ -850,7 +967,7 @@ async fn deliver<E: Event>(
 fn spawn_pump<E: Event>(
     inner: &Arc<SinkInner<E>>,
     mut receiver: tokio::sync::mpsc::Receiver<Arc<E>>,
-    entry: Arc<SinkEntry<E>>,
+    delivery: Arc<SubDelivery<E>>,
 ) -> AbortOnDropJoinHandle {
     let ctx = PumpContext {
         name: Arc::clone(&inner.name),
@@ -858,10 +975,13 @@ fn spawn_pump<E: Event>(
         counters: inner.counters.clone(),
         clean: Arc::clone(&inner.clean),
         limiter: Arc::clone(&inner.limiter),
+        detached: Arc::clone(&delivery.detached),
     };
+    let entry = Arc::clone(&delivery.entry);
     AbortOnDropJoinHandle::new(tokio::spawn(async move {
         while let Some(event) = receiver.recv().await {
-            if !deliver(&ctx, entry.as_ref(), event).await {
+            if !deliver(&ctx, entry.as_ref(), event).await && !ctx.is_detached()
+            {
                 ctx.clean.store(false, Ordering::SeqCst);
             }
         }
@@ -1174,19 +1294,24 @@ impl<E: Event> Sink<E> {
                                 .unwrap_or_else(|e| e.into_inner());
                             entries
                                 .iter()
-                                .map(|s| {
-                                    (Arc::clone(&s.entry), s.sender.clone())
-                                })
+                                .map(|s| Arc::clone(&s.delivery))
                                 .collect()
                         };
                         (ctx, snapshot)
                     };
                     let mut targets = snapshot;
-                    targets.retain(|(entry, _)| {
+                    targets.retain(|delivery| {
+                        if delivery.is_detached() {
+                            return false;
+                        }
+                        let entry = &delivery.entry;
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || (entry.filter)(&event),
                         ))
                         .unwrap_or_else(|_| {
+                            if delivery.is_detached() {
+                                return false;
+                            }
                             if record_sink_log(
                                 &ctx.limiter,
                                 &ctx.name,
@@ -1206,47 +1331,45 @@ impl<E: Event> Sink<E> {
                         })
                     });
 
-                    for (entry, sender) in targets {
-                        if let Err(send_err) =
-                            sender.try_send(Arc::clone(&event))
-                        {
-                            use tokio::sync::mpsc::error::TrySendError;
-                            match send_err {
-                                TrySendError::Full(_) => {
-                                    ctx.clean.store(false, Ordering::SeqCst);
-                                    ctx.counters.inc_dropped_full();
-                                    if record_sink_log(
-                                        &ctx.limiter,
-                                        &ctx.name,
-                                        Some(&entry.id),
-                                        LogCategory::QueueFull,
-                                        &"subscriber queue full",
-                                    ) {
-                                        warn!(
-                                            sink = %ctx.name,
-                                            subscriber = %entry.id,
-                                            "Subscriber queue full, event \
-                                             dropped"
-                                        );
-                                    }
+                    for delivery in targets {
+                        let entry = &delivery.entry;
+                        match delivery.try_send(Arc::clone(&event)) {
+                            DeliveryAttempt::Sent
+                            | DeliveryAttempt::Detached => {}
+                            DeliveryAttempt::Full => {
+                                ctx.clean.store(false, Ordering::SeqCst);
+                                ctx.counters.inc_dropped_full();
+                                if record_sink_log(
+                                    &ctx.limiter,
+                                    &ctx.name,
+                                    Some(&entry.id),
+                                    LogCategory::QueueFull,
+                                    &"subscriber queue full",
+                                ) {
+                                    warn!(
+                                        sink = %ctx.name,
+                                        subscriber = %entry.id,
+                                        "Subscriber queue full, event \
+                                         dropped"
+                                    );
                                 }
-                                TrySendError::Closed(_) => {
-                                    ctx.clean.store(false, Ordering::SeqCst);
-                                    ctx.counters.inc_dropped_closed();
-                                    if record_sink_log(
-                                        &ctx.limiter,
-                                        &ctx.name,
-                                        Some(&entry.id),
-                                        LogCategory::QueueClosed,
-                                        &"subscriber pump closed",
-                                    ) {
-                                        warn!(
-                                            sink = %ctx.name,
-                                            subscriber = %entry.id,
-                                            "Subscriber pump closed, event \
-                                             dropped"
-                                        );
-                                    }
+                            }
+                            DeliveryAttempt::Closed => {
+                                ctx.clean.store(false, Ordering::SeqCst);
+                                ctx.counters.inc_dropped_closed();
+                                if record_sink_log(
+                                    &ctx.limiter,
+                                    &ctx.name,
+                                    Some(&entry.id),
+                                    LogCategory::QueueClosed,
+                                    &"subscriber pump closed",
+                                ) {
+                                    warn!(
+                                        sink = %ctx.name,
+                                        subscriber = %entry.id,
+                                        "Subscriber pump closed, event \
+                                         dropped"
+                                    );
                                 }
                             }
                         }
@@ -1336,7 +1459,7 @@ impl<E: Event> Sink<E> {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|active| active.entry.id == entry.id)
+            .any(|active| active.delivery.entry.id == entry.id)
         {
             return Err(Error::InvalidConfiguration {
                 component: "SinkEntry".to_owned(),
@@ -1349,16 +1472,13 @@ impl<E: Event> Sink<E> {
         let (sender, receiver) =
             tokio::sync::mpsc::channel::<Arc<E>>(self.inner.buffer_capacity);
         let entry = Arc::new(entry);
-        let handle = spawn_pump(&self.inner, receiver, Arc::clone(&entry));
+        let delivery = Arc::new(SubDelivery::new(entry, sender));
+        let handle = spawn_pump(&self.inner, receiver, Arc::clone(&delivery));
         self.inner
             .entries
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .push(ActiveSub {
-                entry,
-                sender,
-                handle,
-            });
+            .push(ActiveSub { delivery, handle });
         Ok(())
     }
 
@@ -1399,18 +1519,22 @@ impl<E: Event> Sink<E> {
     /// Remove the subscriber entry with `id` and return it, if present.
     ///
     /// Its delivery pump is aborted, cancelling any in-flight delivery to
-    /// that subscriber.
+    /// that subscriber. Removal is intentional: an event snapshot already
+    /// taken by the dispatcher skips a removed entry, and the sink's clean
+    /// status and closed-drop counters are not affected by its teardown.
     pub fn remove_entry(&mut self, id: &str) -> Option<SinkEntry<E>> {
         let mut entries = self
             .inner
             .entries
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let pos = entries.iter().position(|s| s.entry.id == id)?;
+        let pos = entries.iter().position(|s| s.delivery.entry.id == id)?;
         let active = entries.remove(pos);
+        active.delivery.detach();
         drop(entries);
         active.handle.abort();
-        Some(active.entry.as_ref().clone())
+        self.inner.limiter.remove_subscriber(id);
+        Some(active.delivery.entry.as_ref().clone())
     }
 
     /// Returns the number of subscriber entries in this sink.
@@ -1432,15 +1556,27 @@ impl<E: Event> Sink<E> {
     }
 
     /// Remove all subscriber entries from this sink, aborting their pumps.
+    ///
+    /// Like [`remove_entry`](Self::remove_entry), clearing is intentional and
+    /// does not mark the sink unclean; in-flight dispatcher snapshots skip
+    /// the detached entries and their diagnostic limiter state is discarded.
     pub fn clear(&mut self) {
-        let drained: Vec<ActiveSub<E>> = self
-            .inner
-            .entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
+        let drained: Vec<ActiveSub<E>> = {
+            let mut entries = self
+                .inner
+                .entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let drained: Vec<ActiveSub<E>> = entries.drain(..).collect();
+            for active in &drained {
+                active.delivery.detach();
+            }
+            drained
+        };
         for active in drained {
+            self.inner
+                .limiter
+                .remove_subscriber(&active.delivery.entry.id);
             active.handle.abort();
         }
     }
@@ -1551,6 +1687,9 @@ impl<E: Event> Sink<E> {
     ///
     /// Pending diagnostic aggregates are flushed exactly once before the
     /// shutdown completes; repeated callers do not duplicate the summary.
+    /// Subscribers removed with [`remove_entry`](Self::remove_entry) or
+    /// [`clear`](Self::clear) were intentionally detached earlier and do not
+    /// make this shutdown unclean.
     pub async fn shutdown(&self, deadline: Instant) -> bool {
         {
             let _guard = self
@@ -1649,11 +1788,12 @@ impl<E: Event> Sink<E> {
         for active in drained {
             set.spawn(async move {
                 let ActiveSub {
-                    entry,
-                    sender,
+                    delivery,
                     mut handle,
                 } = active;
-                drop(sender);
+                let entry = Arc::clone(&delivery.entry);
+                delivery.close_sender();
+                drop(delivery);
                 let remaining =
                     deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -2259,9 +2399,48 @@ mod tests {
         assert_eq!(sink.len(), 0);
 
         release_tx.send(()).expect("release the filter");
-        // The dispatcher still owns the snapshot and must finish against the
-        // closed pump without needing the registry entry back.
-        let _ = sink.shutdown(Instant::now() + Duration::from_secs(2)).await;
+        // The dispatcher still owns the snapshot, but the removed entry is
+        // detached: the event is skipped without dirtying the sink.
+        assert!(
+            sink.shutdown(Instant::now() + Duration::from_secs(2)).await,
+            "intentional removal must not mark the sink unclean"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_clear_while_snapshot_in_flight_remains_clean() {
+        let mut sink =
+            test_sink_new::<()>("clear-inflight", None).expect("valid sink");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let entered_filter = Arc::clone(&entered);
+        let release_filter = Arc::clone(&release_rx);
+        let entry = SinkEntry::new(
+            "inflight",
+            CountingSubscriber {
+                count: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .filter(move |_event: &()| {
+            entered_filter.notify_one();
+            let _ = release_filter.lock().unwrap().recv();
+            true
+        });
+        sink.add_entry(entry).expect("valid entry");
+
+        sink.send(Arc::new(()));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("filter must observe the in-flight event");
+
+        sink.clear();
+        assert_eq!(sink.len(), 0);
+        release_tx.send(()).expect("release the filter");
+        assert!(
+            sink.shutdown(Instant::now() + Duration::from_secs(2)).await,
+            "cleared entry must not mark the sink unclean"
+        );
     }
 
     #[tokio::test]
@@ -2654,8 +2833,8 @@ mod tests {
             .expect("dispatcher must terminate after filter release")
             .expect("dispatcher must not panic");
         for active in pumps {
-            let ActiveSub { sender, handle, .. } = active;
-            drop(sender);
+            let ActiveSub { delivery, handle } = active;
+            delivery.close_sender();
             tokio::time::timeout(Duration::from_secs(2), handle)
                 .await
                 .expect("subscriber pump must terminate after filter release")
@@ -3179,6 +3358,82 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_sink_log_limiter_removes_subscriber_state_on_remove_and_clear()
+     {
+        let mut sink =
+            test_sink_new::<()>("limiter-remove", None).expect("valid sink");
+        for id in ["removed", "kept"] {
+            sink.add(
+                id,
+                CountingSubscriber {
+                    count: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+            .expect("subscriber registration");
+            let _ = sink.inner.limiter.record(
+                Some(id),
+                LogCategory::QueueClosed,
+                &"closed",
+            );
+        }
+        {
+            let state = sink.inner.limiter.state.lock().unwrap();
+            assert!(state.subscribers.contains_key("removed"));
+            assert!(state.subscribers.contains_key("kept"));
+        }
+
+        sink.remove_entry("removed").expect("entry exists");
+        {
+            let state = sink.inner.limiter.state.lock().unwrap();
+            assert!(
+                !state.subscribers.contains_key("removed"),
+                "removed subscriber must not stay in the log limiter"
+            );
+            assert!(
+                state.subscribers.contains_key("kept"),
+                "other subscribers must keep their diagnostics"
+            );
+        }
+
+        sink.clear();
+        assert!(
+            sink.inner
+                .limiter
+                .state
+                .lock()
+                .unwrap()
+                .subscribers
+                .is_empty(),
+            "clear must remove every subscriber from the log limiter"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sink_log_limiter_drains_hashmap_capacity() {
+        let limiter = SinkLogLimiter::new(Duration::from_secs(1));
+        for index in 0..512 {
+            let id = format!("sub-{index}");
+            let _ = limiter.record(
+                Some(&id),
+                LogCategory::QueueFull,
+                &"queue full",
+            );
+        }
+        assert!(
+            limiter.state.lock().unwrap().subscribers.capacity() >= 512,
+            "realistic burst should allocate substantial capacity"
+        );
+        let _ = limiter.flush();
+        let state = limiter.state.lock().unwrap();
+        assert!(state.subscribers.is_empty());
+        assert_eq!(
+            state.subscribers.capacity(),
+            0,
+            "draining must release the peak hashmap capacity"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_sink_log_limiter_queue_full_summary() {
         let (writer, dispatch) = capture_dispatch();
@@ -3413,6 +3668,15 @@ mod prometheus_tests {
 
     struct FailingSubscriber;
 
+    struct NoopSubscriber;
+
+    #[async_trait]
+    impl Subscriber<()> for NoopSubscriber {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
     #[async_trait]
     impl Subscriber<()> for FailingSubscriber {
         async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
@@ -3491,6 +3755,66 @@ mod prometheus_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_remove_entry_while_snapshot_in_flight_does_not_count_closed()
+    {
+        let metrics = Arc::new(ActorMetrics::new());
+        let mut sink = Sink::with_buffer_and_metrics(
+            "removed-inflight",
+            None,
+            16,
+            ActorPath::from("/user/test"),
+            Arc::from("TestSink"),
+            true,
+            Some(Arc::clone(&metrics)),
+        )
+        .expect("valid sink");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let entered_filter = Arc::clone(&entered);
+        let release_filter = Arc::clone(&release_rx);
+        let entry = SinkEntry::new("inflight", NoopSubscriber).filter(
+            move |_event: &()| {
+                entered_filter.notify_one();
+                let _ = release_filter.lock().unwrap().recv();
+                true
+            },
+        );
+        sink.add_entry(entry).expect("valid entry");
+        sink.send(Arc::new(()));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("filter must observe the in-flight event");
+
+        sink.remove_entry("inflight").expect("registered");
+        release_tx.send(()).expect("release filter");
+        assert!(
+            sink.shutdown(Instant::now() + Duration::from_secs(2)).await,
+            "intentional removal must not dirty the sink"
+        );
+
+        let aggregate = metrics
+            .sink_events_dropped_total
+            .get_or_create(&SinkDropLabels {
+                scope: Arc::from("user"),
+                actor_type: Arc::from("TestSink"),
+                sink_name: "removed-inflight".to_owned(),
+                reason: "closed",
+            })
+            .get();
+        let detail = metrics
+            .sink_events_dropped_detail_total
+            .get_or_create(&SinkDropDetailLabels {
+                path: "/user/test".to_owned(),
+                sink_name: "removed-inflight".to_owned(),
+                reason: "closed",
+            })
+            .get();
+        assert_eq!(aggregate, 0, "removed entry must not count closed drops");
+        assert_eq!(detail, 0, "removed entry must not count closed detail");
     }
 
     #[tokio::test]

@@ -2343,15 +2343,144 @@ impl tracing::Subscriber for LogCapture {
             text: String::new(),
         };
         event.record(&mut visitor);
+        let level = event.metadata().level();
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(visitor.text);
+            .push(format!("{level} {}", visitor.text));
     }
 
     fn enter(&self, _span: &tracing::span::Id) {}
 
     fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[derive(Debug, Clone)]
+enum QuietAskMsg {
+    Block,
+    Probe,
+}
+
+impl Message for QuietAskMsg {}
+
+#[derive(Clone)]
+struct QuietAskActor {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl NotPersistentActor for QuietAskActor {}
+
+#[async_trait]
+impl Actor for QuietAskActor {
+    type Message = QuietAskMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("QuietAskActor", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for QuietAskActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        message: QuietAskMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        if matches!(message, QuietAskMsg::Block) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[test_log::test]
+fn dropped_ask_receivers_do_not_emit_error_events() {
+    let capture = LogCapture::default();
+    let dispatch = tracing::Dispatch::new(capture.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    tracing::dispatcher::with_default(&dispatch, || {
+        runtime.block_on(async {
+            let (system, mut runner) = ActorSystem::create(
+                CancellationToken::new(),
+                CancellationToken::new(),
+            );
+            let runner_handle = tokio::spawn(async move { runner.run().await });
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let actor = system
+                .create_root_actor(
+                    "quiet-ask",
+                    QuietAskActor {
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let first = {
+                let actor = actor.clone();
+                tokio::spawn(async move {
+                    actor
+                        .ask_timeout(
+                            QuietAskMsg::Block,
+                            Duration::from_millis(50),
+                        )
+                        .await
+                })
+            };
+            notified(&entered, "blocking handler must start").await;
+            let first = tokio::time::timeout(TEST_TIMEOUT, first)
+                .await
+                .expect("ask timeout task must finish")
+                .expect("ask timeout task must not panic");
+            assert!(matches!(first, Err(Error::Timeout { .. })));
+
+            // Queue a second ask behind the blocked handler; its receiver is
+            // dropped when the timeout expires and shutdown drains the message.
+            let second = actor
+                .ask_timeout(QuietAskMsg::Probe, Duration::from_millis(20))
+                .await;
+            assert!(matches!(second, Err(Error::Timeout { .. })));
+
+            actor.tell_stop().await;
+            release.notify_one();
+            tokio::time::timeout(TEST_TIMEOUT, actor.closed())
+                .await
+                .expect("actor must stop");
+            system.stop_system();
+            let reason = tokio::time::timeout(TEST_TIMEOUT, runner_handle)
+                .await
+                .expect("system runner must finish")
+                .expect("system runner must not panic");
+            assert_eq!(reason, ShutdownReason::Graceful);
+
+            let events = capture
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            assert!(
+                events.iter().all(|event| !event.starts_with("ERROR")),
+                "timed-out asks and drained responses must not log ERROR: \
+                 {events:?}"
+            );
+        });
+    });
 }
 
 #[test_log::test]

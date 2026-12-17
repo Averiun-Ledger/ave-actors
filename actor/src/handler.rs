@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 
-use tracing::error;
+use tracing::trace;
 
 /// Identity of one timer delivery, checked again by the receiving runner.
 #[derive(Clone)]
@@ -227,7 +227,7 @@ impl<A: Actor + Handler<A>> Envelope<A> {
         };
         let Some(r) = rsvp else { return };
         if r.send(Err(Error::ActorStopped)).is_err() {
-            error!("Failed to send ActorStopped response to caller");
+            trace!("Ask caller is no longer waiting for ActorStopped");
         }
     }
 
@@ -240,7 +240,7 @@ impl<A: Actor + Handler<A>> Envelope<A> {
             && let Some(r) = rsvp.take()
             && r.send(Err(err)).is_err()
         {
-            error!("Failed to send error response back to caller");
+            trace!("Ask caller is no longer waiting for an error response");
         }
     }
 
@@ -300,7 +300,7 @@ impl<A: Actor + Handler<A>> Envelope<A> {
                     && let Some(r) = rsvp.take()
                     && r.send(result).is_err()
                 {
-                    error!("Failed to send response back to caller");
+                    trace!("Ask caller is no longer waiting for a response");
                 }
                 outcome
             }
@@ -362,9 +362,6 @@ where
     sender: MailboxSender<A>,
     /// Strategy to apply when the mailbox is full.
     strategy: OverflowStrategy,
-    /// The path of the actor this helper targets.
-    #[cfg(feature = "prometheus")]
-    path: ActorPath,
     /// Cached root scope used as a Prometheus label.
     #[cfg(feature = "prometheus")]
     scope: Arc<str>,
@@ -374,13 +371,16 @@ where
     /// Optional Prometheus metrics collection shared by the actor system.
     #[cfg(feature = "prometheus")]
     metrics: Option<Arc<crate::metrics::ActorMetrics>>,
+    /// Pre-resolved opt-in mailbox detail counters for this actor.
+    #[cfg(feature = "prometheus")]
+    detail: Option<crate::metrics::MailboxDetailMetricHandles>,
 }
 
 impl<A> HandleHelper<A>
 where
     A: Actor + Handler<A>,
 {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         sender: MailboxSender<A>,
         strategy: OverflowStrategy,
         #[cfg(feature = "prometheus")] path: ActorPath,
@@ -390,19 +390,62 @@ where
             Arc<crate::metrics::ActorMetrics>,
         >,
     ) -> Self {
+        #[cfg(feature = "prometheus")]
+        let detail =
+            metrics
+                .as_ref()
+                .filter(|_| A::detailed_metrics())
+                .map(|metrics| {
+                    crate::metrics::MailboxDetailMetricHandles::new(
+                        metrics, &path,
+                    )
+                });
         Self {
             sender,
             strategy,
-            #[cfg(feature = "prometheus")]
-            path,
             #[cfg(feature = "prometheus")]
             scope,
             #[cfg(feature = "prometheus")]
             actor_type,
             #[cfg(feature = "prometheus")]
             metrics,
+            #[cfg(feature = "prometheus")]
+            detail,
         }
     }
+
+    #[cfg(feature = "prometheus")]
+    fn record_mailbox_dropped(&self, reason: &'static str) {
+        if let Some(metrics) = &self.metrics {
+            metrics.inc_mailbox_dropped(
+                Arc::clone(&self.scope),
+                Arc::clone(&self.actor_type),
+                reason,
+            );
+            if let Some(detail) = &self.detail {
+                detail.inc_dropped(reason);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "prometheus"))]
+    const fn record_mailbox_dropped(&self, _reason: &'static str) {}
+
+    #[cfg(feature = "prometheus")]
+    fn record_mailbox_full(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.inc_mailbox_full(
+                Arc::clone(&self.scope),
+                Arc::clone(&self.actor_type),
+            );
+            if let Some(detail) = &self.detail {
+                detail.inc_full();
+            }
+        }
+    }
+
+    #[cfg(not(feature = "prometheus"))]
+    const fn record_mailbox_full(&self) {}
 
     /// Sends a message to the actor without expecting a response
     /// (fire-and-forget).
@@ -454,35 +497,12 @@ where
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(envelope)) => {
                 envelope.complete_dropped_timer();
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = &self.metrics {
-                    m.inc_mailbox_dropped(
-                        Arc::clone(&self.scope),
-                        Arc::clone(&self.actor_type),
-                        "overflow_drop",
-                    );
-                    if A::detailed_metrics() {
-                        m.inc_mailbox_dropped_detailed(
-                            &self.path,
-                            "overflow_drop",
-                        );
-                    }
-                }
+                self.record_mailbox_dropped("overflow_drop");
                 Err(Error::MailboxFull)
             }
             Err(mpsc::error::TrySendError::Closed(envelope)) => {
                 envelope.complete_dropped_timer();
-                #[cfg(feature = "prometheus")]
-                if let Some(m) = &self.metrics {
-                    m.inc_mailbox_dropped(
-                        Arc::clone(&self.scope),
-                        Arc::clone(&self.actor_type),
-                        "closed",
-                    );
-                    if A::detailed_metrics() {
-                        m.inc_mailbox_dropped_detailed(&self.path, "closed");
-                    }
-                }
+                self.record_mailbox_dropped("closed");
                 Err(Error::ActorStopped)
             }
         }
@@ -500,17 +520,7 @@ where
         message: A::Message,
     ) -> Result<(), Error> {
         let permit = self.sender.reserve().await.map_err(|_| {
-            #[cfg(feature = "prometheus")]
-            if let Some(m) = &self.metrics {
-                m.inc_mailbox_dropped(
-                    Arc::clone(&self.scope),
-                    Arc::clone(&self.actor_type),
-                    "closed",
-                );
-                if A::detailed_metrics() {
-                    m.inc_mailbox_dropped_detailed(&self.path, "closed");
-                }
-            }
+            self.record_mailbox_dropped("closed");
             Error::ActorStopped
         })?;
         permit.send(Envelope::tell(message, sender, MessageMetadata::root()));
@@ -553,19 +563,7 @@ where
                 let permit = match permit {
                     Ok(permit) => permit,
                     Err(_) => {
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_mailbox_dropped(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                                "closed",
-                            );
-                            if A::detailed_metrics() {
-                                m.inc_mailbox_dropped_detailed(
-                                    &self.path, "closed",
-                                );
-                            }
-                        }
+                        self.record_mailbox_dropped("closed");
                         return Err(Error::ActorStopped);
                     }
                 };
@@ -601,20 +599,7 @@ where
                     Ok(()) => Ok(()),
                     Err(mpsc::error::TrySendError::Full(envelope)) => {
                         envelope.complete_dropped_timer();
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_mailbox_dropped(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                                "overflow_drop",
-                            );
-                            if A::detailed_metrics() {
-                                m.inc_mailbox_dropped_detailed(
-                                    &self.path,
-                                    "overflow_drop",
-                                );
-                            }
-                        }
+                        self.record_mailbox_dropped("overflow_drop");
                         tracing::debug!(
                             strategy = ?self.strategy,
                             "Mailbox full, dropping message"
@@ -622,19 +607,7 @@ where
                         Ok(())
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_mailbox_dropped(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                                "closed",
-                            );
-                            if A::detailed_metrics() {
-                                m.inc_mailbox_dropped_detailed(
-                                    &self.path, "closed",
-                                );
-                            }
-                        }
+                        self.record_mailbox_dropped("closed");
                         Err(Error::ActorStopped)
                     }
                 }
@@ -649,32 +622,11 @@ where
                     Ok(()) => Ok(()),
                     Err(mpsc::error::TrySendError::Full(envelope)) => {
                         envelope.complete_dropped_timer();
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_mailbox_full(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                            );
-                            if A::detailed_metrics() {
-                                m.inc_mailbox_full_detailed(&self.path);
-                            }
-                        }
+                        self.record_mailbox_full();
                         Err(Error::MailboxFull)
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_mailbox_dropped(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                                "closed",
-                            );
-                            if A::detailed_metrics() {
-                                m.inc_mailbox_dropped_detailed(
-                                    &self.path, "closed",
-                                );
-                            }
-                        }
+                        self.record_mailbox_dropped("closed");
                         Err(Error::ActorStopped)
                     }
                 }
@@ -731,19 +683,7 @@ where
                 let permit = match self.sender.reserve().await {
                     Ok(permit) => permit,
                     Err(_) => {
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_mailbox_dropped(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                                "closed",
-                            );
-                            if A::detailed_metrics() {
-                                m.inc_mailbox_dropped_detailed(
-                                    &self.path, "closed",
-                                );
-                            }
-                        }
+                        self.record_mailbox_dropped("closed");
                         return Err(Error::ActorStopped);
                     }
                 };
@@ -764,32 +704,11 @@ where
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(envelope)) => {
                         envelope.complete_dropped_timer();
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_mailbox_full(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                            );
-                            if A::detailed_metrics() {
-                                m.inc_mailbox_full_detailed(&self.path);
-                            }
-                        }
+                        self.record_mailbox_full();
                         return Err(Error::MailboxFull);
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                        #[cfg(feature = "prometheus")]
-                        if let Some(m) = &self.metrics {
-                            m.inc_mailbox_dropped(
-                                Arc::clone(&self.scope),
-                                Arc::clone(&self.actor_type),
-                                "closed",
-                            );
-                            if A::detailed_metrics() {
-                                m.inc_mailbox_dropped_detailed(
-                                    &self.path, "closed",
-                                );
-                            }
-                        }
+                        self.record_mailbox_dropped("closed");
                         return Err(Error::ActorStopped);
                     }
                 }
@@ -808,13 +727,13 @@ where
             sender: self.sender.clone(),
             strategy: self.strategy,
             #[cfg(feature = "prometheus")]
-            path: self.path.clone(),
-            #[cfg(feature = "prometheus")]
             scope: Arc::clone(&self.scope),
             #[cfg(feature = "prometheus")]
             actor_type: Arc::clone(&self.actor_type),
             #[cfg(feature = "prometheus")]
             metrics: self.metrics.clone(),
+            #[cfg(feature = "prometheus")]
+            detail: self.detail.clone(),
         }
     }
 }

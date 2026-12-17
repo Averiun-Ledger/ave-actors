@@ -7,7 +7,7 @@ use crate::{
     selection::{ActorSelection, CompiledPattern},
 };
 
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use tracing::{Instrument, Span, debug, error, warn};
@@ -18,7 +18,7 @@ use std::{
     any::Any,
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -213,9 +213,9 @@ impl ActorSystem {
         crash_token: CancellationToken,
     ) -> (SystemRef, SystemRunner) {
         let config = ActorSystemConfig::default();
-        let (system, shutdown_complete, shutdown_reason) =
+        let (system, shutdown) =
             SystemRef::new(config, graceful_token, crash_token);
-        let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
+        let runner = SystemRunner::new(shutdown);
         (system, runner)
     }
 
@@ -229,9 +229,9 @@ impl ActorSystem {
         config: ActorSystemConfig,
     ) -> Result<(SystemRef, SystemRunner), Error> {
         config.validate()?;
-        let (system, shutdown_complete, shutdown_reason) =
+        let (system, shutdown) =
             SystemRef::new(config, graceful_token, crash_token);
-        let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
+        let runner = SystemRunner::new(shutdown);
         Ok((system, runner))
     }
 
@@ -248,11 +248,38 @@ impl ActorSystem {
         let config = ActorSystemConfig::default();
         let metrics = Arc::new(crate::metrics::ActorMetrics::new());
         metrics.register_into(registry);
-        let (mut system, shutdown_complete, shutdown_reason) =
+        let (mut system, shutdown) =
             SystemRef::new(config, graceful_token, crash_token);
         system.actor_metrics = Some(metrics);
-        let runner = SystemRunner::new(shutdown_complete, shutdown_reason);
+        let runner = SystemRunner::new(shutdown);
         (system, runner)
+    }
+}
+
+/// Waits briefly for an unsuccessful startup's cleanup to release the path.
+///
+/// Cleanup can be blocked by synchronous user code or a descendant without a
+/// stop timeout. Returning after a bounded wait keeps actor creation
+/// responsive; the path stays reserved until the cleanup guard actually
+/// finishes.
+async fn wait_for_startup_cleanup(
+    path: &ActorPath,
+    stop_handle: &StopHandle,
+) -> bool {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        stop_handle.sender().closed(),
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(_) => {
+            warn!(
+                path = %path,
+                "Actor startup cleanup is pending; path remains reserved"
+            );
+            false
+        }
     }
 }
 
@@ -265,6 +292,30 @@ pub enum SystemEvent {
 }
 
 type WatcherTargets = HashSet<(ActorPath, ActorInstanceId)>;
+
+/// Keeps the system background task alive while any public owner exists.
+///
+/// `SystemRef` clones and `SystemRunner` share this value. When the last one
+/// is dropped without stopping the system, `Drop` cancels the internal token
+/// so the background shutdown task can exit instead of waiting forever.
+struct SystemLifecycle {
+    abandon: CancellationToken,
+    shutting_down: Arc<AtomicBool>,
+}
+
+impl Drop for SystemLifecycle {
+    fn drop(&mut self) {
+        self.abandon.cancel();
+    }
+}
+
+/// Shared shutdown completion state owned by [`SystemRunner`].
+pub(crate) struct SystemShutdown {
+    completion: watch::Receiver<Option<ShutdownReason>>,
+    lifecycle: Arc<SystemLifecycle>,
+    #[cfg(test)]
+    abandon_probe: Arc<tokio::sync::Notify>,
+}
 
 /// Cloneable, thread-safe handle to the actor system.
 ///
@@ -323,8 +374,9 @@ pub struct SystemRef {
     graceful_token: CancellationToken,
     /// Cancelled by an actor on unrecoverable failure. Exit code 1.
     crash_token: CancellationToken,
-    /// Set as soon as shutdown begins; blocks creation of new actors.
-    shutting_down: Arc<AtomicBool>,
+    /// Shared shutdown flag and ownership guard; cancels the background task
+    /// if every system handle and the runner are dropped without shutdown.
+    lifecycle: Arc<SystemLifecycle>,
     /// Optional Prometheus metrics collection shared by all actors in the
     /// system.  Only present when the `prometheus` feature is enabled.
     #[cfg(feature = "prometheus")]
@@ -340,7 +392,7 @@ impl SystemRef {
         config: ActorSystemConfig,
         graceful_token: CancellationToken,
         crash_token: CancellationToken,
-    ) -> (Self, oneshot::Receiver<()>, Arc<OnceLock<ShutdownReason>>) {
+    ) -> (Self, SystemShutdown) {
         let root_senders = Arc::new(RwLock::new(HashMap::<
             ActorPath,
             (ActorInstanceId, StopHandle),
@@ -351,22 +403,38 @@ impl SystemRef {
         let (system_event_sender, _) =
             broadcast::channel::<SystemEvent>(config.system_event_buffer_size);
         let shutting_down = Arc::new(AtomicBool::new(false));
+        let lifecycle = Arc::new(SystemLifecycle {
+            abandon: CancellationToken::new(),
+            shutting_down: Arc::clone(&shutting_down),
+        });
+        let abandon_token = lifecycle.abandon.clone();
         let root_sender_clone = root_senders.clone();
         let system_event_sender_clone = system_event_sender.clone();
-        let shutting_down_clone = shutting_down.clone();
+        let shutting_down_clone = shutting_down;
         let graceful_clone = graceful_token.clone();
         let crash_clone = crash_token.clone();
-        let reason_cell = Arc::new(OnceLock::new());
-        let reason_cell_clone = reason_cell.clone();
-        let (shutdown_complete_tx, shutdown_complete_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(None::<ShutdownReason>);
+        #[cfg(test)]
+        let abandon_probe = Arc::new(tokio::sync::Notify::new());
+        #[cfg(test)]
+        let abandon_probe_clone = Arc::clone(&abandon_probe);
 
         tokio::spawn(async move {
             // Crash wins when both tokens are cancelled: choose the reason
             // once and share it with the event and the runner return value.
-            let mut reason = tokio::select! {
+            let reason = tokio::select! {
                 biased;
-                _ = crash_clone.cancelled()   => ShutdownReason::Crash,
-                _ = graceful_clone.cancelled() => ShutdownReason::Graceful,
+                _ = crash_clone.cancelled()   => Some(ShutdownReason::Crash),
+                _ = graceful_clone.cancelled() => Some(ShutdownReason::Graceful),
+                _ = abandon_token.cancelled() => {
+                    debug!("Actor system dropped without shutdown");
+                    #[cfg(test)]
+                    abandon_probe_clone.notify_one();
+                    None
+                }
+            };
+            let Some(mut reason) = reason else {
+                return;
             };
             shutting_down_clone.store(true, Ordering::SeqCst);
             let root_senders = {
@@ -402,12 +470,11 @@ impl SystemRef {
             if !all_clean && reason != ShutdownReason::Crash {
                 reason = ShutdownReason::Incomplete;
             }
-            let _ = reason_cell_clone.set(reason.clone());
             debug!(reason = ?reason, "Actor system stopped");
 
-            let _ =
-                system_event_sender_clone.send(SystemEvent::StopSystem(reason));
-            let _ = shutdown_complete_tx.send(());
+            let _ = system_event_sender_clone
+                .send(SystemEvent::StopSystem(reason.clone()));
+            shutdown_tx.send_replace(Some(reason));
         });
 
         (
@@ -428,18 +495,22 @@ impl SystemRef {
                 registry_cleanup_pause: Arc::new(Mutex::new(None)),
                 name_resolution_pause: Arc::new(Mutex::new(None)),
                 config,
-                shutting_down,
+                lifecycle: Arc::clone(&lifecycle),
                 #[cfg(feature = "prometheus")]
                 actor_metrics: None,
                 interceptors: Arc::new(std::sync::RwLock::new(Vec::new())),
             },
-            shutdown_complete_rx,
-            reason_cell,
+            SystemShutdown {
+                completion: shutdown_rx,
+                lifecycle,
+                #[cfg(test)]
+                abandon_probe,
+            },
         )
     }
 
     fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
+        self.lifecycle.shutting_down.load(Ordering::SeqCst)
             || self.graceful_token.is_cancelled()
             || self.crash_token.is_cancelled()
     }
@@ -644,12 +715,12 @@ impl SystemRef {
                 error!(path = %path, error = %err, "Actor runner failed to initialize");
                 // The runner has already entered its terminal path. Its guard
                 // owns descendant/resource cleanup and releases the path last.
-                stop_handle.sender().closed().await;
+                wait_for_startup_cleanup(&path, &stop_handle).await;
                 Err(err)
             }
             Ok(Err(e)) => {
                 error!(path = %path, error = %e, "Failed to receive initialization signal");
-                stop_handle.sender().closed().await;
+                wait_for_startup_cleanup(&path, &stop_handle).await;
                 Err(Error::FunctionalCritical {
                     description: e.to_string(),
                 })
@@ -671,17 +742,8 @@ impl SystemRef {
                         path = %path,
                         "Actor startup is still blocked; path remains reserved"
                     );
-                } else if tokio::time::timeout(
-                    std::time::Duration::from_secs(1),
-                    stop_handle.sender().closed(),
-                )
-                .await
-                .is_err()
-                {
-                    warn!(
-                        path = %path,
-                        "Actor startup cleanup is pending; path remains reserved"
-                    );
+                } else {
+                    let _ = wait_for_startup_cleanup(&path, &stop_handle).await;
                 }
                 Err(Error::Timeout { duration: timeout })
             }
@@ -1266,13 +1328,13 @@ impl SystemRef {
     /// [`SystemRunner::run`] returns [`ShutdownReason::Graceful`], or
     /// [`ShutdownReason::Incomplete`] if a runner misses its stop deadline.
     pub fn stop_system(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        self.lifecycle.shutting_down.store(true, Ordering::SeqCst);
         self.graceful_token.cancel();
     }
 
     /// Initiates a crash shutdown, causing [`SystemRunner::run`] to return [`ShutdownReason::Crash`] with exit code 1.
     pub fn crash_system(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        self.lifecycle.shutting_down.store(true, Ordering::SeqCst);
         self.crash_token.cancel();
     }
 
@@ -1424,47 +1486,51 @@ impl SystemRef {
     }
 
     /// Removes the helper stored under `name` and returns it, or `None` if not
-    /// found or if the type does not match.
+    /// found or if the type does not match. A type mismatch leaves the stored
+    /// helper untouched.
     pub fn remove_helper<H>(&self, name: &str) -> Option<H>
     where
         H: Any + Send + Sync + 'static,
     {
-        self.helpers.remove(name).and_then(|(_key, any)| {
-            any.downcast::<H>().ok().map(|boxed| *boxed)
-        })
+        self.helpers
+            .remove_if(name, |_, any| any.downcast_ref::<H>().is_some())
+            .and_then(|(_key, any)| {
+                any.downcast::<H>().ok().map(|boxed| *boxed)
+            })
     }
 }
 
 /// Drives the actor system event loop; block on [`SystemRunner::run`] to keep the system alive until shutdown.
 pub struct SystemRunner {
-    /// Fires once the shutdown task has stopped all root actors and released
-    /// all system resources.
-    shutdown_complete: Option<oneshot::Receiver<()>>,
-    /// Reason chosen once by the shutdown task.
-    shutdown_reason: Arc<OnceLock<ShutdownReason>>,
+    shutdown: SystemShutdown,
 }
 
 impl SystemRunner {
-    pub(crate) const fn new(
-        shutdown_complete: oneshot::Receiver<()>,
-        shutdown_reason: Arc<OnceLock<ShutdownReason>>,
-    ) -> Self {
-        Self {
-            shutdown_complete: Some(shutdown_complete),
-            shutdown_reason,
-        }
+    pub(crate) const fn new(shutdown: SystemShutdown) -> Self {
+        Self { shutdown }
     }
 
     /// Runs the system event loop until shutdown, returning the [`ShutdownReason`] for use as a process exit code.
+    ///
+    /// The future is cancel-safe: dropping a pending `run` call does not lose
+    /// the shutdown notification, and a later call observes the same final
+    /// reason. Repeated calls after completion also return that reason.
     pub async fn run(&mut self) -> ShutdownReason {
         debug!("Running actor system");
-        if let Some(rx) = self.shutdown_complete.take() {
-            let _ = rx.await;
+        let _system_lifecycle = &self.shutdown.lifecycle;
+        let mut completion = self.shutdown.completion.clone();
+        loop {
+            let current = {
+                let value = completion.borrow();
+                value.as_ref().cloned()
+            };
+            if let Some(reason) = current {
+                return reason;
+            }
+            if completion.changed().await.is_err() {
+                return ShutdownReason::Incomplete;
+            }
         }
-        self.shutdown_reason
-            .get()
-            .cloned()
-            .unwrap_or(ShutdownReason::Incomplete)
     }
 }
 #[cfg(test)]
@@ -1537,6 +1603,54 @@ mod tests {
         });
         let reason = runner.run().await;
         assert_eq!(reason, ShutdownReason::Graceful);
+    }
+
+    #[test(tokio::test)]
+    async fn test_system_runner_run_is_cancel_safe() {
+        let graceful = CancellationToken::new();
+        let crash = CancellationToken::new();
+        let (system, mut runner) =
+            ActorSystem::create(graceful.clone(), crash.clone());
+
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                runner.run()
+            )
+            .await
+            .is_err(),
+            "first run call should still be pending before shutdown"
+        );
+        system.stop_system();
+        let reason = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            runner.run(),
+        )
+        .await
+        .expect("second run call must wait for the real shutdown")
+        .to_owned();
+        assert_eq!(reason, ShutdownReason::Graceful);
+        assert_eq!(runner.run().await, ShutdownReason::Graceful);
+    }
+
+    #[test(tokio::test)]
+    async fn test_dropping_all_owners_stops_background_task() {
+        let (system, shutdown) = SystemRef::new(
+            ActorSystemConfig::default(),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        let abandon_probe = Arc::clone(&shutdown.abandon_probe);
+        let runner = SystemRunner::new(shutdown);
+
+        drop(system);
+        drop(runner);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            abandon_probe.notified(),
+        )
+        .await
+        .expect("background task must stop when system and runner are dropped");
     }
 
     #[test(tokio::test)]

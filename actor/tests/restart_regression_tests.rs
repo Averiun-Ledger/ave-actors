@@ -658,6 +658,114 @@ fn spawn_system() -> ActorSystemRefHandle {
     ActorSystemRefHandle { system, runner }
 }
 
+#[derive(Clone)]
+struct BlockedStopChild {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl NotPersistentActor for BlockedStopChild {}
+
+#[async_trait]
+impl Actor for BlockedStopChild {
+    type Message = StartMessage;
+    type Response = StartResponse;
+    type Event = StartEvent;
+    type SinkEvent = Self::Event;
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("BlockedStopChild", id = %id)
+    }
+
+    fn stop_timeout() -> Option<Duration> {
+        None
+    }
+
+    async fn pre_stop(
+        &mut self,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for BlockedStopChild {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: StartMessage,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<StartResponse, Error> {
+        Ok(StartResponse::Pong)
+    }
+}
+
+#[derive(Clone)]
+struct FailingStartWithChild {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl NotPersistentActor for FailingStartWithChild {}
+
+#[async_trait]
+impl Actor for FailingStartWithChild {
+    type Message = StartMessage;
+    type Response = StartResponse;
+    type Event = StartEvent;
+    type SinkEvent = Self::Event;
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("FailingStartWithChild", id = %id)
+    }
+
+    fn startup_timeout() -> Option<Duration> {
+        Some(Duration::from_millis(50))
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        ctx.create_child(
+            "blocked-child",
+            BlockedStopChild {
+                entered: Arc::clone(&self.entered),
+                release: Arc::clone(&self.release),
+            },
+        )
+        .await?;
+        Err(Error::Functional {
+            description: "startup fails after creating a child".to_owned(),
+        })
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for FailingStartWithChild {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: StartMessage,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<StartResponse, Error> {
+        Ok(StartResponse::Pong)
+    }
+}
+
 #[test(tokio::test)]
 async fn test_cleanup_after_pre_start_failure_allows_recreate() {
     let harness = TestSystem::start();
@@ -666,7 +774,10 @@ async fn test_cleanup_after_pre_start_failure_allows_recreate() {
     let result = system
         .create_root_actor("reusable-name", AlwaysFailStartActor)
         .await;
-    assert!(result.is_err());
+    assert!(
+        matches!(result, Err(Error::FunctionalCritical { .. })),
+        "pre_start error must be returned to the caller, got {result:?}"
+    );
 
     let actor_ref = system
         .create_root_actor("reusable-name", HealthyActor)
@@ -675,6 +786,64 @@ async fn test_cleanup_after_pre_start_failure_allows_recreate() {
 
     let response = actor_ref.ask(StartMessage::Ping).await.unwrap();
     assert_eq!(response, StartResponse::Pong);
+
+    assert_eq!(harness.shutdown().await, ShutdownReason::Graceful);
+}
+
+#[test(tokio::test)]
+async fn test_pre_start_error_waits_bounded_for_blocked_child_cleanup() {
+    let harness = TestSystem::start();
+    let system = harness.system().clone();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let creating = {
+        let system = system.clone();
+        let actor = FailingStartWithChild {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        tokio::spawn(async move {
+            system.create_root_actor("blocked-start", actor).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("parent cleanup must reach the blocking child's pre_stop");
+    let result = tokio::time::timeout(Duration::from_secs(3), creating)
+        .await
+        .expect("creation must return even though child cleanup is blocked")
+        .expect("creation task must not panic");
+    assert!(
+        matches!(result, Err(Error::Timeout { .. })),
+        "startup deadline must bound the blocked cleanup, got {result:?}"
+    );
+
+    let path = ActorPath::from("/user/blocked-start");
+    let duplicate = system
+        .create_root_actor("blocked-start", HealthyActor)
+        .await;
+    assert!(
+        matches!(duplicate, Err(Error::Exists { .. })),
+        "path must stay reserved until cleanup completes"
+    );
+    let old: ActorRef<FailingStartWithChild> = system
+        .get_actor(&path)
+        .await
+        .expect("blocked actor remains registered during cleanup");
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), old.closed())
+        .await
+        .expect("cleanup must finish after releasing the child");
+    assert!(matches!(
+        system.get_actor::<FailingStartWithChild>(&path).await,
+        Err(Error::NotFound { .. })
+    ));
+    let replacement = system
+        .create_root_actor("blocked-start", HealthyActor)
+        .await
+        .expect("path is reusable after full cleanup");
+    replacement.tell_stop().await;
 
     assert_eq!(harness.shutdown().await, ShutdownReason::Graceful);
 }
@@ -1974,4 +2143,238 @@ async fn test_sync_root_shutdown_is_incomplete_until_cleanup_finishes() {
             .await,
         Err(Error::NotFound { .. })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Forced restart resets retry state after an interrupted retry cycle
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ForcedRetryMsg {
+    Fault,
+    Ping,
+}
+
+impl Message for ForcedRetryMsg {}
+
+#[derive(Clone)]
+struct ForcedRetryChild {
+    pre_restart_calls: Arc<AtomicUsize>,
+    first_failure: Arc<Notify>,
+    trigger_fault: Arc<Notify>,
+}
+
+impl NotPersistentActor for ForcedRetryChild {}
+
+#[async_trait]
+impl Actor for ForcedRetryChild {
+    type Message = ForcedRetryMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ForcedRetryChild", id = %id)
+    }
+
+    fn supervision_strategy() -> SupervisionStrategy {
+        SupervisionStrategy::Retry(Strategy::Interval(IntervalStrategy::new(
+            2,
+            Duration::from_millis(20),
+        )))
+    }
+
+    async fn pre_restart(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        let call = self.pre_restart_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 1 {
+            let parent = ctx.get_parent::<ForcedRetryParent>().await?;
+            let trigger = Arc::clone(&self.trigger_fault);
+            tokio::spawn(async move {
+                trigger.notified().await;
+                let _ = parent
+                    .emit_fail(Error::Functional {
+                        description: "interrupt retry backoff".to_owned(),
+                    })
+                    .await;
+            });
+            self.first_failure.notify_one();
+            return Err(Error::Functional {
+                description: "first restart attempt fails".to_owned(),
+            });
+        }
+        if call == 2 {
+            Ok(())
+        } else {
+            Err(Error::Functional {
+                description: format!("restart attempt {call} fails"),
+            })
+        }
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ForcedRetryChild {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        message: ForcedRetryMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        if matches!(message, ForcedRetryMsg::Fault)
+            && let Ok(parent) = ctx.get_parent::<ForcedRetryParent>().await
+        {
+            let _ = parent
+                .emit_fail(Error::Functional {
+                    description: "child fault".to_owned(),
+                })
+                .await;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct ForcedRetryParent {
+    pre_restart_calls: Arc<AtomicUsize>,
+    first_failure: Arc<Notify>,
+    trigger_fault: Arc<Notify>,
+    fault_decisions: Arc<AtomicUsize>,
+}
+
+impl NotPersistentActor for ForcedRetryParent {}
+
+#[async_trait]
+impl Actor for ForcedRetryParent {
+    type Message = ForcedRetryMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ForcedRetryParent", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        ctx.create_child(
+            "child",
+            ForcedRetryChild {
+                pre_restart_calls: Arc::clone(&self.pre_restart_calls),
+                first_failure: Arc::clone(&self.first_failure),
+                trigger_fault: Arc::clone(&self.trigger_fault),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ForcedRetryParent {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _message: ForcedRetryMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn on_child_fault(
+        &mut self,
+        _error: Error,
+        _ctx: &mut ActorContext<Self>,
+    ) -> ChildAction {
+        let decision = self.fault_decisions.fetch_add(1, Ordering::SeqCst);
+        if decision == 1 {
+            ChildAction::Restart
+        } else {
+            ChildAction::Delegate
+        }
+    }
+}
+
+#[test(tokio::test)]
+async fn forced_restart_restores_full_retry_budget_and_clears_failure_state() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let pre_restart_calls = Arc::new(AtomicUsize::new(0));
+    let first_failure = Arc::new(Notify::new());
+    let trigger_fault = Arc::new(Notify::new());
+    let fault_decisions = Arc::new(AtomicUsize::new(0));
+    let _parent = system
+        .create_root_actor(
+            "forced-retry-parent",
+            ForcedRetryParent {
+                pre_restart_calls: Arc::clone(&pre_restart_calls),
+                first_failure: Arc::clone(&first_failure),
+                trigger_fault: Arc::clone(&trigger_fault),
+                fault_decisions: Arc::clone(&fault_decisions),
+            },
+        )
+        .await
+        .unwrap();
+    let child: ActorRef<ForcedRetryChild> = system
+        .get_actor(&ActorPath::from("/user/forced-retry-parent/child"))
+        .await
+        .unwrap();
+
+    child.tell(ForcedRetryMsg::Fault).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), first_failure.notified())
+        .await
+        .expect("initial retry attempt must fail");
+    assert_eq!(pre_restart_calls.load(Ordering::SeqCst), 1);
+
+    // Inject a fault while the retry cycle is waiting in backoff; the parent
+    // answers this one with a forced restart.
+    trigger_fault.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if child.ask(ForcedRetryMsg::Ping).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("forced restart must bring the child back");
+    assert_eq!(pre_restart_calls.load(Ordering::SeqCst), 2);
+
+    // A later delegated fault must observe the full configured budget of two
+    // failed restart attempts rather than the pre-forced retry counter.
+    child.tell(ForcedRetryMsg::Fault).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !child.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("exhausted retry budget must stop the child");
+    assert_eq!(
+        pre_restart_calls.load(Ordering::SeqCst),
+        4,
+        "forced success must reset the retry counter to zero"
+    );
+    assert_eq!(
+        fault_decisions.load(Ordering::SeqCst),
+        3,
+        "parent should see two delegated faults and one forced fault"
+    );
+
+    harness.shutdown().await;
 }

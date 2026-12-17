@@ -259,7 +259,7 @@ impl ActorMetrics {
         );
         registry.register(
             "ave_actors_actor_active",
-            "Number of actors currently running",
+            "Number of live started actors, including supervised restarts and backoff",
             self.actor_active.clone(),
         );
         registry.register(
@@ -322,6 +322,9 @@ impl ActorMetrics {
 
     /// Records an actor failure with its path. Call only for actors opting
     /// in via `detailed_metrics`; the aggregate above always fires.
+    ///
+    /// This helper formats the path and resolves the metric family on every
+    /// call. The actor runtime pre-resolves the handles it uses per actor.
     pub fn inc_actor_failed_detailed(
         &self,
         path: &crate::ActorPath,
@@ -336,6 +339,9 @@ impl ActorMetrics {
     }
 
     /// Records that an actor was restarted with the given strategy.
+    ///
+    /// Normal retries use the supervision strategy name; a restart requested
+    /// by a parent's `ChildAction::Restart` uses `"Forced"`.
     pub fn inc_actor_restarted(
         &self,
         scope: impl Into<Arc<str>>,
@@ -407,7 +413,10 @@ impl ActorMetrics {
             .observe(seconds);
     }
 
-    /// Increments the number of currently active actors.
+    /// Increments the number of active actors.
+    ///
+    /// An actor stays active across supervised restarts and retry backoff;
+    /// the gauge decrements once when its runner finishes cleanup.
     pub fn inc_actor_active(
         &self,
         scope: impl Into<Arc<str>>,
@@ -450,6 +459,9 @@ impl ActorMetrics {
     }
 
     /// Records a mailbox-full event with its path (opt-in only).
+    ///
+    /// This helper formats the path and resolves the metric family on every
+    /// call. The actor runtime pre-resolves the handles it uses per actor.
     pub fn inc_mailbox_full_detailed(&self, path: &crate::ActorPath) {
         self.actor_mailbox_full_detail_total
             .get_or_create(&MailboxDetailLabels {
@@ -475,6 +487,9 @@ impl ActorMetrics {
     }
 
     /// Records a mailbox drop with its path (opt-in only).
+    ///
+    /// This helper formats the path and resolves the metric family on every
+    /// call. The actor runtime pre-resolves the handles it uses per actor.
     pub fn inc_mailbox_dropped_detailed(
         &self,
         path: &crate::ActorPath,
@@ -486,6 +501,132 @@ impl ActorMetrics {
                 reason,
             })
             .inc();
+    }
+}
+
+/// Pre-resolved opt-in mailbox detail counters for one actor.
+///
+/// The actor path and the static reasons are converted into metric labels
+/// once at actor creation; hot enqueue paths only increment cached counters.
+#[cfg(feature = "prometheus")]
+#[derive(Clone)]
+pub(crate) struct MailboxDetailMetricHandles {
+    full: Counter,
+    dropped_closed: Counter,
+    dropped_overflow: Counter,
+}
+
+#[cfg(feature = "prometheus")]
+impl MailboxDetailMetricHandles {
+    pub(crate) fn new(metrics: &ActorMetrics, path: &crate::ActorPath) -> Self {
+        let path = path.to_string();
+        let dropped = |reason: &'static str| {
+            metrics
+                .actor_mailbox_dropped_detail_total
+                .get_or_create(&MailboxDropDetailLabels {
+                    path: path.clone(),
+                    reason,
+                })
+                .clone()
+        };
+        Self {
+            full: metrics
+                .actor_mailbox_full_detail_total
+                .get_or_create(&MailboxDetailLabels { path: path.clone() })
+                .clone(),
+            dropped_closed: dropped("closed"),
+            dropped_overflow: dropped("overflow_drop"),
+        }
+    }
+
+    pub(crate) fn inc_full(&self) {
+        self.full.inc();
+    }
+
+    pub(crate) fn inc_dropped(&self, reason: &'static str) {
+        match reason {
+            "closed" => {
+                self.dropped_closed.inc();
+            }
+            "overflow_drop" => {
+                self.dropped_overflow.inc();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pre-resolved opt-in failure and drain counters for one actor runner.
+#[cfg(feature = "prometheus")]
+pub(crate) struct RunnerDetailMetricHandles {
+    failed_pre_start: Counter,
+    failed_fault: Counter,
+    failed_pre_restart: Counter,
+    drain_discard: Counter,
+    drain_timeout: Counter,
+    drain_panic: Counter,
+}
+
+#[cfg(feature = "prometheus")]
+impl RunnerDetailMetricHandles {
+    pub(crate) fn new(metrics: &ActorMetrics, path: &crate::ActorPath) -> Self {
+        let path = path.to_string();
+        let failed = |phase: &'static str| {
+            metrics
+                .actor_failed_detail_total
+                .get_or_create(&ActorFailureDetailLabels {
+                    path: path.clone(),
+                    phase,
+                })
+                .clone()
+        };
+        let dropped = |reason: &'static str| {
+            metrics
+                .actor_mailbox_dropped_detail_total
+                .get_or_create(&MailboxDropDetailLabels {
+                    path: path.clone(),
+                    reason,
+                })
+                .clone()
+        };
+        Self {
+            failed_pre_start: failed("pre_start"),
+            failed_fault: failed("fault"),
+            failed_pre_restart: failed("pre_restart"),
+            drain_discard: dropped("drain_discard"),
+            drain_timeout: dropped("drain_timeout"),
+            drain_panic: dropped("drain_panic"),
+        }
+    }
+
+    pub(crate) fn inc_failed(&self, phase: &'static str) {
+        match phase {
+            "pre_start" => {
+                self.failed_pre_start.inc();
+            }
+            "fault" => {
+                self.failed_fault.inc();
+            }
+            "pre_restart" => {
+                self.failed_pre_restart.inc();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn inc_dropped(&self, reason: &'static str) {
+        match reason {
+            "drain_discard" => {
+                self.drain_discard.inc();
+            }
+            "drain_timeout" => {
+                self.drain_timeout.inc();
+            }
+            "drain_panic" => {
+                self.drain_panic.inc();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -645,6 +786,64 @@ impl ActorMetrics {
 #[cfg(all(test, feature = "prometheus"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_precreated_detail_handles_increment_expected_labels() {
+        let metrics = ActorMetrics::new();
+        let path = crate::ActorPath::from("/user/precreated");
+        let mailbox = MailboxDetailMetricHandles::new(&metrics, &path);
+        mailbox.inc_full();
+        mailbox.clone().inc_full();
+        mailbox.inc_dropped("closed");
+        mailbox.inc_dropped("overflow_drop");
+        mailbox.inc_dropped("ignored");
+
+        let runner = RunnerDetailMetricHandles::new(&metrics, &path);
+        for phase in ["pre_start", "fault", "pre_restart", "ignored"] {
+            runner.inc_failed(phase);
+        }
+        for reason in
+            ["drain_discard", "drain_timeout", "drain_panic", "ignored"]
+        {
+            runner.inc_dropped(reason);
+        }
+
+        let full = metrics
+            .actor_mailbox_full_detail_total
+            .get_or_create(&MailboxDetailLabels {
+                path: "/user/precreated".to_owned(),
+            })
+            .get();
+        assert_eq!(full, 2);
+        let dropped = |reason| {
+            metrics
+                .actor_mailbox_dropped_detail_total
+                .get_or_create(&MailboxDropDetailLabels {
+                    path: "/user/precreated".to_owned(),
+                    reason,
+                })
+                .get()
+        };
+        assert_eq!(dropped("closed"), 1);
+        assert_eq!(dropped("overflow_drop"), 1);
+        assert_eq!(dropped("drain_discard"), 1);
+        assert_eq!(dropped("drain_timeout"), 1);
+        assert_eq!(dropped("drain_panic"), 1);
+        assert_eq!(dropped("ignored"), 0);
+        let failed = |phase| {
+            metrics
+                .actor_failed_detail_total
+                .get_or_create(&ActorFailureDetailLabels {
+                    path: "/user/precreated".to_owned(),
+                    phase,
+                })
+                .get()
+        };
+        assert_eq!(failed("pre_start"), 1);
+        assert_eq!(failed("fault"), 1);
+        assert_eq!(failed("pre_restart"), 1);
+        assert_eq!(failed("ignored"), 0);
+    }
 
     #[test]
     fn test_actor_metrics_register_and_increment() {

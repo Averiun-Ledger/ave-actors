@@ -136,13 +136,28 @@ fn test_sqlite_get_preserves_operational_errors() {
     let state_result = State::get(&state);
     assert!(matches!(
         state_result,
-        Err(Error::Get { key, .. }) if key == "prefix"
+        Err(Error::Get { key, code, .. })
+            if key == "prefix"
+                && code == Some(rusqlite::ffi::SQLITE_ERROR)
     ));
 
     let collection_result = Collection::get(&collection, "key");
     assert!(matches!(
         collection_result,
-        Err(Error::Get { key, .. }) if key == "prefix.key"
+        Err(Error::Get { key, code, .. })
+            if key == "prefix.key"
+                && code == Some(rusqlite::ffi::SQLITE_ERROR)
+    ));
+
+    let iterator_error = collection
+        .iter(false)
+        .unwrap()
+        .next()
+        .expect("iterator must yield an error")
+        .expect_err("missing table must fail iteration");
+    assert!(matches!(
+        iterator_error,
+        Error::Get { code, .. } if code == Some(rusqlite::ffi::SQLITE_ERROR)
     ));
 }
 

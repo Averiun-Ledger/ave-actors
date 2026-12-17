@@ -4,7 +4,7 @@
 //! state is managed as `Arc<State>`, eliminating deep clones on the hot path.
 
 #[cfg(feature = "prometheus")]
-use crate::metrics::StoreMetricsConfig;
+use crate::metrics::{StoreMetricOperation, StoreMetricsConfig};
 use crate::{
     database::{BatchOp, BatchWrite, Collection, DbManager, State},
     error::{Error, StoreOperation},
@@ -357,6 +357,11 @@ fn actor_store_error_from(
             ..
         } => ActorError::StoreOperation {
             operation: source_operation.to_string(),
+            reason: reason.clone(),
+            code: *code,
+        },
+        Error::Get { reason, code, .. } => ActorError::StoreOperation {
+            operation: operation.to_string(),
             reason: reason.clone(),
             code: *code,
         },
@@ -832,6 +837,8 @@ where
     /// Whether the persisted metadata marks the prefix as purged and ready
     /// for baseline rebinding on the next empty reopen.
     metadata_purged: bool,
+    #[cfg(all(test, feature = "prometheus"))]
+    pending_metric_updates: std::sync::atomic::AtomicUsize,
 }
 
 /// Metadata persisted alongside snapshots to resume event replay correctly.
@@ -1234,6 +1241,8 @@ where
             on_stop: Some(on_stop),
             cached_snapshot: None,
             metadata_purged: false,
+            #[cfg(all(test, feature = "prometheus"))]
+            pending_metric_updates: std::sync::atomic::AtomicUsize::new(0),
         };
 
         let last_event_counter = store
@@ -1484,7 +1493,7 @@ where
     fn record_command_metrics(
         &mut self,
         start: Instant,
-        operation: &'static str,
+        operation: StoreMetricOperation,
         result: &Result<(), &Error>,
     ) {
         if let Some(cache) = self.metrics_cache.as_mut() {
@@ -1502,11 +1511,13 @@ where
         // The pending gauge is inherently per-instance: only actors opting
         // in via `detailed_metrics` export it, otherwise per-path series
         // would grow without bound.
-        #[cfg(feature = "prometheus")]
         if let Some(cache) = self.metrics_cache.as_ref() {
             let pending = self.pending_events_since_snapshot();
             let count = pending.min(i64::MAX as u64) as i64;
             cache.set_pending(count);
+            #[cfg(all(test, feature = "prometheus"))]
+            self.pending_metric_updates
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -2025,8 +2036,6 @@ where
             self.event_counter = next;
             self.state_counter = next;
             self.cached_snapshot = None;
-            #[cfg(feature = "prometheus")]
-            self.record_pending_events();
             // Same guarantee as the sequential path: the batch made
             // the snapshot durable, so covered events can go.
             if A::prune_events_on_snapshot() {
@@ -2404,8 +2413,6 @@ where
             self.state_counter = next_state_counter;
             if let Err(metadata_err) = self.metadata.put(&metadata_bytes) {
                 self.state_counter = prev_state_counter;
-                #[cfg(feature = "prometheus")]
-                self.record_pending_events();
                 let restore = match prev_bytes {
                     Some(prev) => self.states.put(&prev),
                     None => self.states.del().or_else(|del_err| {
@@ -2428,8 +2435,6 @@ where
         }
 
         self.cached_snapshot = None;
-        #[cfg(feature = "prometheus")]
-        self.record_pending_events();
         // The snapshot (and its coverage in metadata) is durable at
         // this point: covered events can go. Best-effort by design —
         // replay only ever reads above `state_counter`, so a crash
@@ -2723,11 +2728,14 @@ where
 
         let result = self.snapshot(state.as_ref());
         #[cfg(feature = "prometheus")]
-        self.record_command_metrics(
-            start,
-            "snapshot",
-            &result.as_ref().map(|_| ()),
-        );
+        {
+            self.record_command_metrics(
+                start,
+                StoreMetricOperation::Snapshot,
+                &result.as_ref().map(|_| ()),
+            );
+            self.record_pending_events();
+        }
         result
     }
 
@@ -2801,8 +2809,6 @@ where
         // instance from writing that marker into later non-purge snapshots
         // if it continues operating before reopening.
         self.metadata_purged = false;
-        #[cfg(feature = "prometheus")]
-        self.record_pending_events();
         Ok(())
     }
 
@@ -3179,17 +3185,18 @@ where
                 );
 
                 #[cfg(feature = "prometheus")]
-                self.record_command_metrics(
-                    start,
-                    "persist",
-                    &combined.as_ref().map(|_| ()),
-                );
+                {
+                    self.record_command_metrics(
+                        start,
+                        StoreMetricOperation::Persist,
+                        &combined.as_ref().map(|_| ()),
+                    );
+                    self.record_pending_events();
+                }
 
                 combined.map_err(|e| {
                     actor_store_error_from(StoreOperation::Persist, &e)
                 })?;
-                #[cfg(feature = "prometheus")]
-                self.record_pending_events();
 
                 debug!(
                     event_type = std::any::type_name::<A::Event>(),
@@ -3202,11 +3209,14 @@ where
                 let start = Instant::now();
                 let result = self.snapshot(state.as_ref());
                 #[cfg(feature = "prometheus")]
-                self.record_command_metrics(
-                    start,
-                    "snapshot",
-                    &result.as_ref().map(|_| ()),
-                );
+                {
+                    self.record_command_metrics(
+                        start,
+                        StoreMetricOperation::Snapshot,
+                        &result.as_ref().map(|_| ()),
+                    );
+                    self.record_pending_events();
+                }
                 result.map_err(|e| {
                     actor_store_error_from(StoreOperation::Snapshot, &e)
                 })?;
@@ -3218,16 +3228,17 @@ where
                 let start = Instant::now();
                 let result = self.recover();
                 #[cfg(feature = "prometheus")]
-                self.record_command_metrics(
-                    start,
-                    "recover",
-                    &result.as_ref().map(|_| ()),
-                );
+                {
+                    self.record_command_metrics(
+                        start,
+                        StoreMetricOperation::Recover,
+                        &result.as_ref().map(|_| ()),
+                    );
+                    self.record_pending_events();
+                }
                 let state = result.map_err(|e| {
                     actor_store_error_from(StoreOperation::Recover, &e)
                 })?;
-                #[cfg(feature = "prometheus")]
-                self.record_pending_events();
                 debug!("Recovered state");
                 Ok(StoreResponse::State(state))
             }
@@ -3238,7 +3249,7 @@ where
                 #[cfg(feature = "prometheus")]
                 self.record_command_metrics(
                     start,
-                    "get_events_range",
+                    StoreMetricOperation::GetEventsRange,
                     &result.as_ref().map(|_| ()),
                 );
                 let events = result.map_err(|e| {
@@ -3253,7 +3264,7 @@ where
                 #[cfg(feature = "prometheus")]
                 self.record_command_metrics(
                     start,
-                    "last_event",
+                    StoreMetricOperation::LastEvent,
                     &result.as_ref().map(|_| ()),
                 );
                 let event = result.map_err(|e| {
@@ -3270,11 +3281,14 @@ where
                 let start = Instant::now();
                 let result = self.purge();
                 #[cfg(feature = "prometheus")]
-                self.record_command_metrics(
-                    start,
-                    "purge",
-                    &result.as_ref().map(|_| ()),
-                );
+                {
+                    self.record_command_metrics(
+                        start,
+                        StoreMetricOperation::Purge,
+                        &result.as_ref().map(|_| ()),
+                    );
+                    self.record_pending_events();
+                }
                 result.map_err(|e| {
                     actor_store_error_from(StoreOperation::Purge, &e)
                 })?;
@@ -3288,7 +3302,7 @@ where
                 #[cfg(feature = "prometheus")]
                 self.record_command_metrics(
                     start,
-                    "snapshot",
+                    StoreMetricOperation::Snapshot,
                     &result.as_ref().map(|_| ()),
                 );
                 result.map_err(|e| {
@@ -3310,7 +3324,7 @@ where
                 #[cfg(feature = "prometheus")]
                 self.record_command_metrics(
                     start,
-                    "get_latest_events",
+                    StoreMetricOperation::GetLatestEvents,
                     &result.as_ref().map(|_| ()),
                 );
                 let events = result.map_err(|e| {
@@ -4044,6 +4058,27 @@ mod tests {
 
         fn purge_scopes(&self, scopes: &[PurgeScope<'_>]) -> Result<(), Error> {
             self.inner.purge_scopes(scopes)
+        }
+    }
+
+    #[test]
+    fn test_actor_store_error_from_preserves_get_code() {
+        let error = Error::Get {
+            key: "state".to_owned(),
+            reason: "database is busy".to_owned(),
+            code: Some(5),
+        };
+        match actor_store_error_from(StoreOperation::Recover, &error) {
+            ActorError::StoreOperation {
+                operation,
+                reason,
+                code,
+            } => {
+                assert_eq!(operation, "recover");
+                assert!(reason.contains("database is busy"));
+                assert_eq!(code, Some(5));
+            }
+            other => panic!("expected StoreOperation, got {other:?}"),
         }
     }
 
@@ -5965,6 +6000,69 @@ mod tests {
             })
         ));
     }
+    #[cfg(feature = "prometheus")]
+    #[test]
+    fn test_command_metrics_update_pending_once_per_operation() {
+        let metrics = Arc::new(crate::metrics::StoreMetrics::new());
+        let mut store = StoreEngine::<CounterActor>::new(
+            "store",
+            "metrics_once",
+            MemoryManager::default(),
+            None,
+            Arc::new(CounterState { value: 0 }),
+            StoreMetricsConfig::new(Some(metrics), "/user/metrics-once"),
+        )
+        .expect("store");
+        store
+            .pending_metric_updates
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let result = store
+            .execute(StoreCommand::Persist {
+                event: Arc::new(CounterEvent(1)),
+                state: Arc::new(CounterState { value: 1 }),
+                snapshot_every: Some(1),
+            })
+            .expect("persist");
+        assert!(matches!(result, StoreResponse::Persisted));
+        assert_eq!(
+            store
+                .pending_metric_updates
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "persist with automatic snapshot must update pending once"
+        );
+
+        store
+            .pending_metric_updates
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let result = store.execute(StoreCommand::Recover).expect("recover");
+        assert!(matches!(result, StoreResponse::State(Some(_))));
+        assert_eq!(
+            store
+                .pending_metric_updates
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "recover must update pending once"
+        );
+
+        store
+            .pending_metric_updates
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        store
+            .execute(StoreCommand::Snapshot(Arc::new(CounterState {
+                value: 1,
+            })))
+            .expect("snapshot");
+        assert_eq!(
+            store
+                .pending_metric_updates
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "snapshot command must update pending once"
+        );
+    }
+
     #[test]
     fn test_state_compare_and_swap_has_one_winner() {
         let manager = MemoryManager::default();

@@ -83,8 +83,11 @@ pub struct Intercept<'a> {
 ///
 /// Both hooks have empty default bodies: implement only what the
 /// middleware needs. Hooks run on the actor's task around every
-/// handled message (never during shutdown drain), so slow hooks
-/// delay that actor — keep them fast.
+/// handled message, including critical messages processed while draining
+/// the mailbox during graceful shutdown. Drain handling is bounded by the
+/// actor's mailbox drain timeout, so a slow hook consumes that budget and
+/// can leave remaining critical messages to time out. Slow hooks also delay
+/// normal message handling — keep them fast.
 pub trait Interceptor: Send + Sync + 'static {
     /// Runs before the actor handles the message.
     fn before_handle(&self, _ctx: Intercept<'_>) {}

@@ -1,6 +1,7 @@
 //! Metadata and middleware tests: automatic ids, correlation
 //! chains, `tell_with` / `ask_with`, and interceptor hooks.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -355,6 +356,116 @@ async fn test_interceptor_registered_late_does_not_apply() {
     assert!(
         interceptor.before.lock().unwrap().is_empty(),
         "late interceptors must not observe pre-existing actors"
+    );
+
+    harness.shutdown().await;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum DrainMessage {
+    Block,
+    Critical,
+}
+
+impl Message for DrainMessage {
+    fn is_critical(&self) -> bool {
+        matches!(self, Self::Critical)
+    }
+}
+
+#[derive(Clone)]
+struct DrainInterceptorActor {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    critical_handled: Arc<AtomicUsize>,
+}
+
+impl NotPersistentActor for DrainInterceptorActor {}
+
+#[async_trait]
+impl Actor for DrainInterceptorActor {
+    type Message = DrainMessage;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("DrainInterceptorActor", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for DrainInterceptorActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        message: DrainMessage,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        match message {
+            DrainMessage::Block => {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            DrainMessage::Critical => {
+                self.critical_handled.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test(tokio::test)]
+async fn test_interceptors_observe_critical_messages_during_drain() {
+    let harness = TestSystem::start();
+    let interceptor = RecordingInterceptor::default();
+    harness.system().add_interceptor(interceptor.clone());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let critical_handled = Arc::new(AtomicUsize::new(0));
+    let actor = harness
+        .system()
+        .create_root_actor(
+            "drain-mw",
+            DrainInterceptorActor {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                critical_handled: Arc::clone(&critical_handled),
+            },
+        )
+        .await
+        .unwrap();
+
+    actor.tell(DrainMessage::Block).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("blocking handler must start");
+    actor.tell(DrainMessage::Critical).await.unwrap();
+    actor.tell_stop().await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), actor.closed())
+        .await
+        .expect("actor must finish drain and stop");
+
+    assert_eq!(
+        critical_handled.load(Ordering::SeqCst),
+        1,
+        "critical message must be handled during graceful shutdown drain"
+    );
+    assert_eq!(
+        interceptor.before.lock().unwrap().len(),
+        2,
+        "before_handle must observe both normal and drained handling"
+    );
+    assert_eq!(
+        interceptor.after.lock().unwrap().len(),
+        2,
+        "after_handle must observe both normal and drained handling"
     );
 
     harness.shutdown().await;

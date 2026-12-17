@@ -23,6 +23,7 @@ enum ParentMessage {
     Note(u32),
     Echo(u32),
     GetNotes,
+    LookupChild(String),
 }
 
 impl Message for ParentMessage {}
@@ -32,6 +33,7 @@ enum ParentResponse {
     Done,
     Echo(u32),
     Notes(Vec<u32>),
+    Lookup(String),
 }
 
 impl Response for ParentResponse {}
@@ -74,7 +76,7 @@ impl Handler<Self> for ParentActor {
         &mut self,
         _sender: ActorPath,
         message: ParentMessage,
-        _ctx: &mut ActorContext<Self>,
+        ctx: &mut ActorContext<Self>,
     ) -> Result<ParentResponse, Error> {
         match message {
             ParentMessage::Note(value) => {
@@ -85,6 +87,15 @@ impl Handler<Self> for ParentActor {
             ParentMessage::GetNotes => {
                 let notes = self.notes.lock().unwrap().clone();
                 Ok(ParentResponse::Notes(notes))
+            }
+            ParentMessage::LookupChild(name) => {
+                let outcome = match ctx.get_child::<ChildActor>(&name).await {
+                    Ok(_) => "found",
+                    Err(Error::InvalidConfiguration { .. }) => "invalid",
+                    Err(Error::NotFound { .. }) => "not_found",
+                    Err(other) => return Err(other),
+                };
+                Ok(ParentResponse::Lookup(outcome.to_owned()))
             }
         }
     }
@@ -285,6 +296,48 @@ async fn parent_ref_tell_ask_timeout_clone_and_type_check() {
         panic!("expected instance identity response");
     };
     assert_eq!(value.to_string(), rendered);
+
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn get_child_validates_single_segment_names() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let parent = system
+        .create_root_actor(
+            "lookup-parent",
+            ParentActor {
+                notes: Arc::new(Mutex::new(Vec::new())),
+            },
+        )
+        .await
+        .expect("parent starts");
+
+    for name in ["", "/", "a/b", " child "] {
+        assert_eq!(
+            parent
+                .ask(ParentMessage::LookupChild(name.to_owned()))
+                .await
+                .expect("lookup must answer"),
+            ParentResponse::Lookup("invalid".to_owned()),
+            "name {name:?} must be rejected as an invalid segment"
+        );
+    }
+    assert_eq!(
+        parent
+            .ask(ParentMessage::LookupChild("child".to_owned()))
+            .await
+            .unwrap(),
+        ParentResponse::Lookup("found".to_owned())
+    );
+    assert_eq!(
+        parent
+            .ask(ParentMessage::LookupChild("missing".to_owned()))
+            .await
+            .unwrap(),
+        ParentResponse::Lookup("not_found".to_owned())
+    );
 
     harness.shutdown().await;
 }
@@ -561,6 +614,85 @@ async fn context_stop_notifies_supplied_sender_after_cleanup() {
         "stopped actor must be unregistered"
     );
 
+    harness.shutdown().await;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchStopRequest;
+
+impl Message for BatchStopRequest {}
+
+#[derive(Clone)]
+struct BatchStopActor {
+    senders: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
+}
+
+impl NotPersistentActor for BatchStopActor {}
+
+#[async_trait]
+impl Actor for BatchStopActor {
+    type Message = BatchStopRequest;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("BatchStopActor", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for BatchStopActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _message: BatchStopRequest,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        let senders = std::mem::take(&mut *self.senders.lock().unwrap());
+        for sender in senders {
+            ctx.stop(Some(sender)).await;
+        }
+        Ok(())
+    }
+}
+
+#[test(tokio::test)]
+async fn context_stop_notifies_all_supplied_senders() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let senders = Arc::new(Mutex::new(Vec::new()));
+    let mut receivers = Vec::new();
+    for _ in 0..16 {
+        let (tx, rx) = oneshot::channel();
+        senders.lock().unwrap().push(tx);
+        receivers.push(rx);
+    }
+    let actor = system
+        .create_root_actor(
+            "batch-stop",
+            BatchStopActor {
+                senders: Arc::clone(&senders),
+            },
+        )
+        .await
+        .expect("batch stop actor starts");
+
+    actor.tell(BatchStopRequest).await.unwrap();
+    for receiver in receivers {
+        tokio::time::timeout(Duration::from_secs(2), receiver)
+            .await
+            .expect("stop confirmation must arrive")
+            .expect("stop sender must be signaled");
+    }
+    tokio::time::timeout(Duration::from_secs(2), actor.closed())
+        .await
+        .expect("actor must finish cleanup");
     harness.shutdown().await;
 }
 
