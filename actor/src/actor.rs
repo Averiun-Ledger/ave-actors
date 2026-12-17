@@ -50,18 +50,45 @@ where
 /// Tasks whose lifetime is bound to one actor incarnation.
 ///
 /// The set retains join capability while each spawn call still returns its own
-/// `JoinHandle` to the caller.
+/// `JoinHandle` to the caller. Abort handles are removed in O(1) when a task
+/// finishes; during cleanup the registry closes admission for new tasks and
+/// waits until every concurrently registered task has been aborted or joined.
 #[doc(hidden)]
 pub struct SpawnedTasks {
     tracker: TaskTracker,
-    aborts: Mutex<Vec<AbortHandle>>,
+    state: Arc<Mutex<SpawnedTaskState>>,
+}
+
+struct SpawnedTaskState {
+    next_id: u64,
+    closing: bool,
+    aborts: HashMap<u64, AbortHandle>,
+}
+
+struct SpawnedTaskGuard {
+    state: Arc<Mutex<SpawnedTaskState>>,
+    id: u64,
+}
+
+impl Drop for SpawnedTaskGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.aborts.remove(&self.id);
+    }
 }
 
 impl SpawnedTasks {
     pub(crate) fn new() -> Self {
         Self {
             tracker: TaskTracker::new(),
-            aborts: Mutex::new(Vec::new()),
+            state: Arc::new(Mutex::new(SpawnedTaskState {
+                next_id: 1,
+                closing: false,
+                aborts: HashMap::new(),
+            })),
         }
     }
 
@@ -69,15 +96,25 @@ impl SpawnedTasks {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let handle = self.tracker.spawn(future);
-        let abort = handle.abort_handle();
-        let mut aborts = self
-            .aborts
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        aborts.push(abort);
-        aborts.retain(|handle| !handle.is_finished());
-        drop(aborts);
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let guard_state = Arc::clone(&self.state);
+        let handle = self.tracker.spawn(async move {
+            let _guard = SpawnedTaskGuard {
+                state: guard_state,
+                id,
+            };
+            future.await;
+        });
+        state.aborts.insert(id, handle.abort_handle());
+        if state.closing {
+            handle.abort();
+        }
+        drop(state);
         handle
     }
 
@@ -88,37 +125,80 @@ impl SpawnedTasks {
         T: Send + 'static,
     {
         let sender = current_sender_path();
-        let handle = self.tracker.spawn_blocking(move || match sender {
-            Some(path) => CURRENT_SENDER_PATH.sync_scope(path, task),
-            None => task(),
-        });
-        let abort = handle.abort_handle();
-        let mut aborts = self
-            .aborts
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        aborts.push(abort);
-        aborts.retain(|handle| !handle.is_finished());
-        drop(aborts);
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let guard_state = Arc::clone(&self.state);
+        let handle = self.tracker.spawn_blocking(move || {
+            let _guard = SpawnedTaskGuard {
+                state: guard_state,
+                id,
+            };
+            match sender {
+                Some(path) => CURRENT_SENDER_PATH.sync_scope(path, task),
+                None => task(),
+            }
+        });
+        state.aborts.insert(id, handle.abort_handle());
+        if state.closing {
+            handle.abort();
+        }
+        drop(state);
         handle
     }
 
     pub(crate) fn abort_all(&self) {
-        let mut aborts = self
-            .aborts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for handle in aborts.drain(..) {
+        let handles: Vec<AbortHandle> = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.aborts.drain().map(|(_, handle)| handle).collect()
+        };
+        for handle in handles {
             handle.abort();
         }
     }
 
     /// Aborts every task and waits until all tracked futures are dropped.
+    ///
+    /// Admission is closed while waiting; any task concurrently registered
+    /// during cleanup is aborted and covered by the wait before this returns.
     pub(crate) async fn abort_and_wait(&self) {
-        self.abort_all();
-        self.tracker.close();
-        self.tracker.wait().await;
+        loop {
+            let handles: Vec<AbortHandle> = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.closing = true;
+                state.aborts.drain().map(|(_, handle)| handle).collect()
+            };
+            for handle in handles {
+                handle.abort();
+            }
+            self.tracker.close();
+            self.tracker.wait().await;
+
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.aborts.is_empty() {
+                state.closing = false;
+                return;
+            }
+        }
     }
+}
+
+struct CachedChild<C: Actor + Handler<C>> {
+    path: ActorPath,
+    instance: ActorInstanceId,
+    actor_ref: ActorRef<C>,
 }
 
 /// Execution context passed to actors during message handling and lifecycle hooks.
@@ -142,10 +222,11 @@ pub struct ActorContext<A: Actor + Handler<A>> {
     parent_info: Option<crate::parent_ref::ParentInfo>,
     /// Scheduler for timers created via `schedule_once` and `schedule`.
     pub(crate) timer_scheduler: TimerScheduler<A>,
-    /// Child action senders.
-    child_senders: HashMap<ActorPath, StopHandle>,
     /// Named sinks registered for this actor.
     sinks: Arc<DashMap<String, Sink<A::SinkEvent>>>,
+    /// Type-erased typed child handles for hot paths such as persistence.
+    /// Entries are validated against the live child incarnation before use.
+    child_cache: HashMap<String, Box<dyn std::any::Any + Send + Sync>>,
     /// Tasks spawned via `ActorContext::spawn` or `ActorContext::pipe_to`.
     /// They are aborted and joined before actor completion.
     spawned_tasks: Arc<SpawnedTasks>,
@@ -188,8 +269,8 @@ where
             error_sender: params.error_sender,
             parent_info: params.parent_info,
             timer_scheduler: params.timer_scheduler,
-            child_senders: HashMap::new(),
             sinks: params.sinks,
+            child_cache: HashMap::new(),
             spawned_tasks: params.spawned_tasks,
             current_metadata: None,
         }
@@ -253,6 +334,12 @@ where
     /// message that will be sent to this actor. It allows the watcher to model
     /// the notification with its own message type.
     ///
+    /// Notifications are best-effort and non-blocking: the factory runs on
+    /// the target's cleanup path (panics are caught and logged), and the
+    /// resulting message is enqueued with a non-blocking send. If the watcher
+    /// mailbox is full or already closed, the notification is dropped with a
+    /// diagnostic and no background task is left behind.
+    ///
     /// Watching an already-stopped target succeeds and delivers the
     /// termination message immediately (courtesy notification).
     pub async fn watch<B, F>(
@@ -270,30 +357,35 @@ where
 
         let notify: Arc<dyn Fn(ActorPath) + Send + Sync> = Arc::new(
             move |terminated: ActorPath| {
-                let actor_ref = watcher_ref.clone();
-                let factory = Arc::clone(&factory);
-                let watcher = watcher_path.clone();
-                let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                    tracing::debug!(
-                        watcher = %watcher,
-                        "No Tokio runtime; termination notification dropped"
-                    );
-                    return;
-                };
                 let sender_path = terminated.clone();
-                handle.spawn(async move {
-                    crate::actor::with_sender_path(sender_path, async move {
-                        let msg = factory(terminated);
-                        if let Err(err) = actor_ref.tell(msg).await {
-                            tracing::debug!(
-                                error = %err,
-                                watcher = %watcher,
-                                "Failed to deliver termination notification to watcher"
-                            );
-                        }
-                    })
-                    .await;
-                });
+                let message = match std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| factory(terminated)),
+                ) {
+                    Ok(message) => message,
+                    Err(_) => {
+                        tracing::error!(
+                            watcher = %watcher_path,
+                            "Watch notification factory panicked; notification dropped"
+                        );
+                        return;
+                    }
+                };
+                if let Err(err) =
+                    watcher_ref.try_tell_from(sender_path, message)
+                {
+                    match err {
+                        Error::MailboxFull => tracing::warn!(
+                            watcher = %watcher_path,
+                            error = %err,
+                            "Watch notification dropped because the watcher mailbox is full"
+                        ),
+                        _ => tracing::debug!(
+                            watcher = %watcher_path,
+                            error = %err,
+                            "Watch notification dropped because the watcher stopped"
+                        ),
+                    }
+                }
             },
         );
 
@@ -460,19 +552,20 @@ where
     }
 
     pub(crate) async fn stop_children(&mut self) {
-        let child_count = self.child_senders.len();
+        // Child registrations live in SystemRef's indexed hierarchy; snapshot
+        // them here so no per-child watcher task or queued notification is
+        // needed to forget terminated children.
+        let handles: Vec<(ActorPath, StopHandle)> =
+            self.system.child_stop_handles(&self.path);
+        let child_count = handles.len();
         if child_count > 0 {
             tracing::debug!(child_count, "Stopping child actors");
         }
-
-        // Send all stop signals first so all children begin shutdown
-        // concurrently, then wait for every completion in parallel.
-        let handles: Vec<(ActorPath, StopHandle)> =
-            std::mem::take(&mut self.child_senders)
-                .into_iter()
-                .collect();
         let mut set = tokio::task::JoinSet::new();
         for (path, handle) in handles {
+            if handle.is_closed() {
+                continue;
+            }
             set.spawn(async move {
                 let clean = handle.stop_and_wait().await;
                 if !clean {
@@ -523,7 +616,7 @@ where
     /// actor's path and metrics collection, and inserts it into the actor's
     /// sink map. If a sink with the same name already exists it is replaced;
     /// the new sink is returned so callers can add subscribers. The previous
-    /// sink, if any, is dropped.
+    /// sink, if any, is terminated immediately.
     ///
     /// # Errors
     ///
@@ -544,7 +637,10 @@ where
         )?;
         #[cfg(not(feature = "prometheus"))]
         let sink = Sink::new(name, max_concurrent)?;
-        self.sinks.insert(sink.name().to_string(), sink.clone());
+        let old = self.sinks.insert(sink.name().to_string(), sink.clone());
+        if let Some(old) = old {
+            old.terminate();
+        }
         Ok(sink)
     }
 
@@ -575,13 +671,22 @@ where
         )?;
         #[cfg(not(feature = "prometheus"))]
         let sink = Sink::with_buffer(name, max_concurrent, buffer_capacity)?;
-        self.sinks.insert(sink.name().to_string(), sink.clone());
+        let old = self.sinks.insert(sink.name().to_string(), sink.clone());
+        if let Some(old) = old {
+            old.terminate();
+        }
         Ok(sink)
     }
 
-    /// Remove the sink named `name` and return it, if present.
+    /// Remove the sink named `name`, terminate it, and return it if present.
+    ///
+    /// Pending events are discarded and its dispatcher/pumps are aborted so
+    /// no user code runs for a removed sink.
     pub fn remove_sink(&self, name: &str) -> Option<Sink<A::SinkEvent>> {
-        self.sinks.remove(name).map(|(_, v)| v)
+        self.sinks.remove(name).map(|(_, sink)| {
+            sink.terminate();
+            sink
+        })
     }
 
     /// Send `event` to the sink named `sink_name`.
@@ -590,8 +695,9 @@ where
     /// is silently dropped (no-op).
     pub fn publish_to(&self, sink_name: impl AsRef<str>, event: A::SinkEvent) {
         let name = sink_name.as_ref();
-        if let Some(entry) = self.sinks.get(name) {
-            entry.value().send(Arc::new(event));
+        let sink = self.sinks.get(name).map(|entry| entry.value().clone());
+        if let Some(sink) = sink {
+            sink.send(Arc::new(event));
         } else {
             tracing::debug!(sink = %name, "Sink not found, event dropped");
         }
@@ -669,17 +775,7 @@ where
             .await;
 
         match result {
-            Ok((actor_ref, stop_handle)) => {
-                let child_path = path.clone();
-                self.child_senders.insert(path, stop_handle.clone());
-                let error_sender = self.error_sender.clone();
-                let stop_sender = stop_handle.sender();
-                self.spawn(async move {
-                    stop_sender.closed().await;
-                    let _ = error_sender
-                        .send(ChildError::ChildStopped(child_path))
-                        .await;
-                });
+            Ok((actor_ref, _stop_handle)) => {
                 tracing::debug!(child_name = %name, "Child actor created");
                 Ok(actor_ref)
             }
@@ -687,16 +783,6 @@ where
                 tracing::debug!(child_name = %name, error = %e, "Failed to create child actor");
                 Err(e)
             }
-        }
-    }
-
-    pub(crate) fn remove_closed_child(&mut self, child_path: &ActorPath) {
-        let should_remove = self
-            .child_senders
-            .get(child_path)
-            .is_some_and(StopHandle::is_closed);
-        if should_remove {
-            self.child_senders.remove(child_path);
         }
     }
 
@@ -710,6 +796,46 @@ where
     {
         let path = self.path.clone() / name;
         self.system.get_actor(&path).await
+    }
+
+    /// Looks up a typed child and caches the handle until that child's
+    /// incarnation disappears. Hot paths such as persistence avoid rebuilding
+    /// the child path and cloning the `ActorRef` on every call.
+    #[doc(hidden)]
+    pub async fn cached_child<C>(
+        &mut self,
+        name: &str,
+    ) -> Result<&ActorRef<C>, Error>
+    where
+        C: Actor + Handler<C>,
+    {
+        let valid = self
+            .child_cache
+            .get(name)
+            .and_then(|entry| entry.downcast_ref::<CachedChild<C>>())
+            .is_some_and(|cached| {
+                self.system.instance_at(&cached.path) == Some(cached.instance)
+            });
+        if !valid {
+            let path = self.path.clone() / name;
+            let actor_ref = self.system.get_actor::<C>(&path).await?;
+            let instance = actor_ref.instance_id();
+            self.child_cache.insert(
+                name.to_owned(),
+                Box::new(CachedChild {
+                    path,
+                    instance,
+                    actor_ref,
+                }),
+            );
+        }
+        self.child_cache
+            .get(name)
+            .and_then(|entry| entry.downcast_ref::<CachedChild<C>>())
+            .map(|cached| &cached.actor_ref)
+            .ok_or_else(|| Error::NotFound {
+                path: self.path.clone(),
+            })
     }
 
     pub(crate) fn startup_error(&self) -> Option<Error> {
@@ -773,8 +899,6 @@ pub enum ChildError<E, F> {
         /// The sender will communicate the action to be carried out to the child.
         sender: oneshot::Sender<ChildAction>,
     },
-    /// Child actor has stopped.
-    ChildStopped(ActorPath),
 }
 
 /// Strategy applied when an actor's mailbox reaches its capacity.
@@ -1054,10 +1178,10 @@ pub trait Event:
 
 /// Defines the type of value an actor receives as a message.
 ///
-/// Messages are cloned once per delivery (the envelope retains ownership
-/// so a panicking handler cannot lose pending `ask` responses). Keep
-/// message types small and cheap to clone; wrap large payloads in
-/// [`Arc`](std::sync::Arc).
+/// Messages are moved into the envelope and delivered by value without an
+/// extra clone. Cloning is only paid by callers that fan out the same message
+/// to several targets; keep message types small and cheap to clone and wrap
+/// large payloads in [`Arc`](std::sync::Arc).
 pub trait Message: Clone + Send + Sync + 'static {
     /// Returns `true` if this message must be processed before the actor stops; defaults to `false`.
     fn is_critical(&self) -> bool {
@@ -1280,18 +1404,22 @@ where
         self.sender.tell_internal(sender, message).await
     }
 
+    pub(crate) fn try_tell_from(
+        &self,
+        sender: ActorPath,
+        message: A::Message,
+    ) -> Result<(), Error> {
+        self.sender.try_tell(sender, message)
+    }
+
     /// Sends a timer message with cancellation and delivery guards.
     pub(crate) async fn tell_timer(
         &self,
         message: A::Message,
         delivery: crate::handler::TimerDelivery,
-        epoch_cancel: tokio_util::sync::CancellationToken,
-        key_cancel: tokio_util::sync::CancellationToken,
     ) -> Result<(), Error> {
         let sender = self.sender_path();
-        self.sender
-            .tell_timer(sender, message, delivery, epoch_cancel, key_cancel)
-            .await
+        self.sender.tell_timer(sender, message, delivery).await
     }
 
     /// Sends a message to the actor without waiting for a response (fire-and-forget).
@@ -1409,7 +1537,7 @@ where
     /// actor's path and metrics collection, and inserts it into the actor's
     /// sink map.  If a sink with the same name already exists it is replaced;
     /// the new sink is returned so callers can add subscribers. The previous
-    /// sink, if any, is dropped.
+    /// sink, if any, is terminated immediately.
     ///
     /// # Errors
     ///
@@ -1430,7 +1558,10 @@ where
         )?;
         #[cfg(not(feature = "prometheus"))]
         let sink = Sink::new(name, max_concurrent)?;
-        self.sinks.insert(sink.name().to_string(), sink.clone());
+        let old = self.sinks.insert(sink.name().to_string(), sink.clone());
+        if let Some(old) = old {
+            old.terminate();
+        }
         Ok(sink)
     }
 
@@ -1461,13 +1592,23 @@ where
         )?;
         #[cfg(not(feature = "prometheus"))]
         let sink = Sink::with_buffer(name, max_concurrent, buffer_capacity)?;
-        self.sinks.insert(sink.name().to_string(), sink.clone());
+        let old = self.sinks.insert(sink.name().to_string(), sink.clone());
+        if let Some(old) = old {
+            old.terminate();
+        }
         Ok(sink)
     }
 
-    /// Remove a sink from external code.
+    /// Remove a sink from external code, terminate it, and return it if
+    /// present.
+    ///
+    /// Pending events are discarded and its dispatcher/pumps are aborted so
+    /// no user code runs for a removed sink.
     pub fn remove_sink(&self, name: &str) -> Option<Sink<A::SinkEvent>> {
-        self.sinks.remove(name).map(|(_, v)| v)
+        self.sinks.remove(name).map(|(_, sink)| {
+            sink.terminate();
+            sink
+        })
     }
 
     /// Returns the hierarchical path of this actor.
@@ -1656,5 +1797,76 @@ mod test {
             drop(events);
         }
         actor_ref.ask_stop().await.unwrap();
+    }
+
+    #[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn spawned_tasks_cleanup_closes_admission_until_quiescent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tasks = Arc::new(SpawnedTasks::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = tasks.spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let cleanup = {
+            let tasks = Arc::clone(&tasks);
+            tokio::spawn(async move { tasks.abort_and_wait().await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let closing = tasks
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .closing;
+                if closing {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cleanup must close admission");
+
+        let late_ran = Arc::new(AtomicUsize::new(0));
+        let late_counter = Arc::clone(&late_ran);
+        let late = tasks.spawn_blocking(move || {
+            late_counter.fetch_add(1, Ordering::SeqCst);
+        });
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), cleanup)
+            .await
+            .expect("cleanup must finish after tracked work is released")
+            .expect("cleanup task");
+        // Wait for the late handle as well so its guard cannot be dropped
+        // after cleanup returns.
+        let _ = late.await;
+        drop(first);
+        {
+            let state = tasks
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(state.aborts.is_empty());
+            assert!(!state.closing, "admission must reopen after cleanup");
+        }
+        assert!(late_ran.load(Ordering::SeqCst) <= 1);
+
+        // New tasks are accepted and tracked after cleanup completes.
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_counter = Arc::clone(&ran);
+        tasks
+            .spawn_blocking(move || {
+                ran_counter.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 }

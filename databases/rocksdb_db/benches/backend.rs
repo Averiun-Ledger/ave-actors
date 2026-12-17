@@ -2,7 +2,7 @@
 //! store actor layer (serialization, ask round-trip, fencing).
 
 use ave_actors_rocksdb::RocksDbManager;
-use ave_actors_store::database::{Collection, DbManager, Durability};
+use ave_actors_store::database::{BatchOp, Collection, DbManager, Durability};
 use criterion::{Criterion, criterion_group, criterion_main};
 
 const PAYLOAD: &[u8] = &[7u8; 32];
@@ -74,5 +74,87 @@ fn bench_scan_5k(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_put, bench_get, bench_scan_5k,);
+fn bench_batch_write(c: &mut Criterion) {
+    let (_tmp, manager) = manager();
+    let _table = manager
+        .create_collection("batch_events", "batch")
+        .expect("batch cf");
+    let writer = manager.batch_writer().expect("rocksdb batch writer");
+    for ops in [1usize, 64, 1_000] {
+        let keys: Vec<String> = (0..ops as u64).map(key).collect();
+        let mut group = c.benchmark_group(format!("rocksdb_batch_put_{ops}"));
+        group.sample_size(20);
+        group.bench_function("one_batch", |b| {
+            b.iter(|| {
+                let batch_ops: Vec<BatchOp<'_>> = keys
+                    .iter()
+                    .map(|key| BatchOp::PutEvent {
+                        collection: "batch_events",
+                        key: key.as_str(),
+                        data: PAYLOAD,
+                    })
+                    .collect();
+                writer.write_batch("batch", &batch_ops).expect("batch");
+            });
+        });
+        group.finish();
+    }
+}
+
+fn bench_multi_prefix(c: &mut Criterion) {
+    for (label, durability) in
+        [("relaxed", Durability::Relaxed), ("sync", Durability::Sync)]
+    {
+        for actors in [1usize, 4, 8] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let manager = RocksDbManager::new(tmp.path(), durability, None)
+                .expect("rocksdb manager");
+            let _table = manager
+                .create_collection("multi_prefix", "prefix0")
+                .expect("column family");
+            let keys: Vec<String> = (0..20u64).map(key).collect();
+            let prefixes: Vec<String> =
+                (0..actors).map(|actor| format!("p{actor}")).collect();
+            let mut group =
+                c.benchmark_group(format!("rocksdb_multi_{label}_{actors}"));
+            group.sample_size(10);
+            group.bench_function("parallel_batch_writes", |b| {
+                b.iter(|| {
+                    std::thread::scope(|scope| {
+                        for prefix in &prefixes {
+                            let manager = &manager;
+                            let keys = &keys;
+                            scope.spawn(move || {
+                                let writer = manager
+                                    .batch_writer()
+                                    .expect("batch writer");
+                                let operations: Vec<BatchOp<'_>> = keys
+                                    .iter()
+                                    .map(|key| BatchOp::PutEvent {
+                                        collection: "multi_prefix",
+                                        key: key.as_str(),
+                                        data: PAYLOAD,
+                                    })
+                                    .collect();
+                                writer
+                                    .write_batch(prefix, &operations)
+                                    .expect("batch write");
+                            });
+                        }
+                    });
+                });
+            });
+            group.finish();
+        }
+    }
+}
+
+criterion_group!(
+    benches,
+    bench_put,
+    bench_get,
+    bench_scan_5k,
+    bench_batch_write,
+    bench_multi_prefix,
+);
 criterion_main!(benches);

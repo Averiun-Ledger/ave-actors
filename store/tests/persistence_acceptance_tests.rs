@@ -2110,6 +2110,10 @@ async fn up_to_date_snapshot_restores_runtime_exactly_once() {
 
 static TRACK_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
 static LARGEST_TRACKED_ALLOCATION: AtomicUsize = AtomicUsize::new(0);
+static TRACKED_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static TRACKED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 struct AllocationMonitor;
 
@@ -2118,6 +2122,8 @@ unsafe impl GlobalAlloc for AllocationMonitor {
         if TRACK_ALLOCATIONS.load(Ordering::Relaxed) {
             LARGEST_TRACKED_ALLOCATION
                 .fetch_max(layout.size(), Ordering::Relaxed);
+            TRACKED_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            TRACKED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         }
         unsafe { System.alloc(layout) }
     }
@@ -2134,6 +2140,8 @@ unsafe impl GlobalAlloc for AllocationMonitor {
     ) -> *mut u8 {
         if TRACK_ALLOCATIONS.load(Ordering::Relaxed) {
             LARGEST_TRACKED_ALLOCATION.fetch_max(new_size, Ordering::Relaxed);
+            TRACKED_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            TRACKED_BYTES.fetch_add(new_size, Ordering::Relaxed);
         }
         unsafe { System.realloc(pointer, layout, new_size) }
     }
@@ -2147,8 +2155,14 @@ struct AllocationTrackingGuard;
 impl AllocationTrackingGuard {
     fn start() -> Self {
         LARGEST_TRACKED_ALLOCATION.store(0, Ordering::Release);
+        TRACKED_ALLOCATIONS.store(0, Ordering::Release);
+        TRACKED_BYTES.store(0, Ordering::Release);
         TRACK_ALLOCATIONS.store(true, Ordering::Release);
         Self
+    }
+
+    fn bytes() -> usize {
+        TRACKED_BYTES.load(Ordering::Acquire)
     }
 }
 
@@ -2270,6 +2284,7 @@ fn corrupt_blob(record: CorruptRecord, container: CorruptContainer) -> Vec<u8> {
 
 #[test(tokio::test)]
 async fn tiny_records_with_huge_borsh_lengths_fail_without_large_allocation() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().await;
     for record in [CorruptRecord::Event, CorruptRecord::Snapshot] {
         for container in [CorruptContainer::Vec, CorruptContainer::String] {
             let manager = MemoryManager::default();
@@ -2327,6 +2342,162 @@ async fn tiny_records_with_huge_borsh_lengths_fail_without_large_allocation() {
             store.abort().await;
             harness.shutdown().await;
         }
+    }
+}
+
+#[test(tokio::test)]
+async fn oversized_event_and_snapshot_are_rejected_before_large_allocation() {
+    const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().await;
+
+    for with_key in [false, true] {
+        let key = with_key.then(|| EncryptedKey::new(&[21_u8; 32]).unwrap());
+        let manager = MemoryManager::default();
+        let prefix = format!("oversize_{with_key}");
+        let harness = TestSystem::start();
+        let store = store_new!(
+            BlobActor,
+            "store",
+            &prefix,
+            manager.clone(),
+            key,
+            Arc::new(BlobState::default()),
+        )
+        .expect("store");
+        let store = root_store(harness.system(), "oversize", store).await;
+
+        let persist = StoreCommand::Persist {
+            event: Arc::new(BlobEvent {
+                bytes: vec![0u8; MAX_RECORD_BYTES + 1],
+                text: String::new(),
+            }),
+            state: Arc::new(BlobState::default()),
+            snapshot_every: None,
+        };
+        let tracking = AllocationTrackingGuard::start();
+        let result = store.ask(persist).await;
+        drop(tracking);
+        match result {
+            Err(ActorError::StoreOperation { operation, .. }) => {
+                assert_eq!(operation, "encode_event");
+            }
+            other => panic!("oversized event was accepted: {other:?}"),
+        }
+        let largest = LARGEST_TRACKED_ALLOCATION.load(Ordering::Acquire);
+        assert!(
+            largest <= 8 * 1024 * 1024,
+            "oversized event rejected after {largest} byte allocation              (with_key={with_key})"
+        );
+
+        let snapshot = StoreCommand::Snapshot(Arc::new(BlobState {
+            bytes: vec![0u8; MAX_RECORD_BYTES + 1],
+            text: String::new(),
+        }));
+        let tracking = AllocationTrackingGuard::start();
+        let result = store.ask(snapshot).await;
+        drop(tracking);
+        match result {
+            Err(ActorError::StoreOperation { operation, .. }) => {
+                assert_eq!(operation, "encode_actor");
+            }
+            other => panic!("oversized snapshot was accepted: {other:?}"),
+        }
+        let largest = LARGEST_TRACKED_ALLOCATION.load(Ordering::Acquire);
+        assert!(
+            largest <= 8 * 1024 * 1024,
+            "oversized snapshot rejected after {largest} byte allocation              (with_key={with_key})"
+        );
+        store.abort().await;
+        harness.shutdown().await;
+    }
+}
+
+#[test(tokio::test)]
+async fn encoded_record_allocations_stay_bounded_for_plain_and_encrypted() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().await;
+    for with_key in [false, true] {
+        let key = with_key.then(|| EncryptedKey::new(&[31_u8; 32]).unwrap());
+        let manager = MemoryManager::default();
+        let prefix = format!("alloc_records_{with_key}");
+        let harness = TestSystem::start();
+        let initial = BlobState {
+            bytes: vec![7u8; 16 * 1024],
+            text: "x".repeat(1024),
+        };
+        let store = store_new!(
+            BlobActor,
+            "store",
+            &prefix,
+            manager.clone(),
+            key.clone(),
+            Arc::new(initial.clone()),
+        )
+        .expect("store");
+        let store = root_store(harness.system(), "alloc-records", store).await;
+
+        let event = BlobEvent {
+            bytes: vec![9u8; 16 * 1024],
+            text: "e".repeat(512),
+        };
+        let persist = StoreCommand::Persist {
+            event: Arc::new(event),
+            state: Arc::new(initial.clone()),
+            snapshot_every: None,
+        };
+        let tracking = AllocationTrackingGuard::start();
+        let result = store.ask(persist).await;
+        drop(tracking);
+        assert!(matches!(result, Ok(StoreResponse::Persisted)));
+        let largest = LARGEST_TRACKED_ALLOCATION.load(Ordering::Acquire);
+        let bytes = AllocationTrackingGuard::bytes();
+        assert!(
+            largest <= 256 * 1024,
+            "persist recorded a {largest} byte allocation              (with_key={with_key})"
+        );
+        assert!(
+            bytes <= 4 * 1024 * 1024,
+            "persist allocated {bytes} bytes for a small record              (with_key={with_key})"
+        );
+
+        let tracking = AllocationTrackingGuard::start();
+        let result = store
+            .ask(StoreCommand::Snapshot(Arc::new(initial.clone())))
+            .await;
+        drop(tracking);
+        assert!(matches!(result, Ok(StoreResponse::Snapshotted)));
+        let bytes = AllocationTrackingGuard::bytes();
+        assert!(
+            bytes <= 4 * 1024 * 1024,
+            "snapshot allocated {bytes} bytes for a small state              (with_key={with_key})"
+        );
+        store.ask_stop().await.expect("stop store");
+
+        let reopened = store_new!(
+            BlobActor,
+            "store",
+            &prefix,
+            manager,
+            key,
+            Arc::new(BlobState::default()),
+        )
+        .expect("reopen");
+        let reopened =
+            root_store(harness.system(), "alloc-recover", reopened).await;
+        let tracking = AllocationTrackingGuard::start();
+        let recovered = reopened.ask(StoreCommand::Recover).await;
+        drop(tracking);
+        assert!(matches!(
+            recovered,
+            Ok(StoreResponse::State(Some(state)))
+                if state.bytes == initial.bytes && state.text == initial.text
+        ));
+        let bytes = AllocationTrackingGuard::bytes();
+        assert!(
+            bytes <= 4 * 1024 * 1024,
+            "recover allocated {bytes} bytes for a small snapshot              (with_key={with_key})"
+        );
+        reopened.abort().await;
+        harness.shutdown().await;
     }
 }
 
@@ -2484,7 +2655,10 @@ impl BatchWrite for DeleteBatch {
         ops: &[BatchOp<'_>],
     ) -> Result<(), StoreError> {
         let matched = ops.iter().any(|op| match (self.target, op) {
-            (DeleteTarget::Events, BatchOp::DeleteEventRange { .. }) => true,
+            (
+                DeleteTarget::Events,
+                BatchOp::PurgeEvents { .. } | BatchOp::DeleteEventRange { .. },
+            ) => true,
             (DeleteTarget::Snapshot, BatchOp::DeleteState { store }) => {
                 store.ends_with("_states")
             }
@@ -2834,15 +3008,18 @@ struct CrashBatch {
 
 impl CrashBatch {
     fn is_purge(ops: &[BatchOp<'_>]) -> bool {
-        ops.iter()
-            .any(|op| matches!(op, BatchOp::DeleteEventRange { .. }))
-            && ops.iter().any(|op| {
-                matches!(
-                    op,
-                    BatchOp::DeleteState { store }
-                        if store.ends_with("_metadata")
-                )
-            })
+        ops.iter().any(|op| {
+            matches!(
+                op,
+                BatchOp::PurgeEvents { .. } | BatchOp::DeleteEventRange { .. }
+            )
+        }) && ops.iter().any(|op| {
+            matches!(
+                op,
+                BatchOp::DeleteState { store }
+                    if store.ends_with("_metadata")
+            )
+        })
     }
 
     fn is_plain_snapshot(ops: &[BatchOp<'_>]) -> bool {

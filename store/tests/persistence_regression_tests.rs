@@ -151,7 +151,8 @@ impl BatchWrite for FailingBatchWriter {
                     }
                 }
                 BatchOp::DeleteState { .. }
-                | BatchOp::DeleteEventRange { .. } => {}
+                | BatchOp::DeleteEventRange { .. }
+                | BatchOp::PurgeEvents { .. } => {}
             }
         }
         Ok(())

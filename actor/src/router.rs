@@ -15,11 +15,14 @@
 //! also returns immediately. `Route` remains for compatibility and is
 //! documented as serialized; new code should prefer `RouteAsync`/`RouteTell`.
 //!
-//! Broadcast enqueues the message to every live worker first and only then
-//! races the responses, so a fast worker can never abort a slow worker's
-//! enqueue.
+//! Broadcast and tell fanouts attempt every live worker concurrently with a
+//! bounded per-worker enqueue timeout, so one saturated worker cannot delay
+//! delivery to the others. Responses are still raced only after every enqueue
+//! attempt has completed.
 
 use async_trait::async_trait;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 use tracing::{info_span, warn};
 
 use crate::into_actor::NotPersistentActor;
@@ -27,6 +30,14 @@ use crate::{
     Actor, ActorContext, ActorPath, ActorRef, ChildAction, Error, Handler,
     Message, Response,
 };
+
+/// Bounded per-worker wait used when a broadcast or tell fanout enqueues into
+/// a worker mailbox. A saturated worker cannot block delivery to the rest.
+pub const DEFAULT_ROUTER_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Maximum number of explicit-removal tombstones kept for stale worker
+/// notifications. AddWorker clears a path's tombstone immediately.
+const MAX_DETACHED_TOMBSTONES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Strategy
@@ -119,11 +130,16 @@ pub struct Router<W: Actor + Handler<W> + NotPersistentActor> {
     /// Factories for pooled workers that should be recreated when they stop
     /// on their own. Empty for `pooled`, whose workers are not replaced.
     pool_factories: Vec<std::sync::Arc<dyn Fn() -> W + Send + Sync>>,
-    /// Paths removed explicitly. A notification queued before
-    /// `RemoveWorker` must not resurrect the worker.
-    detached: Vec<ActorPath>,
+    /// Paths removed explicitly, mapped to their tombstone generation. A
+    /// notification queued before `RemoveWorker` must not resurrect the worker.
+    detached: BTreeMap<ActorPath, u64>,
+    /// Insertion order of tombstones with their generation; stale entries for
+    /// consumed/cleared paths are skipped and periodically compacted.
+    detached_order: VecDeque<(u64, ActorPath)>,
+    next_detached_seq: u64,
     strategy: RoutingStrategy,
     next: usize,
+    enqueue_timeout: Duration,
 }
 
 impl<W: Actor + Handler<W> + NotPersistentActor> std::fmt::Debug for Router<W> {
@@ -153,9 +169,12 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
             workers,
             pending: Vec::new(),
             pool_factories: Vec::new(),
-            detached: Vec::new(),
+            detached: BTreeMap::new(),
+            detached_order: VecDeque::new(),
+            next_detached_seq: 1,
             strategy,
             next: 0,
+            enqueue_timeout: DEFAULT_ROUTER_ENQUEUE_TIMEOUT,
         }
     }
 
@@ -171,9 +190,12 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
             workers: Vec::new(),
             pending: templates,
             pool_factories: Vec::new(),
-            detached: Vec::new(),
+            detached: BTreeMap::new(),
+            detached_order: VecDeque::new(),
+            next_detached_seq: 1,
             strategy,
             next: 0,
+            enqueue_timeout: DEFAULT_ROUTER_ENQUEUE_TIMEOUT,
         }
     }
 
@@ -187,10 +209,28 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
             workers: Vec::new(),
             pending: Vec::new(),
             pool_factories: factories,
-            detached: Vec::new(),
+            detached: BTreeMap::new(),
+            detached_order: VecDeque::new(),
+            next_detached_seq: 1,
             strategy,
             next: 0,
+            enqueue_timeout: DEFAULT_ROUTER_ENQUEUE_TIMEOUT,
         }
+    }
+
+    /// Overrides the bounded per-worker enqueue wait used by broadcast and
+    /// fire-and-forget fanouts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] for out-of-range timeouts.
+    pub fn with_enqueue_timeout(
+        mut self,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        crate::actor::validate_timeout("Router enqueue timeout", timeout)?;
+        self.enqueue_timeout = timeout;
+        Ok(self)
     }
 
     /// Current live worker count.
@@ -231,6 +271,43 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Router<W> {
             }
         };
         Some(self.workers[worker].clone())
+    }
+
+    fn mark_detached(&mut self, path: ActorPath) {
+        if self.detached.contains_key(&path) {
+            return;
+        }
+        let seq = self.next_detached_seq;
+        self.next_detached_seq = seq.wrapping_add(1);
+        self.detached.insert(path.clone(), seq);
+        self.detached_order.push_back((seq, path));
+        while self.detached.len() > MAX_DETACHED_TOMBSTONES {
+            let Some((old_seq, oldest)) = self.detached_order.pop_front()
+            else {
+                break;
+            };
+            if self
+                .detached
+                .get(&oldest)
+                .is_some_and(|cur| *cur == old_seq)
+            {
+                self.detached.remove(&oldest);
+            }
+        }
+        if self.detached_order.len() > MAX_DETACHED_TOMBSTONES.saturating_mul(2)
+        {
+            let detached = &self.detached;
+            self.detached_order
+                .retain(|(seq, path)| detached.get(path) == Some(seq));
+        }
+    }
+
+    fn clear_detached(&mut self, path: &ActorPath) {
+        self.detached.remove(path);
+    }
+
+    fn consume_detached(&mut self, path: &ActorPath) -> bool {
+        self.detached.remove(path).is_some()
     }
 
     fn no_workers<T>() -> Result<T, Error> {
@@ -346,7 +423,7 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
             RouterMsg::Route(inner) => {
                 if self.strategy == RoutingStrategy::Broadcast {
                     let workers = self.broadcast_workers();
-                    return broadcast(workers, inner)
+                    return broadcast(workers, inner, self.enqueue_timeout)
                         .await
                         .map(RouterResponse::Routed);
                 }
@@ -363,8 +440,11 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
                         return Self::no_workers();
                     }
                     let (sender, receiver) = tokio::sync::oneshot::channel();
+                    let enqueue_timeout = self.enqueue_timeout;
                     drop(ctx.spawn(async move {
-                        let _ = sender.send(broadcast(workers, inner).await);
+                        let _ = sender.send(
+                            broadcast(workers, inner, enqueue_timeout).await,
+                        );
                     }));
                     return Ok(RouterResponse::RoutedAsync(receiver));
                 }
@@ -386,22 +466,12 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
                 if workers.is_empty() {
                     return Self::no_workers();
                 }
-                for worker in workers {
-                    // Enqueue failures are reported by the worker reference
-                    // itself; a tell has no response to fail.
-                    if let Err(err) = worker.tell(inner.clone()).await {
-                        warn!(
-                            worker = %worker.path(),
-                            error = %err,
-                            "Router tell could not be delivered"
-                        );
-                    }
-                }
+                fanout_tell(workers, inner, self.enqueue_timeout).await;
                 Ok(RouterResponse::Updated)
             }
             RouterMsg::AddWorker(worker) => {
                 let path = worker.path();
-                self.detached.retain(|detached| detached != &path);
+                self.clear_detached(&path);
                 if let Some(existing) = self
                     .workers
                     .iter_mut()
@@ -427,11 +497,12 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
                         true
                     }
                 });
+                let had_removed = !removed.is_empty();
                 for worker in removed {
                     ctx.unwatch(&worker);
                 }
-                if !self.detached.contains(&path) {
-                    self.detached.push(path);
+                if had_removed {
+                    self.mark_detached(path);
                 }
                 Ok(RouterResponse::Updated)
             }
@@ -447,7 +518,7 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
                 // A worker removed explicitly (or an old notification for a
                 // path that now has a live replacement) must not be
                 // resurrected or evict the current incarnation.
-                if self.detached.iter().any(|detached| detached == &path) {
+                if self.consume_detached(&path) {
                     return Ok(RouterResponse::Updated);
                 }
                 if self
@@ -482,15 +553,92 @@ impl<W: Actor + Handler<W> + NotPersistentActor> Handler<Self> for Router<W> {
 }
 
 /// Maximum number of response receivers polled concurrently by a
-/// broadcast. Enqueues stay unbounded: every worker still accepts the
-/// message before any response is awaited.
+/// broadcast.
 const ROUTER_RESPONSE_LIMIT: usize = 64;
 
-/// Broadcasts to `workers`: enqueue on every worker first, then race the
-/// responses with at most `limit` receiver tasks alive at once.
+type EnqueueOutcome<W> = (
+    usize,
+    ActorPath,
+    Result<
+        (
+            ActorPath,
+            tokio::sync::oneshot::Receiver<
+                Result<<W as Actor>::Response, Error>,
+            >,
+        ),
+        (ActorPath, String),
+    >,
+);
+
+async fn enqueue_broadcast_asks<W>(
+    workers: Vec<ActorRef<W>>,
+    message: W::Message,
+    enqueue_timeout: Duration,
+) -> (
+    Vec<(
+        ActorPath,
+        tokio::sync::oneshot::Receiver<Result<W::Response, Error>>,
+    )>,
+    Vec<(ActorPath, String)>,
+)
+where
+    W: Actor + Handler<W> + NotPersistentActor,
+{
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, worker) in workers.into_iter().enumerate() {
+        let message = message.clone();
+        tasks.spawn(async move {
+            let path = worker.path();
+            let outcome = match tokio::time::timeout(
+                enqueue_timeout,
+                worker.enqueue_ask(message),
+            )
+            .await
+            {
+                Ok(Ok(receiver)) => Ok((path.clone(), receiver)),
+                Ok(Err(err)) => Err((path.clone(), err.to_string())),
+                Err(_) => Err((
+                    path.clone(),
+                    Error::Timeout {
+                        duration: enqueue_timeout,
+                    }
+                    .to_string(),
+                )),
+            };
+            (index, path, outcome)
+        });
+    }
+    let mut results: Vec<Option<EnqueueOutcome<W>>> = Vec::new();
+    results.resize_with(tasks.len(), || None);
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((index, path, outcome)) => {
+                results[index] = Some((index, path, outcome));
+            }
+            Err(error) => {
+                warn!(error = %error, "Router broadcast enqueue task failed");
+            }
+        }
+    }
+    let mut receivers = Vec::new();
+    let mut failed = Vec::new();
+    for result in results.into_iter().flatten() {
+        let (_, _path, outcome) = result;
+        match outcome {
+            Ok(value) => receivers.push(value),
+            Err(failure) => failed.push(failure),
+        }
+    }
+    (receivers, failed)
+}
+
+/// Broadcasts to `workers`: attempts every enqueue concurrently with a
+/// bounded per-worker timeout, then races the responses with at most `limit`
+/// receiver tasks alive at once.
 async fn broadcast_with_limit<W>(
     workers: Vec<ActorRef<W>>,
     message: W::Message,
+    enqueue_timeout: Duration,
     limit: usize,
     #[cfg(test)] tracker: Option<ResponseTracker>,
 ) -> Result<W::Response, Error>
@@ -503,20 +651,13 @@ where
     // The constant and tests always pass a positive limit; keep the loop
     // making progress even if a future caller passes zero.
     let limit = limit.max(1);
-    let mut receivers = Vec::with_capacity(workers.len());
-    let mut delivered = Vec::with_capacity(workers.len());
-    let mut failed = Vec::new();
-    for worker in workers {
-        let path = worker.path();
-        match worker.enqueue_ask(message.clone()).await {
-            Ok(receiver) => {
-                delivered.push(path.clone());
-                receivers.push((path, receiver));
-            }
-            Err(err) => {
-                record_broadcast_failure(&mut failed, path, err.to_string())
-            }
-        }
+    let (enqueued, mut failed) =
+        enqueue_broadcast_asks(workers, message, enqueue_timeout).await;
+    let mut delivered: Vec<ActorPath> =
+        enqueued.iter().map(|(path, _)| path.clone()).collect();
+    let receivers = enqueued;
+    for (path, reason) in std::mem::take(&mut failed) {
+        record_broadcast_failure(&mut failed, path, reason);
     }
 
     let mut pending = receivers.into_iter();
@@ -580,21 +721,66 @@ where
     Err(Error::PartialDelivery { delivered, failed })
 }
 
-/// Broadcasts to `workers`: enqueue on every worker first, then race the
-/// responses. A fast response can no longer cancel a slow worker's pending
-/// enqueue.
+/// Broadcasts to `workers`: attempts every enqueue concurrently with a
+/// bounded per-worker timeout, then races the responses.
 async fn broadcast<W: Actor + Handler<W> + NotPersistentActor>(
     workers: Vec<ActorRef<W>>,
     message: W::Message,
+    enqueue_timeout: Duration,
 ) -> Result<W::Response, Error> {
     broadcast_with_limit(
         workers,
         message,
+        enqueue_timeout,
         ROUTER_RESPONSE_LIMIT,
         #[cfg(test)]
         None,
     )
     .await
+}
+
+/// Fire-and-forget fanout with concurrent bounded enqueues.
+async fn fanout_tell<W>(
+    workers: Vec<ActorRef<W>>,
+    message: W::Message,
+    enqueue_timeout: Duration,
+) where
+    W: Actor + Handler<W> + NotPersistentActor,
+{
+    let mut tasks = tokio::task::JoinSet::new();
+    for worker in workers {
+        let message = message.clone();
+        tasks.spawn(async move {
+            let path = worker.path();
+            match tokio::time::timeout(enqueue_timeout, worker.tell(message))
+                .await
+            {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some((path, err.to_string())),
+                Err(_) => Some((
+                    path,
+                    Error::Timeout {
+                        duration: enqueue_timeout,
+                    }
+                    .to_string(),
+                )),
+            }
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(None) => {}
+            Ok(Some((path, reason))) => warn!(
+                worker = %path,
+                error = %reason,
+                "Router tell could not be delivered"
+            ),
+            Err(error) => warn!(
+                error = %error,
+                "Router tell enqueue task failed"
+            ),
+        }
+    }
 }
 
 /// Per-broadcast response counters, valid across runtime worker threads.
@@ -659,7 +845,7 @@ fn record_broadcast_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TestProbe, TestSystem};
+    use crate::{ProbeActor, TestProbe, TestSystem};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -776,8 +962,14 @@ mod tests {
                 let workers = workers.clone();
                 let tracker = tracker.clone();
                 async move {
-                    broadcast_with_limit(workers, (), limit, Some(tracker))
-                        .await
+                    broadcast_with_limit(
+                        workers,
+                        (),
+                        DEFAULT_ROUTER_ENQUEUE_TIMEOUT,
+                        limit,
+                        Some(tracker),
+                    )
+                    .await
                 }
             });
 
@@ -843,6 +1035,7 @@ mod tests {
             let error = broadcast_with_limit(
                 workers.clone(),
                 (),
+                DEFAULT_ROUTER_ENQUEUE_TIMEOUT,
                 limit,
                 Some(tracker.clone()),
             )
@@ -887,7 +1080,12 @@ mod tests {
             .unwrap();
         stopped.ask_stop().await.unwrap();
 
-        let response = broadcast(vec![healthy, stopped], ()).await;
+        let response = broadcast(
+            vec![healthy, stopped],
+            (),
+            DEFAULT_ROUTER_ENQUEUE_TIMEOUT,
+        )
+        .await;
         assert!(response.is_ok(), "healthy response must win: {response:?}");
         healthy_probe
             .expect_msg(Duration::from_secs(1))
@@ -915,7 +1113,10 @@ mod tests {
         first.ask_stop().await.unwrap();
         second.ask_stop().await.unwrap();
 
-        let error = broadcast(vec![first, second], ()).await.unwrap_err();
+        let error =
+            broadcast(vec![first, second], (), DEFAULT_ROUTER_ENQUEUE_TIMEOUT)
+                .await
+                .unwrap_err();
         match error {
             Error::PartialDelivery { delivered, failed } => {
                 assert!(delivered.is_empty());
@@ -939,7 +1140,9 @@ mod tests {
             .unwrap();
         let path = worker.path();
 
-        let error = broadcast(vec![worker], ()).await.unwrap_err();
+        let error = broadcast(vec![worker], (), DEFAULT_ROUTER_ENQUEUE_TIMEOUT)
+            .await
+            .unwrap_err();
         match error {
             Error::PartialDelivery { delivered, failed } => {
                 assert_eq!(delivered, vec![path.clone()]);
@@ -953,5 +1156,85 @@ mod tests {
         }
 
         harness.shutdown().await;
+    }
+
+    #[test]
+    fn detached_tombstones_are_bounded_and_consume_oldest() {
+        let mut router = Router::<ProbeActor<()>>::new(
+            Vec::new(),
+            RoutingStrategy::RoundRobin,
+        );
+        let total = 100_000usize;
+        for index in 0..total {
+            router.mark_detached(ActorPath::from(
+                format!("/user/worker-{index}").as_str(),
+            ));
+        }
+        assert_eq!(router.detached.len(), MAX_DETACHED_TOMBSTONES);
+        assert_eq!(router.detached_order.len(), MAX_DETACHED_TOMBSTONES);
+        let newest =
+            ActorPath::from(format!("/user/worker-{}", total - 1).as_str());
+        let oldest = ActorPath::from("/user/worker-0");
+        assert!(router.detached.contains_key(&newest));
+        assert!(router.consume_detached(&newest));
+        assert!(!router.detached.contains_key(&newest));
+        assert!(!router.consume_detached(&oldest));
+
+        // Re-inserting the same tombstone is idempotent (no growth).
+        let before = router.detached.len();
+        router.mark_detached(newest.clone());
+        router.mark_detached(newest.clone());
+        assert_eq!(router.detached.len(), before + 1);
+    }
+
+    #[test]
+    fn detached_order_does_not_leak_on_consumed_or_cleared_tombstones() {
+        let mut router = Router::<ProbeActor<()>>::new(
+            Vec::new(),
+            RoutingStrategy::RoundRobin,
+        );
+        for index in 0..50_000usize {
+            let consumed =
+                ActorPath::from(format!("/user/consumed-{index}").as_str());
+            router.mark_detached(consumed.clone());
+            assert!(router.consume_detached(&consumed));
+            let cleared =
+                ActorPath::from(format!("/user/cleared-{index}").as_str());
+            router.mark_detached(cleared.clone());
+            router.clear_detached(&cleared);
+        }
+        assert!(router.detached.is_empty());
+        assert!(
+            router.detached_order.len()
+                <= MAX_DETACHED_TOMBSTONES.saturating_mul(2) + 2,
+            "order bookkeeping must stay bounded: {}",
+            router.detached_order.len()
+        );
+
+        // A stale order entry for a consumed path must not evict a newer
+        // tombstone; eviction must skip it and remove the oldest live entry.
+        let mut router = Router::<ProbeActor<()>>::new(
+            Vec::new(),
+            RoutingStrategy::RoundRobin,
+        );
+        let target = ActorPath::from("/user/live-target");
+        let older_live = ActorPath::from("/user/older-live");
+        router.mark_detached(target.clone());
+        assert!(router.consume_detached(&target));
+        router.mark_detached(older_live.clone());
+        router.mark_detached(target.clone());
+        for index in 0..(MAX_DETACHED_TOMBSTONES - 1) {
+            router.mark_detached(ActorPath::from(
+                format!("/user/filler-{index}").as_str(),
+            ));
+        }
+        assert!(
+            router.detached.contains_key(&target),
+            "stale order entry must not remove the newer tombstone"
+        );
+        assert!(
+            !router.detached.contains_key(&older_live),
+            "eviction must remove the actual oldest live tombstone"
+        );
     }
 }

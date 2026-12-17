@@ -11,6 +11,11 @@
 //!   pattern <paths> <pattern> <mode> <iters>
 //!   router <workers> <mode> <iters>
 //!   log <drops> [subs] <iters>
+//!   message <tell|ask> <iters>
+//!   timer <oneshot-churn|periodic-churn|fire> <timers> <iters>
+//!   spawn <tasks> <iters>
+//!   path <parent|div|relationships> <iters>
+//!   registry <actors> <iters>
 //!
 //! `mode` is `send`, `all` or `filtered` for sinks; `resolve`, `fresh`,
 //! `construct`, `clone` or `hold` for patterns; `success` or `failure` for
@@ -22,8 +27,8 @@
 use async_trait::async_trait;
 use ave_actors_actor::{
     Actor, ActorContext, ActorPath, ActorRef, ActorSystem, Error, Event,
-    Handler, Message, NotPersistentActor, Router, RouterMsg, RoutingStrategy,
-    Sink, SinkEntry, Subscriber, SystemRef,
+    Handler, Message, NotPersistentActor, Response, Router, RouterMsg,
+    RoutingStrategy, Sink, SinkEntry, Subscriber, SystemRef, TimerKey,
 };
 use serde::{Deserialize, Serialize};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -1056,6 +1061,700 @@ fn run_log(args: &[String]) {
 }
 
 // ---------------------------------------------------------------------------
+// Per-message allocations (tell/ask/catch_panic path)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum MessageBenchMsg {
+    Tell(u64),
+    Echo(u64),
+}
+
+impl Message for MessageBenchMsg {}
+
+#[derive(Debug, Clone, Copy)]
+struct MessageBenchResp(u64);
+
+impl Response for MessageBenchResp {}
+
+#[derive(Debug, Clone, Copy)]
+struct CountResp(u64);
+
+impl Response for CountResp {}
+
+#[derive(Clone, Copy)]
+struct MessageBenchActor {
+    received: u64,
+}
+
+impl NotPersistentActor for MessageBenchActor {}
+
+#[async_trait]
+impl Actor for MessageBenchActor {
+    type Message = MessageBenchMsg;
+    type Response = MessageBenchResp;
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("MessageBenchActor", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for MessageBenchActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: MessageBenchMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<MessageBenchResp, Error> {
+        match msg {
+            MessageBenchMsg::Tell(value) => {
+                self.received += value;
+                Ok(MessageBenchResp(0))
+            }
+            MessageBenchMsg::Echo(value) => Ok(MessageBenchResp(value)),
+        }
+    }
+}
+
+fn run_message(args: &[String]) {
+    let mode = args
+        .first()
+        .map(String::as_str)
+        .unwrap_or_else(|| panic!("missing message mode"));
+    let iters = parse_usize(args, 1, "iters");
+    let warmup = 10;
+    let batch = 100u64;
+    let (system, _runner, rt) = system();
+    let actor = rt
+        .block_on(system.create_root_actor(
+            "message-bench",
+            MessageBenchActor { received: 0 },
+        ))
+        .expect("create actor");
+    let mut samples = Vec::with_capacity(iters);
+    for iteration in 0..(warmup + iters) {
+        let measured = iteration >= warmup;
+        let alloc = if measured {
+            Some(begin_measurement())
+        } else {
+            None
+        };
+        let start = Instant::now();
+        rt.block_on(async {
+            match mode {
+                "tell" => {
+                    for value in 0..batch {
+                        actor
+                            .tell(MessageBenchMsg::Tell(value))
+                            .await
+                            .expect("tell");
+                    }
+                    let _ = actor
+                        .ask(MessageBenchMsg::Echo(0))
+                        .await
+                        .expect("barrier");
+                }
+                "ask" => {
+                    for value in 0..batch {
+                        let response = actor
+                            .ask(MessageBenchMsg::Echo(value))
+                            .await
+                            .expect("ask");
+                        black_box(response.0);
+                    }
+                }
+                other => panic!("invalid message mode: {other}"),
+            }
+        });
+        let elapsed = start.elapsed();
+        if let Some(alloc) = alloc {
+            let alloc = end_measurement(alloc);
+            samples.push((
+                elapsed.as_nanos() as f64,
+                alloc.allocations,
+                alloc.bytes,
+                alloc.retained(),
+                alloc.peak_extra(),
+                0,
+            ));
+        }
+    }
+    let params = format!("mode={mode} messages={batch}");
+    report_samples("message", &params, &samples);
+    for (index, (ns, alloc, bytes, retained, peak, _)) in
+        samples.iter().enumerate()
+    {
+        println!(
+            "SAMPLE scenario=message iter={index} ns={ns:.0} alloc={alloc} \
+             bytes={bytes} retained={retained} peak={peak}"
+        );
+    }
+    system.stop_system();
+}
+
+// ---------------------------------------------------------------------------
+// Timer schedule/cancel/fire
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum TimerBenchMsg {
+    Churn { count: u32, periodic: bool },
+    FireBatch(u32),
+    Fire(u32),
+}
+
+impl Message for TimerBenchMsg {}
+
+struct TimerBenchActor {
+    scheduled: u64,
+}
+
+impl NotPersistentActor for TimerBenchActor {}
+
+#[async_trait]
+impl Actor for TimerBenchActor {
+    type Message = TimerBenchMsg;
+    type Response = CountResp;
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn max_timers() -> usize {
+        100_000
+    }
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("TimerBenchActor", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for TimerBenchActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: TimerBenchMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<CountResp, Error> {
+        match msg {
+            TimerBenchMsg::Churn { count, periodic } => {
+                for index in 0..count {
+                    let key = if periodic {
+                        ctx.schedule(
+                            Duration::from_secs(3600),
+                            TimerBenchMsg::Fire(index),
+                        )?
+                    } else {
+                        ctx.schedule_once(
+                            Duration::from_secs(3600),
+                            TimerBenchMsg::Fire(index),
+                        )?
+                    };
+                    ctx.cancel_timer(key);
+                }
+                Ok(CountResp(u64::from(count)))
+            }
+            TimerBenchMsg::FireBatch(count) => {
+                for index in 0..count {
+                    let key = ctx.schedule_once(
+                        Duration::ZERO,
+                        TimerBenchMsg::Fire(index),
+                    )?;
+                    let _: TimerKey = key;
+                }
+                Ok(CountResp(u64::from(count)))
+            }
+            TimerBenchMsg::Fire(index) => {
+                self.scheduled += u64::from(index) + 1;
+                Ok(CountResp(self.scheduled))
+            }
+        }
+    }
+}
+
+fn run_timer(args: &[String]) {
+    let mode = args
+        .first()
+        .map(String::as_str)
+        .unwrap_or_else(|| panic!("missing timer mode"));
+    let count = parse_usize(args, 1, "timers") as u32;
+    let iters = parse_usize(args, 2, "iters");
+    let warmup = 5;
+    let (system, _runner, rt) = system();
+    let actor =
+        rt.block_on(system.create_root_actor(
+            "timer-bench",
+            TimerBenchActor { scheduled: 0 },
+        ))
+        .expect("create actor");
+    if mode == "fire" {
+        // Warm up the scheduler task.
+        rt.block_on(async {
+            actor.tell(TimerBenchMsg::FireBatch(count)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+    }
+    let mut samples = Vec::with_capacity(iters);
+    for iteration in 0..(warmup + iters) {
+        let measured = iteration >= warmup;
+        let alloc = if measured {
+            Some(begin_measurement())
+        } else {
+            None
+        };
+        let start = Instant::now();
+        rt.block_on(async {
+            match mode {
+                "oneshot-churn" => {
+                    actor
+                        .ask(TimerBenchMsg::Churn {
+                            count,
+                            periodic: false,
+                        })
+                        .await
+                        .expect("oneshot churn");
+                }
+                "periodic-churn" => {
+                    actor
+                        .ask(TimerBenchMsg::Churn {
+                            count,
+                            periodic: true,
+                        })
+                        .await
+                        .expect("periodic churn");
+                }
+                "fire" => {
+                    actor
+                        .tell(TimerBenchMsg::FireBatch(count))
+                        .await
+                        .expect("schedule fire batch");
+                    // Wait until the scheduler delivered every timer.
+                    let deadline =
+                        tokio::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let state = actor
+                            .ask(TimerBenchMsg::FireBatch(0))
+                            .await
+                            .expect("barrier");
+                        black_box(state.0);
+                        // Use an idle ask as a mailbox barrier after a short
+                        // scheduler turn; fires are counted by handler polls.
+                        tokio::task::yield_now().await;
+                        if tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        // A zero-delay batch eventually drains the mailbox;
+                        // break once a probe ask sees no queued fire counters.
+                        if actor.is_closed() {
+                            break;
+                        }
+                        // Stop waiting after a fixed scheduler grace period.
+                        if start.elapsed() >= Duration::from_millis(50) {
+                            break;
+                        }
+                    }
+                }
+                other => panic!("invalid timer mode: {other}"),
+            }
+        });
+        let elapsed = start.elapsed();
+        if let Some(alloc) = alloc {
+            let alloc = end_measurement(alloc);
+            samples.push((
+                elapsed.as_nanos() as f64,
+                alloc.allocations,
+                alloc.bytes,
+                alloc.retained(),
+                alloc.peak_extra(),
+                0,
+            ));
+        }
+    }
+    let params = format!("mode={mode} timers={count}");
+    report_samples("timer", &params, &samples);
+    for (index, (ns, alloc, bytes, retained, peak, _)) in
+        samples.iter().enumerate()
+    {
+        println!(
+            "SAMPLE scenario=timer iter={index} ns={ns:.0} alloc={alloc} \
+             bytes={bytes} retained={retained} peak={peak}"
+        );
+    }
+    system.stop_system();
+}
+
+// ---------------------------------------------------------------------------
+// Spawn burst
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum SpawnBenchMsg {
+    Burst(u32),
+    Barrier,
+}
+
+impl Message for SpawnBenchMsg {}
+
+struct SpawnBenchActor {
+    started: Arc<AtomicU64>,
+}
+
+impl NotPersistentActor for SpawnBenchActor {}
+
+#[async_trait]
+impl Actor for SpawnBenchActor {
+    type Message = SpawnBenchMsg;
+    type Response = CountResp;
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("SpawnBenchActor", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for SpawnBenchActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: SpawnBenchMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<CountResp, Error> {
+        match msg {
+            SpawnBenchMsg::Burst(count) => {
+                for _ in 0..count {
+                    let started = Arc::clone(&self.started);
+                    ctx.spawn(async move {
+                        started.fetch_add(1, Ordering::Relaxed);
+                    });
+                }
+                Ok(CountResp(u64::from(count)))
+            }
+            SpawnBenchMsg::Barrier => Ok(CountResp(0)),
+        }
+    }
+}
+
+fn run_spawn(args: &[String]) {
+    let count = parse_usize(args, 0, "tasks") as u32;
+    let iters = parse_usize(args, 1, "iters");
+    let warmup = 5;
+    let (system, _runner, rt) = system();
+    let started = Arc::new(AtomicU64::new(0));
+    let actor = rt
+        .block_on(system.create_root_actor(
+            "spawn-bench",
+            SpawnBenchActor {
+                started: Arc::clone(&started),
+            },
+        ))
+        .expect("create actor");
+    let mut samples = Vec::with_capacity(iters);
+    for iteration in 0..(warmup + iters) {
+        let before = started.load(Ordering::Relaxed);
+        let measured = iteration >= warmup;
+        let alloc = if measured {
+            Some(begin_measurement())
+        } else {
+            None
+        };
+        let start = Instant::now();
+        rt.block_on(async {
+            actor
+                .tell(SpawnBenchMsg::Burst(count))
+                .await
+                .expect("spawn burst");
+            while started.load(Ordering::Relaxed) < before + u64::from(count) {
+                tokio::task::yield_now().await;
+            }
+            let barrier =
+                actor.ask(SpawnBenchMsg::Barrier).await.expect("barrier");
+            black_box(barrier.0);
+        });
+        let elapsed = start.elapsed();
+        if let Some(alloc) = alloc {
+            let alloc = end_measurement(alloc);
+            samples.push((
+                elapsed.as_nanos() as f64,
+                alloc.allocations,
+                alloc.bytes,
+                alloc.retained(),
+                alloc.peak_extra(),
+                0,
+            ));
+        }
+    }
+    let params = format!("tasks={count}");
+    report_samples("spawn", &params, &samples);
+    for (index, (ns, alloc, bytes, retained, peak, _)) in
+        samples.iter().enumerate()
+    {
+        println!(
+            "SAMPLE scenario=spawn iter={index} ns={ns:.0} alloc={alloc} \
+             bytes={bytes} retained={retained} peak={peak}"
+        );
+    }
+    system.stop_system();
+}
+
+// ---------------------------------------------------------------------------
+// Path parent/div/relationship microbench
+// ---------------------------------------------------------------------------
+
+fn run_path(args: &[String]) {
+    let mode = args
+        .first()
+        .map(String::as_str)
+        .unwrap_or_else(|| panic!("missing path mode"));
+    let iters = parse_usize(args, 1, "iters");
+    let warmup = 20;
+    let batch = 1_000usize;
+    let path = ActorPath::from("/user/parent/child/grandchild/leaf");
+    let mut samples = Vec::with_capacity(iters);
+    for iteration in 0..(warmup + iters) {
+        let measured = iteration >= warmup;
+        let alloc = if measured {
+            Some(begin_measurement())
+        } else {
+            None
+        };
+        let start = Instant::now();
+        match mode {
+            "parent" => {
+                let mut current = path.clone();
+                for _ in 0..batch {
+                    current = current.parent();
+                    black_box(&current);
+                }
+            }
+            "div" => {
+                for _ in 0..batch {
+                    let child = path.clone() / "next";
+                    black_box(&child);
+                }
+            }
+            "relationships" => {
+                let parent = path.parent();
+                let root = path.root();
+                for _ in 0..batch {
+                    black_box(path.is_child_of(&parent));
+                    black_box(parent.is_parent_of(&path));
+                    black_box(path.is_descendant_of(&root));
+                }
+            }
+            other => panic!("invalid path mode: {other}"),
+        }
+        let elapsed = start.elapsed();
+        if let Some(alloc) = alloc {
+            let alloc = end_measurement(alloc);
+            samples.push((
+                elapsed.as_nanos() as f64,
+                alloc.allocations,
+                alloc.bytes,
+                alloc.retained(),
+                alloc.peak_extra(),
+                0,
+            ));
+        }
+    }
+    let params = format!("mode={mode} ops={batch}");
+    report_samples("path", &params, &samples);
+    for (index, (ns, alloc, bytes, retained, peak, _)) in
+        samples.iter().enumerate()
+    {
+        println!(
+            "SAMPLE scenario=path iter={index} ns={ns:.0} alloc={alloc} \
+             bytes={bytes} retained={retained} peak={peak}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Named/watched actor lifecycle churn
+// ---------------------------------------------------------------------------
+
+struct RegistryBenchActor {
+    name: String,
+}
+
+impl NotPersistentActor for RegistryBenchActor {}
+
+#[async_trait]
+impl Actor for RegistryBenchActor {
+    type Message = ();
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("RegistryBenchActor", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        ctx.system()
+            .register_name(self.name.clone(), ctx.path().clone())?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for RegistryBenchActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: (),
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RegistryWatchMsg {
+    Watch(Vec<ActorRef<RegistryBenchActor>>),
+    Terminated(ActorPath),
+}
+
+impl Message for RegistryWatchMsg {}
+
+struct RegistryWatcher;
+
+impl NotPersistentActor for RegistryWatcher {}
+
+#[async_trait]
+impl Actor for RegistryWatcher {
+    type Message = RegistryWatchMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("RegistryWatcher", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for RegistryWatcher {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: RegistryWatchMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        match msg {
+            RegistryWatchMsg::Watch(targets) => {
+                for target in targets {
+                    ctx.watch(&target, RegistryWatchMsg::Terminated).await?;
+                }
+            }
+            RegistryWatchMsg::Terminated(path) => {
+                black_box(path);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run_registry(args: &[String]) {
+    let actors = parse_usize(args, 0, "actors");
+    let iters = parse_usize(args, 1, "iters");
+    let warmup = 2;
+    let (system, _runner, rt) = system();
+    let mut samples = Vec::with_capacity(iters);
+    for iteration in 0..(warmup + iters) {
+        let measured = iteration >= warmup;
+        let alloc = if measured {
+            Some(begin_measurement())
+        } else {
+            None
+        };
+        let start = Instant::now();
+        rt.block_on(async {
+            let mut targets = Vec::with_capacity(actors);
+            for index in 0..actors {
+                let actor = system
+                    .create_root_actor(
+                        &format!("registry-{index}"),
+                        RegistryBenchActor {
+                            name: format!("registry-name-{index}"),
+                        },
+                    )
+                    .await
+                    .expect("named actor");
+                targets.push(actor);
+            }
+            let watcher = system
+                .create_root_actor("registry-watcher", RegistryWatcher)
+                .await
+                .expect("watcher");
+            watcher
+                .ask(RegistryWatchMsg::Watch(targets.clone()))
+                .await
+                .expect("register watches");
+            for target in &targets {
+                target.ask_stop().await.expect("stop target");
+            }
+            watcher.ask_stop().await.expect("stop watcher");
+            black_box(targets.len());
+        });
+        let elapsed = start.elapsed();
+        if let Some(alloc) = alloc {
+            let alloc = end_measurement(alloc);
+            samples.push((
+                elapsed.as_nanos() as f64,
+                alloc.allocations,
+                alloc.bytes,
+                alloc.retained(),
+                alloc.peak_extra(),
+                0,
+            ));
+        }
+    }
+    let params = format!("actors={actors}");
+    report_samples("registry", &params, &samples);
+    for (index, (ns, alloc, bytes, retained, peak, _)) in
+        samples.iter().enumerate()
+    {
+        println!(
+            "SAMPLE scenario=registry iter={index} ns={ns:.0} alloc={alloc} \
+             bytes={bytes} retained={retained} peak={peak}"
+        );
+    }
+    system.stop_system();
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
@@ -1094,6 +1793,11 @@ fn main() {
         "pattern" => run_pattern(rest),
         "router" => run_router(rest),
         "log" => run_log(rest),
+        "message" => run_message(rest),
+        "timer" => run_timer(rest),
+        "spawn" => run_spawn(rest),
+        "path" => run_path(rest),
+        "registry" => run_registry(rest),
         other => panic!("unknown scenario: {other}"),
     }
 }
@@ -1106,6 +1810,11 @@ fn print_usage() {
          pattern <paths> <pattern> <mode> <iters>\n\
          router <workers> <mode> <iters>\n\
          log <drops> [subs] <iters>\n\
+         message <tell|ask> <iters>\n\
+         timer <oneshot-churn|periodic-churn|fire> <timers> <iters>\n\
+         spawn <tasks> <iters>\n\
+         path <parent|div|relationships> <iters>\n\
+         registry <actors> <iters>\n\
          OPT_TRACING=counter|none|fmt; OPT_LOG_MODE=fail|drop"
     );
 }

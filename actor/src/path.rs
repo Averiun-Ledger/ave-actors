@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use std::cmp::Ordering;
 use std::fmt::{Error as FmtError, Formatter};
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 
 /// Maximum depth allowed for an actor path (number of segments).
 const MAX_PATH_DEPTH: usize = 255;
@@ -18,19 +19,62 @@ const fn is_valid_segment_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
 
+/// Shared immutable segment storage for one full concrete path.
+///
+/// `ActorPath` itself carries an active prefix length, so `parent`, `root`,
+/// and `at_level` are refcount clones with no per-segment allocation.
+struct PathInner {
+    segments: Box<[Arc<str>]>,
+}
+
+fn empty_inner() -> Arc<PathInner> {
+    static EMPTY: OnceLock<Arc<PathInner>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| {
+        Arc::new(PathInner {
+            segments: Box::new([]),
+        })
+    }))
+}
+
 /// A slash-separated path that uniquely identifies an actor in the system (e.g. `/user/orders/order-42`).
 ///
 /// Paths are built by appending segments with the `/` operator. The first
 /// segment is conventionally the root scope (`user`, `system`, etc.).
-#[derive(Clone, Hash, Eq, PartialEq, PartialOrd, Ord)]
-pub struct ActorPath(Arc<[String]>);
+#[derive(Clone)]
+pub struct ActorPath {
+    inner: Arc<PathInner>,
+    level: usize,
+}
+
+impl ActorPath {
+    fn from_segments(segments: Vec<Arc<str>>) -> Self {
+        let level = segments.len();
+        if level == 0 {
+            return Self {
+                inner: empty_inner(),
+                level: 0,
+            };
+        }
+        Self {
+            inner: Arc::new(PathInner {
+                segments: segments.into_boxed_slice(),
+            }),
+            level,
+        }
+    }
+}
 
 impl Serialize for ActorPath {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        self.0.as_ref().serialize(serializer)
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.level))?;
+        for segment in self.segments() {
+            seq.serialize_element(segment.as_ref())?;
+        }
+        seq.end()
     }
 }
 
@@ -41,90 +85,131 @@ impl<'de> Deserialize<'de> for ActorPath {
     {
         use serde::de::Error as DeError;
         let vec = Vec::<String>::deserialize(deserializer)?;
-        let path = Self(Arc::from(vec));
+        let path = Self::from_segments(
+            vec.into_iter().map(Arc::<str>::from).collect(),
+        );
         path.validate().map_err(D::Error::custom)?;
         Ok(path)
+    }
+}
+
+impl PartialEq for ActorPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.segments() == other.segments()
+    }
+}
+
+impl Eq for ActorPath {}
+
+impl PartialOrd for ActorPath {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ActorPath {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.segments().cmp(other.segments())
+    }
+}
+
+impl Hash for ActorPath {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.segments().hash(state);
     }
 }
 
 impl ActorPath {
     /// Returns a path containing only the first segment (the root scope).
     pub fn root(&self) -> Self {
-        self.0.first().map_or_else(
-            || Self(Arc::from([])),
-            |first| Self(Arc::from([first.clone()])),
-        )
+        if self.level <= 1 {
+            self.clone()
+        } else {
+            Self {
+                inner: Arc::clone(&self.inner),
+                level: 1,
+            }
+        }
     }
 
     /// Returns this path with its last segment removed, or an empty path if already at root.
     pub fn parent(&self) -> Self {
-        if self.0.len() > 1 {
-            Self(Arc::from(&self.0[..self.0.len() - 1]))
-        } else {
-            Self(Arc::from([]))
+        match self.level {
+            0 => self.clone(),
+            1 => Self {
+                inner: empty_inner(),
+                level: 0,
+            },
+            _ => Self {
+                inner: Arc::clone(&self.inner),
+                level: self.level - 1,
+            },
         }
     }
 
     /// Returns the last segment of the path (the actor's local id).
     pub fn key(&self) -> &str {
-        self.0.last().map(|s| s.as_str()).unwrap_or("")
+        self.segments().last().map_or("", |s| s.as_ref())
     }
 
     /// Returns the first segment of the path (the root scope), or an empty
     /// string if the path has no segments.
     pub fn scope_key(&self) -> &str {
-        self.0.first().map(|s| s.as_str()).unwrap_or("")
+        self.segments().first().map_or("", |s| s.as_ref())
     }
 
     /// Returns the number of segments in this path (its depth).
     pub fn level(&self) -> usize {
-        self.0.len()
+        self.level
     }
 
     /// Returns the path segments in order.
-    pub(crate) fn segments(&self) -> &[String] {
-        &self.0
+    pub(crate) fn segments(&self) -> &[Arc<str>] {
+        &self.inner.segments[..self.level]
     }
 
     /// Returns this path truncated to `level` segments, or `self` unchanged if `level` is out of range.
     pub fn at_level(&self, level: usize) -> Self {
-        if level < 1 || level >= self.level() {
+        if level < 1 || level >= self.level {
             self.clone()
-        } else if level == self.level() - 1 {
-            self.parent()
         } else {
-            Self(Arc::from(&self.0[..level]))
+            Self {
+                inner: Arc::clone(&self.inner),
+                level,
+            }
         }
     }
 
     /// Returns `true` if this path has no segments (e.g. parsed from `"/"`).
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.level == 0
     }
 
     /// Returns `true` if this path is a proper prefix of `other`, meaning this actor is an ancestor of `other`.
     pub fn is_ancestor_of(&self, other: &Self) -> bool {
-        self.0.len() < other.0.len() && other.0.starts_with(&self.0)
+        self.level < other.level
+            && other.segments().starts_with(self.segments())
     }
 
     /// Returns `true` if `other` is a proper prefix of this path, meaning this actor is a descendant of `other`.
     pub fn is_descendant_of(&self, other: &Self) -> bool {
-        other.0.len() < self.0.len() && self.0.starts_with(&other.0)
+        other.is_ancestor_of(self)
     }
 
     /// Returns `true` if this path is the direct parent of `other` (one level above it).
     pub fn is_parent_of(&self, other: &Self) -> bool {
-        *self == other.parent()
+        self.level + 1 == other.level
+            && self.segments() == &other.segments()[..self.level]
     }
 
     /// Returns `true` if `other` is the direct parent of this path (this path is one level below `other`).
     pub fn is_child_of(&self, other: &Self) -> bool {
-        self.parent() == *other
+        other.is_parent_of(self)
     }
 
     /// Returns `true` if this path has exactly one segment, i.e. it is a direct child of the root scope.
     pub fn is_top_level(&self) -> bool {
-        self.0.len() == 1
+        self.level == 1
     }
 
     /// Validates that `segment` is a legal `ActorPath` component.
@@ -163,18 +248,17 @@ impl ActorPath {
     /// Validates the full path: each segment must be legal and the depth must
     /// not exceed 255 segments.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.0.len() > MAX_PATH_DEPTH {
+        if self.level > MAX_PATH_DEPTH {
             return Err(Error::InvalidConfiguration {
                 component: "ActorPath".to_owned(),
                 reason: format!(
                     "path depth {} exceeds maximum {}",
-                    self.0.len(),
-                    MAX_PATH_DEPTH
+                    self.level, MAX_PATH_DEPTH
                 ),
             });
         }
-        for segment in self.0.iter() {
-            Self::validate_segment(segment)?;
+        for segment in self.segments() {
+            Self::validate_segment(segment.as_ref())?;
         }
         Ok(())
     }
@@ -194,13 +278,13 @@ impl ActorPath {
 /// Creates a path from a `/`-separated string such as `"/user/parent/child"`.
 impl From<&str> for ActorPath {
     fn from(str: &str) -> Self {
-        let tokens: Vec<String> = str
+        let segments = str
             .split('/')
-            .map(|s| s.trim())
+            .map(str::trim)
             .filter(|x| !x.is_empty())
-            .map(|s| s.to_string())
+            .map(Arc::<str>::from)
             .collect();
-        Self(Arc::from(tokens))
+        Self::from_segments(segments)
     }
 }
 
@@ -222,36 +306,42 @@ impl std::ops::Div<&str> for ActorPath {
     type Output = Self;
 
     fn div(self, rhs: &str) -> Self::Output {
-        let mut keys = self.0.to_vec();
-        let mut tokens: Vec<String> = rhs
+        let tokens: Vec<Arc<str>> = rhs
             .split('/')
-            .map(|s| s.trim())
+            .map(str::trim)
             .filter(|x| !x.is_empty())
-            .map(|s| s.to_string())
+            .map(Arc::<str>::from)
             .collect();
-
-        keys.append(&mut tokens);
-        Self(Arc::from(keys))
+        if tokens.is_empty() {
+            return self;
+        }
+        let mut keys =
+            Vec::with_capacity(self.level.saturating_add(tokens.len()));
+        keys.extend(self.segments().iter().cloned());
+        keys.extend(tokens);
+        Self::from_segments(keys)
     }
 }
 
 impl std::fmt::Display for ActorPath {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
-        match self.level().cmp(&1) {
-            Ordering::Less => write!(f, "/"),
-            Ordering::Equal => write!(f, "/{}", self.0[0]),
-            Ordering::Greater => write!(f, "/{}", self.0.join("/")),
+        if self.level == 0 {
+            return f.write_str("/");
         }
+        f.write_str("/")?;
+        for (index, segment) in self.segments().iter().enumerate() {
+            if index > 0 {
+                f.write_str("/")?;
+            }
+            f.write_str(segment.as_ref())?;
+        }
+        Ok(())
     }
 }
 
 impl std::fmt::Debug for ActorPath {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
-        match self.level().cmp(&1) {
-            Ordering::Less => write!(f, "/"),
-            Ordering::Equal => write!(f, "/{}", self.0[0]),
-            Ordering::Greater => write!(f, "/{}", self.0.join("/")),
-        }
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -263,7 +353,7 @@ mod tests {
     #[test]
     fn parse_empty_string() {
         let path = ActorPath::from("");
-        assert_eq!(path.0.as_ref(), &Vec::<String>::new());
+        assert!(path.segments().is_empty());
         assert_eq!(format!("{path:?}"), "/");
     }
 
@@ -278,21 +368,36 @@ mod tests {
     fn parse_single_root() {
         let path = ActorPath::from("/acme");
         println!("{:?}", path);
-        assert_eq!(path.0.as_ref(), &vec!["acme"]);
+        let segments: Vec<&str> = path
+            .segments()
+            .iter()
+            .map(|segment| segment.as_ref())
+            .collect();
+        assert_eq!(segments, vec!["acme"]);
     }
 
     #[test]
     fn parse_two_deep() {
         let path = ActorPath::from("/acme/building");
         println!("{:?}", path);
-        assert_eq!(path.0.as_ref(), &vec!["acme", "building"]);
+        let segments: Vec<&str> = path
+            .segments()
+            .iter()
+            .map(|segment| segment.as_ref())
+            .collect();
+        assert_eq!(segments, vec!["acme", "building"]);
     }
 
     #[test]
     fn parse_three_deep() {
         let path = ActorPath::from("/acme/building/room");
         println!("{:?}", path);
-        assert_eq!(path.0.as_ref(), &vec!["acme", "building", "room"]);
+        let segments: Vec<&str> = path
+            .segments()
+            .iter()
+            .map(|segment| segment.as_ref())
+            .collect();
+        assert_eq!(segments, vec!["acme", "building", "room"]);
     }
 
     #[test]
@@ -321,7 +426,13 @@ mod tests {
     fn parse_get_parent() {
         let path = ActorPath::from("/acme/building/room/sensor").parent();
         println!("{:?}", path);
-        assert_eq!(path.parent().0.as_ref(), &vec!["acme", "building"]);
+        let grandparent = path.parent();
+        let segments: Vec<&str> = grandparent
+            .segments()
+            .iter()
+            .map(|segment| segment.as_ref())
+            .collect();
+        assert_eq!(segments, vec!["acme", "building"]);
     }
 
     #[test]
@@ -527,5 +638,26 @@ mod tests {
     fn test_try_from_str_validates() {
         assert!(ActorPath::try_from_str("/a/b").is_ok());
         assert!(ActorPath::try_from_str("/a/b c").is_err());
+    }
+
+    #[test]
+    fn parent_root_and_at_level_share_segment_storage() {
+        let path = ActorPath::from("/user/a/b/c");
+        let parent = path.parent();
+        let root = path.root();
+        let truncated = path.at_level(2);
+        assert!(Arc::ptr_eq(&path.inner, &parent.inner));
+        assert!(Arc::ptr_eq(&path.inner, &root.inner));
+        assert!(Arc::ptr_eq(&path.inner, &truncated.inner));
+        assert_eq!(parent.level(), 3);
+        assert_eq!(root.level(), 1);
+        assert_eq!(truncated.level(), 2);
+        assert!(path.is_child_of(&parent));
+        assert!(parent.is_parent_of(&path));
+        assert!(path.is_descendant_of(&root));
+
+        let child = path.clone() / "d";
+        assert!(!Arc::ptr_eq(&path.inner, &child.inner));
+        assert_eq!(child.level(), 5);
     }
 }

@@ -651,6 +651,37 @@ struct ActiveSub<E: Event> {
 /// the queue its pump owns.
 type SnapshotEntry<E> = (Arc<SinkEntry<E>>, tokio::sync::mpsc::Sender<Arc<E>>);
 
+impl<E: Event> SinkInner<E> {
+    /// Aborts the dispatcher and pumps and marks the sink closed uncleanly.
+    ///
+    /// Synchronous cleanup used by cancellation guards and by removal or
+    /// replacement of a registered sink. Already-running synchronous user code
+    /// cannot be interrupted, but all handles and queued references are dropped.
+    fn abort_and_close(&self) {
+        self.clean.store(false, Ordering::SeqCst);
+        drop(self.sender.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some(worker) =
+            self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            worker.abort();
+        }
+        let drained: Vec<ActiveSub<E>> = self
+            .entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for active in drained {
+            active.handle.abort();
+            drop(active.sender);
+            drop(active.handle);
+        }
+        emit_log_summaries(&self.name, self.limiter.flush());
+        self.state.store(SINK_CLOSED, Ordering::SeqCst);
+        self.closed.notify_waiters();
+    }
+}
+
 /// Performs idempotent cleanup if a shutdown future is cancelled or panics,
 /// then marks the sink closed and wakes waiters.
 struct ShutdownGuard<E: Event> {
@@ -663,38 +694,7 @@ impl<E: Event> Drop for ShutdownGuard<E> {
         if self.completed {
             return;
         }
-        self.inner.clean.store(false, Ordering::SeqCst);
-        drop(
-            self.inner
-                .sender
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-        );
-        if let Some(worker) = self
-            .inner
-            .worker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            worker.abort();
-        }
-        let drained: Vec<ActiveSub<E>> = self
-            .inner
-            .entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
-        for active in drained {
-            active.handle.abort();
-            drop(active.sender);
-            drop(active.handle);
-        }
-        emit_log_summaries(&self.inner.name, self.inner.limiter.flush());
-        self.inner.state.store(SINK_CLOSED, Ordering::SeqCst);
-        self.inner.closed.notify_waiters();
+        self.inner.abort_and_close();
     }
 }
 
@@ -1512,6 +1512,25 @@ impl<E: Event> Sink<E> {
                 }
             }
         }
+    }
+
+    /// Immediately terminates the sink and aborts its dispatcher/pumps.
+    ///
+    /// Used when a registered sink is removed or replaced. Pending events are
+    /// discarded, pending diagnostic summaries are flushed once, and later
+    /// `shutdown` callers observe the unclean result. If the sink is already
+    /// shutting down, the in-progress shutdown owns completion.
+    pub(crate) fn terminate(&self) {
+        let _guard = self
+            .inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.inner.state.load(Ordering::SeqCst) != SINK_OPEN {
+            return;
+        }
+        self.inner.state.store(SINK_CLOSING, Ordering::SeqCst);
+        self.inner.abort_and_close();
     }
 
     /// Gracefully shut down the sink.
@@ -3329,6 +3348,58 @@ mod tests {
             "WARN retries must not produce ERROR summaries: {:?}",
             writer.lines()
         );
+    }
+
+    struct PendingDropSubscriber {
+        entered: Arc<tokio::sync::Notify>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct FutureDropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for FutureDropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl Subscriber<()> for PendingDropSubscriber {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            let _guard = FutureDropFlag(Arc::clone(&self.dropped));
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_dropping_sink_aborts_blocked_pump_future() {
+        let sink = test_sink_new::<()>("drop_abort", None).expect("valid sink");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        sink.add(
+            "pending",
+            PendingDropSubscriber {
+                entered: Arc::clone(&entered),
+                dropped: Arc::clone(&dropped),
+            },
+        )
+        .expect("valid subscriber");
+        let weak = Arc::downgrade(&sink.inner);
+        sink.send(Arc::new(()));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("pump must enter notify");
+        drop(sink);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted pump future must drop its pending future guard");
+        assert!(weak.upgrade().is_none());
     }
 }
 

@@ -1100,3 +1100,85 @@ async fn test_actor_shutdown_respects_deadline_with_blocking_sink_filter() {
     assert!(actor.is_closed());
     harness.shutdown().await;
 }
+
+#[test(tokio::test)]
+async fn removed_and_replaced_sinks_stop_delivering_old_events() {
+    let harness = TestSystem::start();
+    let emitter = harness
+        .system()
+        .create_root_actor("sink-lifecycle-emitter", EmitterActor)
+        .await
+        .unwrap();
+
+    let old_probe = TestProbe::<TestEvent>::new();
+    let old_sink = emitter.register_sink("dynamic", None).unwrap();
+    old_sink.add("old", old_probe.clone()).unwrap();
+    emitter.tell(TestMsg::Emit(1)).await.unwrap();
+    assert_eq!(
+        old_probe
+            .expect_msg(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .id,
+        1
+    );
+
+    let removed = emitter.remove_sink("dynamic").expect("registered sink");
+    removed.send(Arc::new(TestEvent { id: 2 }));
+    emitter.tell(TestMsg::Emit(3)).await.unwrap();
+    old_probe
+        .expect_no_msg(Duration::from_millis(150))
+        .await
+        .expect("removed sink must not deliver pending or later events");
+
+    let replace_old_probe = TestProbe::<TestEvent>::new();
+    let replace_old = emitter.register_sink("replace", None).unwrap();
+    replace_old.add("old", replace_old_probe.clone()).unwrap();
+    let replace_new_probe = TestProbe::<TestEvent>::new();
+    let replace_new = emitter.register_sink("replace", None).unwrap();
+    replace_new.add("new", replace_new_probe.clone()).unwrap();
+    replace_old.send(Arc::new(TestEvent { id: 5 }));
+    emitter.tell(TestMsg::Emit(4)).await.unwrap();
+    assert_eq!(
+        replace_new_probe
+            .expect_msg(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .id,
+        4
+    );
+    replace_old_probe
+        .expect_no_msg(Duration::from_millis(150))
+        .await
+        .expect("replaced sink must be terminated");
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn two_sinks_sharing_bounded_probe_never_exceed_capacity() {
+    let harness = TestSystem::start();
+    let emitter = harness
+        .system()
+        .create_root_actor("shared-probe-emitter", EmitterActor)
+        .await
+        .unwrap();
+    let probe = TestProbe::<TestEvent>::with_capacity(1).expect("capacity 1");
+    let sink_a = emitter.register_sink("a", None).unwrap();
+    let sink_b = emitter.register_sink("b", None).unwrap();
+    sink_a.add("shared-a", probe.clone()).unwrap();
+    sink_b.add("shared-b", probe.clone()).unwrap();
+    for id in 0..50 {
+        emitter.tell(TestMsg::Emit(id)).await.unwrap();
+    }
+    helpers::assert_eventually(
+        "shared probe receives an event",
+        Duration::from_secs(2),
+        || async { (probe.len() == 1).then_some(()) },
+    )
+    .await;
+    for _ in 0..50 {
+        assert!(probe.len() <= 1, "probe exceeded configured capacity");
+        tokio::task::yield_now().await;
+    }
+    harness.shutdown().await;
+}

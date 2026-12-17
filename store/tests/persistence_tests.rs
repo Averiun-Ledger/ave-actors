@@ -523,8 +523,8 @@ async fn test_purged_actor_rebinds_recreated_initial_state() {
 }
 
 // Non-persistent parent that hosts a persistent child named "counter".
-// Two parents ("p1", "p2") yield children at `/user/p1/counter` and
-// `/user/p2/counter`: same leaf, different full paths.
+// Two parents ("branch_a", "branch_b") yield children at `/user/branch_a/counter` and
+// `/user/branch_b/counter`: same leaf, different full paths.
 #[derive(Debug, Clone)]
 struct BranchParent;
 
@@ -601,8 +601,14 @@ async fn test_same_leaf_name_under_different_parents_is_isolated() {
 
     system.add_helper("db", manager.clone());
 
-    let parent_a = system.create_root_actor("p1", BranchParent).await.unwrap();
-    let parent_b = system.create_root_actor("p2", BranchParent).await.unwrap();
+    let parent_a = system
+        .create_root_actor("branch_a", BranchParent)
+        .await
+        .unwrap();
+    let parent_b = system
+        .create_root_actor("branch_b", BranchParent)
+        .await
+        .unwrap();
 
     parent_a.ask(StandardMessage::Increment(10)).await.unwrap();
     parent_b.ask(StandardMessage::Increment(100)).await.unwrap();
@@ -619,8 +625,10 @@ async fn test_same_leaf_name_under_different_parents_is_isolated() {
     );
 
     // The backend holds two distinct prefixes.
-    let prefix_a = default_store_prefix(&ActorPath::from("/user/p1/counter"));
-    let prefix_b = default_store_prefix(&ActorPath::from("/user/p2/counter"));
+    let prefix_a =
+        default_store_prefix(&ActorPath::from("/user/branch_a/counter"));
+    let prefix_b =
+        default_store_prefix(&ActorPath::from("/user/branch_b/counter"));
     assert_ne!(prefix_a, prefix_b);
     assert_eq!(
         manager

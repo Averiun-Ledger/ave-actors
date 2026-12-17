@@ -769,3 +769,189 @@ async fn test_broadcast_waits_for_all_enqueues() {
 
     harness.shutdown().await;
 }
+
+#[test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn fanout_is_not_head_of_line_blocked_by_full_worker() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let fast_seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let slow_seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let fast_release = Arc::new(tokio::sync::Notify::new());
+    fast_release.notify_one();
+    let fast = system
+        .create_root_actor(
+            "fanout-fast",
+            BlockWorker {
+                entered: Arc::new(tokio::sync::Notify::new()),
+                release: fast_release,
+                seen: Arc::clone(&fast_seen),
+                blocks: Arc::new(AtomicUsize::new(0)),
+                ping_signal: None,
+            },
+        )
+        .await
+        .unwrap();
+    let slow = system
+        .create_root_actor(
+            "fanout-slow",
+            BlockWorker {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                seen: Arc::clone(&slow_seen),
+                blocks: Arc::new(AtomicUsize::new(0)),
+                ping_signal: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Block the slow handler and fill its single mailbox slot with a Ping.
+    slow.tell(BroadcastMsg::Block).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("slow worker entered block");
+    slow.tell(BroadcastMsg::Ping(999)).await.unwrap();
+
+    let router = system
+        .create_root_actor(
+            "fanout-router",
+            Router::new(vec![fast, slow], RoutingStrategy::Broadcast)
+                .with_enqueue_timeout(Duration::from_millis(120))
+                .expect("valid timeout"),
+        )
+        .await
+        .unwrap();
+
+    async fn wait_seen(seen: &Arc<tokio::sync::Mutex<Vec<u64>>>, value: u64) {
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while !seen.lock().await.contains(&value) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("healthy worker must receive the fanout promptly");
+    }
+
+    // Broadcast ask: healthy worker receives while the slow enqueue times out.
+    let ask = {
+        let router = router.clone();
+        tokio::spawn(async move {
+            router.ask(RouterMsg::Route(BroadcastMsg::Ping(7))).await
+        })
+    };
+    wait_seen(&fast_seen, 7).await;
+    let response = tokio::time::timeout(Duration::from_secs(1), ask)
+        .await
+        .expect("broadcast must finish after bounded enqueue timeout")
+        .expect("ask task")
+        .expect("healthy broadcast response");
+    assert!(matches!(response, RouterResponse::Routed(())));
+
+    // RouteAsync in broadcast mode.
+    let receiver = match router
+        .ask(RouterMsg::RouteAsync(BroadcastMsg::Ping(8)))
+        .await
+        .unwrap()
+    {
+        RouterResponse::RoutedAsync(receiver) => receiver,
+        _ => panic!("expected RoutedAsync"),
+    };
+    wait_seen(&fast_seen, 8).await;
+    tokio::time::timeout(Duration::from_secs(1), receiver)
+        .await
+        .expect("async broadcast must finish")
+        .expect("response channel")
+        .expect("healthy async response");
+
+    // RouteTell fanout.
+    router
+        .tell(RouterMsg::RouteTell(BroadcastMsg::Ping(9)))
+        .await
+        .unwrap();
+    wait_seen(&fast_seen, 9).await;
+
+    release.notify_one();
+    // Let the queued Ping and release drain before shutdown.
+    helpers::assert_eventually(
+        "slow worker processes queued ping",
+        Duration::from_secs(2),
+        || async { slow_seen.lock().await.contains(&999).then_some(()) },
+    )
+    .await;
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn broadcast_with_only_closed_workers_reports_partial_delivery() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let first_probe = TestProbe::<Ping>::new();
+    let first = first_probe.spawn(system, "closed-0").await.unwrap();
+    let second_probe = TestProbe::<Ping>::new();
+    let second = second_probe.spawn(system, "closed-1").await.unwrap();
+    let paths = [first.path(), second.path()];
+    first.ask_stop().await.unwrap();
+    second.ask_stop().await.unwrap();
+    let router = system
+        .create_root_actor(
+            "closed-router",
+            Router::new(vec![second, first], RoutingStrategy::Broadcast),
+        )
+        .await
+        .unwrap();
+    let error = router
+        .ask(RouterMsg::Route(Ping(1)))
+        .await
+        .expect_err("closed workers must fail broadcast");
+    match error {
+        Error::PartialDelivery { delivered, failed } => {
+            assert!(delivered.is_empty(), "no worker accepted the message");
+            let failed_paths: Vec<_> =
+                failed.iter().map(|(path, _)| path.clone()).collect();
+            let mut sorted = failed_paths.clone();
+            sorted.sort();
+            assert_eq!(failed_paths, sorted, "failed paths must be ordered");
+            assert_eq!(failed_paths.len(), 2);
+            assert!(paths.iter().all(|p| failed_paths.contains(p)));
+        }
+        other => panic!("expected PartialDelivery, got {other:?}"),
+    }
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn router_membership_churn_remains_responsive() {
+    let harness = TestSystem::start();
+    let (probes, router) = probe_router(
+        &harness,
+        "churn-router",
+        &["churn-0"],
+        RoutingStrategy::RoundRobin,
+    )
+    .await;
+    let worker = probes[0].clone();
+    let _ = worker;
+    let path = ActorPath::from("/user/churn-0");
+    let worker_ref: ActorRef<ProbeActor<Ping>> =
+        harness.system().get_actor(&path).await.unwrap();
+    for _ in 0..1_000 {
+        router
+            .tell(RouterMsg::RemoveWorker(path.clone()))
+            .await
+            .unwrap();
+        router
+            .tell(RouterMsg::AddWorker(worker_ref.clone()))
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        router.ask(RouterMsg::WorkerCount).await.unwrap(),
+        RouterResponse::Count(1)
+    ));
+    router.tell(RouterMsg::Route(Ping(77))).await.unwrap();
+    let got = probes[0].expect_msg(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(got, Ping(77));
+    harness.shutdown().await;
+}

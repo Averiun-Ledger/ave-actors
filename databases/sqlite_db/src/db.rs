@@ -18,7 +18,7 @@ use rusqlite::{
 use tracing::{debug, error, info, warn};
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
@@ -26,6 +26,7 @@ use std::{
 use std::{fs, path::Path};
 
 type EntryIterator = Box<dyn Iterator<Item = Result<(String, Vec<u8>), Error>>>;
+type TableSchema = &'static [(&'static str, &'static str, i64)];
 const ITER_CHUNK_SIZE: usize = 1_000;
 
 /// How long a `checkout` waits for a connection before failing instead of
@@ -39,6 +40,136 @@ const POOL_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Share of host RAM budgeting all pooled connection page caches together.
 const POOL_RAM_BUDGET_PERCENT: u64 = 6;
+
+/// Preformatted SQL statements for one immutable table name.
+///
+/// Creating a table/handle builds this once; hot paths then reuse the strings
+/// with `Connection::prepare_cached` instead of formatting SQL per operation.
+struct SqliteStatements {
+    table: String,
+    state_get: String,
+    state_put: String,
+    state_delete: String,
+    state_cas_update: String,
+    state_cas_insert: String,
+    collection_get: String,
+    collection_put: String,
+    collection_delete: String,
+    collection_purge: String,
+    collection_last: String,
+    collection_exists: String,
+    collection_range_from_asc: String,
+    collection_range_from_desc: String,
+    collection_range_all_asc: String,
+    collection_range_all_desc: String,
+    collection_del_range: String,
+    iter_first_asc: String,
+    iter_first_desc: String,
+    iter_next_asc: String,
+    iter_next_desc: String,
+    range_iter_first_asc: String,
+    range_iter_first_desc: String,
+    range_iter_next_asc: String,
+    range_iter_next_desc: String,
+    check_fence: String,
+}
+
+impl SqliteStatements {
+    fn new(table: &str) -> Self {
+        Self {
+            table: table.to_owned(),
+            state_get: format!("SELECT value FROM {table} WHERE prefix = ?1"),
+            state_put: format!(
+                "INSERT OR REPLACE INTO {table} (prefix, value) \
+                 VALUES (?1, ?2)"
+            ),
+            state_delete: format!("DELETE FROM {table} WHERE prefix = ?1"),
+            state_cas_update: format!(
+                "UPDATE {table} SET value = ?1 WHERE prefix = ?2 AND \
+                 value = ?3"
+            ),
+            state_cas_insert: format!(
+                "INSERT INTO {table} (prefix, value) VALUES (?1, ?2) \
+                 ON CONFLICT(prefix) DO NOTHING"
+            ),
+            collection_get: format!(
+                "SELECT value FROM {table} WHERE prefix = ?1 AND sn = ?2"
+            ),
+            collection_put: format!(
+                "INSERT OR REPLACE INTO {table} (prefix, sn, value) \
+                 VALUES (?1, ?2, ?3)"
+            ),
+            collection_delete: format!(
+                "DELETE FROM {table} WHERE prefix = ?1 AND sn = ?2"
+            ),
+            collection_purge: format!("DELETE FROM {table} WHERE prefix = ?1"),
+            collection_last: format!(
+                "SELECT sn, value FROM {table} WHERE prefix = ?1 \
+                 ORDER BY sn DESC LIMIT 1"
+            ),
+            collection_exists: format!(
+                "SELECT sn FROM {table} WHERE prefix = ?1 AND sn = ?2"
+            ),
+            collection_range_from_asc: format!(
+                "SELECT value FROM {table} WHERE prefix = ?1 AND sn > ?2 \
+                 ORDER BY sn ASC LIMIT ?3"
+            ),
+            collection_range_from_desc: format!(
+                "SELECT value FROM {table} WHERE prefix = ?1 AND sn < ?2 \
+                 ORDER BY sn DESC LIMIT ?3"
+            ),
+            collection_range_all_asc: format!(
+                "SELECT value FROM {table} WHERE prefix = ?1 \
+                 ORDER BY sn ASC LIMIT ?2"
+            ),
+            collection_range_all_desc: format!(
+                "SELECT value FROM {table} WHERE prefix = ?1 \
+                 ORDER BY sn DESC LIMIT ?2"
+            ),
+            collection_del_range: format!(
+                "DELETE FROM {table} WHERE prefix = ?1 AND sn >= ?2 \
+                 AND sn <= ?3"
+            ),
+            iter_first_asc: format!(
+                "SELECT sn, value FROM {table} WHERE prefix = ?1 \
+                 ORDER BY sn ASC LIMIT {ITER_CHUNK_SIZE}"
+            ),
+            iter_first_desc: format!(
+                "SELECT sn, value FROM {table} WHERE prefix = ?1 \
+                 ORDER BY sn DESC LIMIT {ITER_CHUNK_SIZE}"
+            ),
+            iter_next_asc: format!(
+                "SELECT sn, value FROM {table} WHERE prefix = ?1 \
+                 AND sn > ?2 ORDER BY sn ASC LIMIT {ITER_CHUNK_SIZE}"
+            ),
+            iter_next_desc: format!(
+                "SELECT sn, value FROM {table} WHERE prefix = ?1 \
+                 AND sn < ?2 ORDER BY sn DESC LIMIT {ITER_CHUNK_SIZE}"
+            ),
+            range_iter_first_asc: format!(
+                "SELECT sn, value FROM {table} WHERE prefix = ?1 \
+                 AND sn >= ?2 AND sn <= ?3 ORDER BY sn ASC \
+                 LIMIT {ITER_CHUNK_SIZE}"
+            ),
+            range_iter_first_desc: format!(
+                "SELECT sn, value FROM {table} WHERE prefix = ?1 \
+                 AND sn >= ?2 AND sn <= ?3 ORDER BY sn DESC \
+                 LIMIT {ITER_CHUNK_SIZE}"
+            ),
+            range_iter_next_asc: format!(
+                "SELECT sn, value FROM {table} WHERE prefix = ?1 \
+                 AND sn >= ?2 AND sn <= ?3 AND sn > ?4 \
+                 ORDER BY sn ASC LIMIT {ITER_CHUNK_SIZE}"
+            ),
+            range_iter_next_desc: format!(
+                "SELECT sn, value FROM {table} WHERE prefix = ?1 \
+                 AND sn >= ?2 AND sn <= ?3 AND sn < ?4 \
+                 ORDER BY sn DESC LIMIT {ITER_CHUNK_SIZE}"
+            ),
+            check_fence: format!("SELECT value FROM {table} WHERE prefix = ?1"),
+        }
+    }
+}
 
 /// Builds a store error from a rusqlite failure, preserving the SQLite
 /// extended result code so callers can distinguish transient lock
@@ -501,6 +632,45 @@ impl SqliteManager {
         Ok(())
     }
 
+    /// Checks that `table` either does not exist (returns `false`) or has
+    /// exactly `expected` schema (returns `true`). Incompatible tables fail
+    /// with a purge-scoped error without modifying any rows.
+    fn validate_purge_table(
+        conn: &Connection,
+        table: &str,
+        expected: &[(&str, &str, i64)],
+    ) -> Result<bool, Error> {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' \
+                 AND name = ?1",
+                params![table],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| sqlite_store_error(StoreOperation::Purge, e))?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        Self::validate_table_schema(conn, table, expected).map_err(|err| {
+            let (reason, code) = match err {
+                Error::CreateStore { reason } => (reason, None),
+                Error::Store { reason, code, .. } => (reason, code),
+                other => (other.to_string(), None),
+            };
+            Error::Store {
+                source: None,
+                operation: StoreOperation::Purge,
+                reason: format!(
+                    "purge scope table '{table}' failed schema validation: \
+                     {reason}"
+                ),
+                code,
+            }
+        })?;
+        Ok(true)
+    }
+
     /// Creates a new SQLite database manager.
     /// Opens or creates a SQLite database file at the specified path.
     ///
@@ -756,6 +926,7 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
     fn batch_writer(&self) -> Option<Box<dyn BatchWrite>> {
         Some(Box::new(SqliteBatchWriter {
             manager: self.clone(),
+            statements: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
 
@@ -784,37 +955,30 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
         })?;
         let result = (|| -> Result<(), Error> {
             for scope in scopes {
-                // Tables may never have been created (actor never
-                // persisted): ensure them so the DELETEs below cannot
-                // fail the whole batch on a missing table.
-                for (table, ddl) in [
+                // Missing tables mean the actor never persisted: skip them
+                // without side-effect DDL. Existing tables are schema-
+                // validated before deleting so incompatible external tables
+                // fail and roll back with their rows untouched.
+                let tables: [(&str, TableSchema); 3] = [
                     (
-                        format!("{}_events", scope.store),
-                        "prefix TEXT NOT NULL, sn TEXT NOT NULL, value \
-                         BLOB NOT NULL, PRIMARY KEY (prefix, sn)",
+                        "_events",
+                        &[
+                            ("prefix", "TEXT", 1),
+                            ("sn", "TEXT", 2),
+                            ("value", "BLOB", 0),
+                        ],
                     ),
+                    ("_states", &[("prefix", "TEXT", 1), ("value", "BLOB", 0)]),
                     (
-                        format!("{}_states", scope.store),
-                        "prefix TEXT NOT NULL, value BLOB NOT NULL, \
-                         PRIMARY KEY (prefix)",
+                        "_metadata",
+                        &[("prefix", "TEXT", 1), ("value", "BLOB", 0)],
                     ),
-                    (
-                        format!("{}_metadata", scope.store),
-                        "prefix TEXT NOT NULL, value BLOB NOT NULL, \
-                         PRIMARY KEY (prefix)",
-                    ),
-                ] {
-                    conn.execute(
-                        &format!(
-                            "CREATE TABLE IF NOT EXISTS {} ({})",
-                            table, ddl
-                        ),
-                        (),
-                    )
-                    .map_err(|e| {
-                        error!(table = %table, error = %e, "Failed to ensure purge table");
-                        sqlite_store_error(StoreOperation::Purge, e)
-                    })?;
+                ];
+                for (suffix, expected) in tables {
+                    let table = format!("{}{}", scope.store, suffix);
+                    if !Self::validate_purge_table(&conn, &table, expected)? {
+                        continue;
+                    }
                     conn.execute(
                         &format!(
                             "DELETE FROM {} WHERE prefix = ?1",
@@ -828,18 +992,13 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                     })?;
                 }
                 let fence_table = format!("{}_fence", scope.store);
-                conn.execute(
-                    &format!(
-                        "CREATE TABLE IF NOT EXISTS {} (prefix TEXT NOT \
-                         NULL, value BLOB NOT NULL, PRIMARY KEY (prefix))",
-                        fence_table
-                    ),
-                    (),
-                )
-                .map_err(|e| {
-                    error!(table = %fence_table, error = %e, "Failed to ensure purge fence table");
-                    sqlite_store_error(StoreOperation::Purge, e)
-                })?;
+                if !Self::validate_purge_table(
+                    &conn,
+                    &fence_table,
+                    &[("prefix", "TEXT", 1), ("value", "BLOB", 0)],
+                )? {
+                    continue;
+                }
                 let current: Option<Vec<u8>> = conn
                     .query_row(
                         &format!(
@@ -890,6 +1049,15 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
             return Err(sqlite_store_error(StoreOperation::Purge, e));
         }
         result
+    }
+
+    fn stop_if_last(self) -> Result<(), Error> {
+        // A cloned manager (or outstanding handle) shares the pool. Stopping
+        // one store must not close a database still owned by another owner.
+        if Arc::strong_count(&self.pool) > 1 {
+            return Ok(());
+        }
+        self.stop()
     }
 
     fn stop(self) -> Result<(), Error> {
@@ -1098,6 +1266,22 @@ fn rollback_transaction(conn: &Connection) -> Result<(), SqliteError> {
 #[derive(Clone)]
 struct SqliteBatchWriter {
     manager: SqliteManager,
+    statements: Arc<Mutex<HashMap<String, Arc<SqliteStatements>>>>,
+}
+
+impl SqliteBatchWriter {
+    fn statements_for(&self, table: &str) -> Arc<SqliteStatements> {
+        let mut cache = self
+            .statements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(statements) = cache.get(table) {
+            return Arc::clone(statements);
+        }
+        let statements = Arc::new(SqliteStatements::new(table));
+        cache.insert(table.to_owned(), Arc::clone(&statements));
+        statements
+    }
 }
 
 impl BatchWrite for SqliteBatchWriter {
@@ -1113,7 +1297,8 @@ impl BatchWrite for SqliteBatchWriter {
         for op in ops {
             match *op {
                 BatchOp::PutEvent { collection, .. }
-                | BatchOp::DeleteEventRange { collection, .. } => {
+                | BatchOp::DeleteEventRange { collection, .. }
+                | BatchOp::PurgeEvents { collection } => {
                     SqliteManager::validate_identifier(collection)?;
                 }
                 BatchOp::PutState { store, .. }
@@ -1134,10 +1319,6 @@ impl BatchWrite for SqliteBatchWriter {
             }
         })?;
 
-        if ops.is_empty() {
-            return Ok(());
-        }
-
         conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| {
             error!(error = %e, "Failed to begin batch transaction");
             sqlite_store_error(StoreOperation::ExecuteBatch, e)
@@ -1148,12 +1329,15 @@ impl BatchWrite for SqliteBatchWriter {
             // expected fence has been verified inside this transaction.
             for op in ops {
                 if let BatchOp::CheckFence { store, expected } = *op {
-                    let query = format!(
-                        "SELECT value FROM {} WHERE prefix = ?1",
-                        store
-                    );
-                    let current: Option<Vec<u8>> = conn
-                        .query_row(&query, params![prefix], |row| row.get(0))
+                    let statements = self.statements_for(store);
+                    let mut stmt = conn
+                        .prepare_cached(&statements.check_fence)
+                        .map_err(|e| {
+                            error!(table = store, error = %e, "Failed to prepare fence query in batch");
+                            sqlite_store_error(StoreOperation::CheckFence, e)
+                        })?;
+                    let current: Option<Vec<u8>> = stmt
+                        .query_row(params![prefix], |row| row.get(0))
                         .optional()
                         .map_err(|e| {
                             error!(table = store, error = %e, "Failed to read fence in batch");
@@ -1175,9 +1359,14 @@ impl BatchWrite for SqliteBatchWriter {
                 match *op {
                     BatchOp::CheckFence { .. } => {}
                     BatchOp::DeleteState { store } => {
-                        let stmt =
-                            format!("DELETE FROM {} WHERE prefix = ?1", store);
-                        conn.execute(&stmt, params![prefix]).map_err(|e| {
+                        let statements = self.statements_for(store);
+                        let mut stmt = conn
+                            .prepare_cached(&statements.state_delete)
+                            .map_err(|e| {
+                                error!(table = store, error = %e, "Failed to prepare state delete in batch");
+                                sqlite_store_error(StoreOperation::Delete, e)
+                            })?;
+                        stmt.execute(params![prefix]).map_err(|e| {
                             error!(table = store, error = %e, "Failed to delete state in batch");
                             sqlite_store_error(StoreOperation::Delete, e)
                         })?;
@@ -1187,53 +1376,72 @@ impl BatchWrite for SqliteBatchWriter {
                         start,
                         end,
                     } => {
-                        let stmt = format!(
-                            "DELETE FROM {} WHERE prefix = ?1 AND sn >= ?2 \
-                             AND sn <= ?3",
-                            collection
-                        );
-                        conn.execute(&stmt, params![prefix, start, end])
+                        let statements = self.statements_for(collection);
+                        let mut stmt = conn
+                            .prepare_cached(&statements.collection_del_range)
                             .map_err(|e| {
-                                error!(table = collection, error = %e, "Failed to delete event range in batch");
+                                error!(table = collection, error = %e, "Failed to prepare event range delete in batch");
                                 sqlite_store_error(StoreOperation::Delete, e)
                             })?;
+                        stmt.execute(params![prefix, start, end]).map_err(
+                            |e| {
+                                error!(table = collection, error = %e, "Failed to delete event range in batch");
+                                sqlite_store_error(StoreOperation::Delete, e)
+                            },
+                        )?;
+                    }
+                    BatchOp::PurgeEvents { collection } => {
+                        let statements = self.statements_for(collection);
+                        let mut stmt = conn
+                            .prepare_cached(&statements.collection_purge)
+                            .map_err(|e| {
+                                error!(table = collection, error = %e, "Failed to prepare event purge in batch");
+                                sqlite_store_error(StoreOperation::Delete, e)
+                            })?;
+                        stmt.execute(params![prefix]).map_err(|e| {
+                            error!(table = collection, error = %e, "Failed to purge events in batch");
+                            sqlite_store_error(StoreOperation::Delete, e)
+                        })?;
                     }
                     BatchOp::PutEvent {
                         collection,
                         key,
                         data,
                     } => {
-                        let stmt = format!(
-                            "INSERT OR REPLACE INTO {} (prefix, sn, value) \
-                             VALUES (?1, ?2, ?3)",
-                            collection
-                        );
-                        conn.execute(&stmt, params![prefix, key, data])
+                        let statements = self.statements_for(collection);
+                        let mut stmt = conn
+                            .prepare_cached(&statements.collection_put)
                             .map_err(|e| {
+                                error!(table = collection, error = %e, "Failed to prepare event insert in batch");
+                                sqlite_store_error(StoreOperation::Insert, e)
+                            })?;
+                        stmt.execute(params![prefix, key, data]).map_err(
+                            |e| {
                                 error!(
                                     table = collection,
                                     error = %e,
                                     "Failed to put event in batch"
                                 );
                                 sqlite_store_error(StoreOperation::Insert, e)
-                            })?;
-                    }
-                    BatchOp::PutState { store, data } => {
-                        let stmt = format!(
-                            "INSERT OR REPLACE INTO {} (prefix, value) \
-                             VALUES (?1, ?2)",
-                            store
-                        );
-                        conn.execute(&stmt, params![prefix, data]).map_err(
-                            |e| {
-                                error!(
-                                    table = store,
-                                    error = %e,
-                                    "Failed to put state in batch"
-                                );
-                                sqlite_store_error(StoreOperation::Insert, e)
                             },
                         )?;
+                    }
+                    BatchOp::PutState { store, data } => {
+                        let statements = self.statements_for(store);
+                        let mut stmt = conn
+                            .prepare_cached(&statements.state_put)
+                            .map_err(|e| {
+                                error!(table = store, error = %e, "Failed to prepare state insert in batch");
+                                sqlite_store_error(StoreOperation::Insert, e)
+                            })?;
+                        stmt.execute(params![prefix, data]).map_err(|e| {
+                            error!(
+                                table = store,
+                                error = %e,
+                                "Failed to put state in batch"
+                            );
+                            sqlite_store_error(StoreOperation::Insert, e)
+                        })?;
                     }
                 }
             }
@@ -1318,6 +1526,8 @@ pub struct SqliteCollection {
     table: String,
     /// Prefix for filtering rows (actor namespace).
     prefix: String,
+    /// Preformatted SQL statements for this table.
+    statements: Arc<SqliteStatements>,
 }
 
 impl SqliteCollection {
@@ -1345,10 +1555,12 @@ impl SqliteCollection {
         prefix: &str,
     ) -> Result<Self, Error> {
         SqliteManager::validate_identifier(table)?;
+        let statements = Arc::new(SqliteStatements::new(table));
         Ok(Self {
             manager,
             table: table.to_owned(),
             prefix: prefix.to_owned(),
+            statements,
         })
     }
 
@@ -1356,7 +1568,7 @@ impl SqliteCollection {
     fn make_iter(&self, reverse: bool) -> EntryIterator {
         Box::new(SqliteChunkedIterator::new(
             self.manager.clone(),
-            self.table.clone(),
+            Arc::clone(&self.statements),
             self.prefix.clone(),
             reverse,
         ))
@@ -1390,6 +1602,7 @@ impl SqliteCollection {
 struct SqliteChunkedIterator {
     manager: SqliteManager,
     table: String,
+    statements: Arc<SqliteStatements>,
     prefix: String,
     reverse: bool,
     /// Rows already fetched for the current chunk and not yet yielded.
@@ -1401,15 +1614,17 @@ struct SqliteChunkedIterator {
 }
 
 impl SqliteChunkedIterator {
-    const fn new(
+    fn new(
         manager: SqliteManager,
-        table: String,
+        statements: Arc<SqliteStatements>,
         prefix: String,
         reverse: bool,
     ) -> Self {
+        let table = statements.table.clone();
         Self {
             manager,
             table,
+            statements,
             prefix,
             reverse,
             buffer: VecDeque::new(),
@@ -1429,16 +1644,14 @@ impl SqliteChunkedIterator {
             }
         })?;
 
-        let order = if self.reverse { "DESC" } else { "ASC" };
-        let cmp = if self.reverse { "<" } else { ">" };
-
         let rows: Vec<(String, Vec<u8>)> = match &self.last_key {
             None => {
-                let q = format!(
-                    "SELECT sn, value FROM {} WHERE prefix = ?1 ORDER BY sn {} LIMIT {}",
-                    self.table, order, ITER_CHUNK_SIZE
-                );
-                conn.prepare_cached(&q).and_then(|mut s| {
+                let q = if self.reverse {
+                    &self.statements.iter_first_desc
+                } else {
+                    &self.statements.iter_first_asc
+                };
+                conn.prepare_cached(q).and_then(|mut s| {
                     s.query_map(params![self.prefix], |r| {
                         Ok((r.get(0)?, r.get(1)?))
                     })
@@ -1453,12 +1666,13 @@ impl SqliteChunkedIterator {
                 })?
             }
             Some(last) => {
-                let q = format!(
-                    "SELECT sn, value FROM {} WHERE prefix = ?1 AND sn {} ?2 ORDER BY sn {} LIMIT {}",
-                    self.table, cmp, order, ITER_CHUNK_SIZE
-                );
+                let q = if self.reverse {
+                    &self.statements.iter_next_desc
+                } else {
+                    &self.statements.iter_next_asc
+                };
                 let last = last.clone();
-                conn.prepare_cached(&q).and_then(|mut s| {
+                conn.prepare_cached(q).and_then(|mut s| {
                     s.query_map(params![self.prefix, last], |r| {
                         Ok((r.get(0)?, r.get(1)?))
                     })
@@ -1504,6 +1718,7 @@ impl Iterator for SqliteChunkedIterator {
 struct SqliteRangeChunkedIterator {
     manager: SqliteManager,
     table: String,
+    statements: Arc<SqliteStatements>,
     prefix: String,
     start: String,
     end: String,
@@ -1514,17 +1729,19 @@ struct SqliteRangeChunkedIterator {
 }
 
 impl SqliteRangeChunkedIterator {
-    const fn new(
+    fn new(
         manager: SqliteManager,
-        table: String,
+        statements: Arc<SqliteStatements>,
         prefix: String,
         start: String,
         end: String,
         reverse: bool,
     ) -> Self {
+        let table = statements.table.clone();
         Self {
             manager,
             table,
+            statements,
             prefix,
             start,
             end,
@@ -1546,16 +1763,14 @@ impl SqliteRangeChunkedIterator {
             }
         })?;
 
-        let order = if self.reverse { "DESC" } else { "ASC" };
-        let cmp = if self.reverse { "<" } else { ">" };
-
         let rows: Vec<(String, Vec<u8>)> = match &self.last_key {
             None => {
-                let q = format!(
-                    "SELECT sn, value FROM {} WHERE prefix = ?1 AND sn >= ?2 AND sn <= ?3 ORDER BY sn {} LIMIT {}",
-                    self.table, order, ITER_CHUNK_SIZE
-                );
-                conn.prepare_cached(&q).and_then(|mut s| {
+                let q = if self.reverse {
+                    &self.statements.range_iter_first_desc
+                } else {
+                    &self.statements.range_iter_first_asc
+                };
+                conn.prepare_cached(q).and_then(|mut s| {
                     s.query_map(
                         params![self.prefix, self.start, self.end],
                         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1571,12 +1786,13 @@ impl SqliteRangeChunkedIterator {
                 })?
             }
             Some(last) => {
-                let q = format!(
-                    "SELECT sn, value FROM {} WHERE prefix = ?1 AND sn >= ?2 AND sn <= ?3 AND sn {} ?4 ORDER BY sn {} LIMIT {}",
-                    self.table, cmp, order, ITER_CHUNK_SIZE
-                );
+                let q = if self.reverse {
+                    &self.statements.range_iter_next_desc
+                } else {
+                    &self.statements.range_iter_next_asc
+                };
                 let last = last.clone();
-                conn.prepare_cached(&q).and_then(|mut s| {
+                conn.prepare_cached(q).and_then(|mut s| {
                     s.query_map(
                         params![self.prefix, self.start, self.end, last],
                         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1621,8 +1837,6 @@ impl Iterator for SqliteRangeChunkedIterator {
 
 impl State for SqliteCollection {
     fn get(&self) -> Result<Vec<u8>, Error> {
-        let query =
-            format!("SELECT value FROM {} WHERE prefix = ?1", self.table);
         let key = self.state_key();
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for state get");
@@ -1635,7 +1849,7 @@ impl State for SqliteCollection {
         })?;
 
         let row: Vec<u8> = conn
-            .prepare_cached(&query)
+            .prepare_cached(&self.statements.state_get)
             .map_err(|e| self.map_get_error(e, key.clone()))?
             .query_row(params![self.prefix], |row| row.get(0))
             .map_err(|e| self.map_get_error(e, key))?;
@@ -1644,10 +1858,6 @@ impl State for SqliteCollection {
     }
 
     fn put(&mut self, data: &[u8]) -> Result<(), Error> {
-        let stmt = format!(
-            "INSERT OR REPLACE INTO {} (prefix, value) VALUES (?1, ?2)",
-            self.table
-        );
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for state put");
             Error::Store {
@@ -1658,7 +1868,7 @@ impl State for SqliteCollection {
             }
         })?;
 
-        conn.prepare_cached(&stmt)
+        conn.prepare_cached(&self.statements.state_put)
             .map_err(|e| {
                 error!(table = %self.table, error = %e, "Failed to prepare state put");
 sqlite_store_error(StoreOperation::Insert, e)
@@ -1672,7 +1882,6 @@ sqlite_store_error(StoreOperation::Insert, e)
     }
 
     fn del(&mut self) -> Result<(), Error> {
-        let stmt = format!("DELETE FROM {} WHERE prefix = ?1", self.table);
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for state delete");
             Error::Store {
@@ -1683,9 +1892,13 @@ sqlite_store_error(StoreOperation::Insert, e)
             }
         })?;
 
-        let affected_rows = conn
-            .execute(&stmt, params![self.prefix,])
+        let mut stmt = conn
+            .prepare_cached(&self.statements.state_delete)
             .map_err(|e| {
+                error!(table = %self.table, error = %e, "Failed to prepare state delete");
+sqlite_store_error(StoreOperation::Delete, e)
+            })?;
+        let affected_rows = stmt.execute(params![self.prefix,]).map_err(|e| {
                 error!(table = %self.table, error = %e, "Failed to delete state");
 sqlite_store_error(StoreOperation::Delete, e)
             })?;
@@ -1699,7 +1912,6 @@ sqlite_store_error(StoreOperation::Delete, e)
     }
 
     fn purge(&mut self) -> Result<(), Error> {
-        let stmt = format!("DELETE FROM {} WHERE prefix = ?1", self.table);
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for state purge");
             Error::Store {
@@ -1710,7 +1922,13 @@ sqlite_store_error(StoreOperation::Delete, e)
             }
         })?;
 
-        conn.execute(&stmt, params![self.prefix]).map_err(|e| {
+        let mut stmt = conn
+            .prepare_cached(&self.statements.state_delete)
+            .map_err(|e| {
+                error!(table = %self.table, error = %e, "Failed to prepare state purge");
+sqlite_store_error(StoreOperation::Purge, e)
+            })?;
+        stmt.execute(params![self.prefix]).map_err(|e| {
             error!(table = %self.table, error = %e, "Failed to purge state");
             sqlite_store_error(StoreOperation::Purge, e)
         })?;
@@ -1736,23 +1954,20 @@ sqlite_store_error(StoreOperation::Delete, e)
                 reason: format!("{}", e),
             }
         })?;
+        let sql = if old.is_some() {
+            &self.statements.state_cas_update
+        } else {
+            &self.statements.state_cas_insert
+        };
+        let mut stmt = conn.prepare_cached(sql).map_err(|e| {
+            error!(table = %self.table, error = %e, "Failed to prepare state compare-and-swap");
+            sqlite_store_error(StoreOperation::Insert, e)
+        })?;
         let affected = match old {
             Some(expected) => {
-                let stmt = format!(
-                    "UPDATE {} SET value = ?1 WHERE prefix = ?2 AND \
-                     value = ?3",
-                    self.table
-                );
-                conn.execute(&stmt, params![new, self.prefix, expected])
+                stmt.execute(params![new, self.prefix, expected])
             }
-            None => {
-                let stmt = format!(
-                    "INSERT INTO {} (prefix, value) VALUES (?1, ?2) \
-                     ON CONFLICT(prefix) DO NOTHING",
-                    self.table
-                );
-                conn.execute(&stmt, params![self.prefix, new])
-            }
+            None => stmt.execute(params![self.prefix, new]),
         }
         .map_err(|e| {
             error!(table = %self.table, error = %e, "State compare-and-swap failed");
@@ -1764,10 +1979,6 @@ sqlite_store_error(StoreOperation::Delete, e)
 
 impl Collection for SqliteCollection {
     fn get(&self, key: &str) -> Result<Vec<u8>, Error> {
-        let query = format!(
-            "SELECT value FROM {} WHERE prefix = ?1 AND sn = ?2",
-            self.table
-        );
         let collection_key = self.collection_key(key);
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection get");
@@ -1780,7 +1991,7 @@ impl Collection for SqliteCollection {
         })?;
 
         let row: Vec<u8> = conn
-            .prepare_cached(&query)
+            .prepare_cached(&self.statements.collection_get)
             .map_err(|e| self.map_get_error(e, collection_key.clone()))?
             .query_row(params![self.prefix, key], |row| row.get(0))
             .map_err(|e| self.map_get_error(e, collection_key))?;
@@ -1789,10 +2000,6 @@ impl Collection for SqliteCollection {
     }
 
     fn put(&mut self, key: &str, data: &[u8]) -> Result<(), Error> {
-        let stmt = format!(
-            "INSERT OR REPLACE INTO {} (prefix, sn, value) VALUES (?1, ?2, ?3)",
-            self.table
-        );
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection put");
             Error::Store {
@@ -1803,7 +2010,7 @@ impl Collection for SqliteCollection {
             }
         })?;
 
-        conn.prepare_cached(&stmt)
+        conn.prepare_cached(&self.statements.collection_put)
             .map_err(|e| {
                 error!(table = %self.table, key = key, error = %e, "Failed to prepare collection put");
 sqlite_store_error(StoreOperation::Insert, e)
@@ -1817,8 +2024,6 @@ sqlite_store_error(StoreOperation::Insert, e)
     }
 
     fn del(&mut self, key: &str) -> Result<(), Error> {
-        let stmt =
-            format!("DELETE FROM {} WHERE prefix = ?1 AND sn = ?2", self.table);
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection delete");
             Error::Store {
@@ -1830,7 +2035,7 @@ sqlite_store_error(StoreOperation::Insert, e)
         })?;
 
         let affected_rows = conn
-            .prepare_cached(&stmt)
+            .prepare_cached(&self.statements.collection_delete)
             .map_err(|e| {
                 error!(table = %self.table, key = key, error = %e, "Failed to prepare collection delete");
 sqlite_store_error(StoreOperation::Delete, e)
@@ -1850,7 +2055,6 @@ sqlite_store_error(StoreOperation::Delete, e)
     }
 
     fn purge(&mut self) -> Result<(), Error> {
-        let stmt = format!("DELETE FROM {} WHERE prefix = ?1", self.table);
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection purge");
             Error::Store {
@@ -1861,7 +2065,13 @@ sqlite_store_error(StoreOperation::Delete, e)
             }
         })?;
 
-        conn.execute(&stmt, params![self.prefix])
+        let mut stmt = conn
+            .prepare_cached(&self.statements.collection_purge)
+            .map_err(|e| {
+                error!(table = %self.table, error = %e, "Failed to prepare collection purge");
+sqlite_store_error(StoreOperation::Purge, e)
+            })?;
+        stmt.execute(params![self.prefix])
             .map_err(|e| {
                 error!(table = %self.table, error = %e, "Failed to purge collection");
 sqlite_store_error(StoreOperation::Purge, e)
@@ -1873,11 +2083,6 @@ sqlite_store_error(StoreOperation::Purge, e)
     fn last(&self) -> Result<Option<(String, Vec<u8>)>, Error> {
         // Single-row lookup: the previous `iter(true).next()` fetched a
         // 1000-row chunk to return one entry, on the hot recovery path.
-        let query = format!(
-            "SELECT sn, value FROM {} WHERE prefix = ?1 ORDER BY sn DESC \
-             LIMIT 1",
-            self.table
-        );
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection last");
             Error::Store {
@@ -1888,10 +2093,12 @@ sqlite_store_error(StoreOperation::Purge, e)
             }
         })?;
 
-        let mut stmt = conn.prepare_cached(&query).map_err(|e| {
-            error!(table = %self.table, error = %e, "Failed to prepare last query");
+        let mut stmt = conn
+            .prepare_cached(&self.statements.collection_last)
+            .map_err(|e| {
+                error!(table = %self.table, error = %e, "Failed to prepare last query");
 sqlite_store_error(StoreOperation::GetLatestEvents, e)
-        })?;
+            })?;
         match stmt.query_row(params![self.prefix], |row| {
             Ok((row.get(0)?, row.get(1)?))
         }) {
@@ -1924,7 +2131,7 @@ sqlite_store_error(StoreOperation::GetLatestEvents, e)
     > {
         Ok(Box::new(SqliteRangeChunkedIterator::new(
             self.manager.clone(),
-            self.table.clone(),
+            Arc::clone(&self.statements),
             self.prefix.clone(),
             start.to_owned(),
             end.to_owned(),
@@ -1952,15 +2159,14 @@ sqlite_store_error(StoreOperation::GetLatestEvents, e)
         })?;
 
         if let Some(key) = from {
-            let exists: Option<String> = conn
-                .query_row(
-                    &format!(
-                        "SELECT sn FROM {} WHERE prefix = ?1 AND sn = ?2",
-                        self.table
-                    ),
-                    params![self.prefix, key],
-                    |row| row.get(0),
-                )
+            let mut exists_stmt = conn
+                .prepare_cached(&self.statements.collection_exists)
+                .map_err(|e| {
+                    error!(table = %self.table, error = %e, "Failed to prepare range start lookup");
+sqlite_store_error(StoreOperation::GetEventsRange, e)
+                })?;
+            let exists: Option<String> = exists_stmt
+                .query_row(params![self.prefix, key], |row| row.get(0))
                 .optional()
                 .map_err(|e| {
                     error!(table = %self.table, error = %e, "Failed to locate range start");
@@ -1977,28 +2183,12 @@ sqlite_store_error(StoreOperation::GetEventsRange, e)
         // Two query shapes instead of one tautological condition: without
         // `from` there is no lower bound to compare.
         let query = match (from_key, quantity >= 0) {
-            (Some(_), true) => format!(
-                "SELECT value FROM {} WHERE prefix = ?1 AND sn > ?2 ORDER \
-                 BY sn ASC LIMIT ?3",
-                self.table
-            ),
-            (Some(_), false) => format!(
-                "SELECT value FROM {} WHERE prefix = ?1 AND sn < ?2 ORDER \
-                 BY sn DESC LIMIT ?3",
-                self.table
-            ),
-            (None, true) => format!(
-                "SELECT value FROM {} WHERE prefix = ?1 ORDER BY sn ASC \
-                 LIMIT ?2",
-                self.table
-            ),
-            (None, false) => format!(
-                "SELECT value FROM {} WHERE prefix = ?1 ORDER BY sn DESC \
-                 LIMIT ?2",
-                self.table
-            ),
+            (Some(_), true) => &self.statements.collection_range_from_asc,
+            (Some(_), false) => &self.statements.collection_range_from_desc,
+            (None, true) => &self.statements.collection_range_all_asc,
+            (None, false) => &self.statements.collection_range_all_desc,
         };
-        let mut stmt = conn.prepare_cached(&query).map_err(|e| {
+        let mut stmt = conn.prepare_cached(query).map_err(|e| {
             error!(table = %self.table, error = %e, "Failed to prepare range query");
 sqlite_store_error(StoreOperation::GetEventsRange, e)
         })?;
@@ -2019,10 +2209,6 @@ sqlite_store_error(StoreOperation::GetEventsRange, e)
     }
 
     fn del_range(&mut self, start: &str, end: &str) -> Result<(), Error> {
-        let stmt = format!(
-            "DELETE FROM {} WHERE prefix = ?1 AND sn >= ?2 AND sn <= ?3",
-            self.table
-        );
         let conn = self.manager.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for collection del_range");
             Error::Store {
@@ -2033,7 +2219,13 @@ sqlite_store_error(StoreOperation::GetEventsRange, e)
             }
         })?;
 
-        conn.execute(&stmt, params![self.prefix, start, end])
+        let mut stmt = conn
+            .prepare_cached(&self.statements.collection_del_range)
+            .map_err(|e| {
+                error!(table = %self.table, start = %start, end = %end, error = %e, "Failed to prepare collection range delete");
+sqlite_store_error(StoreOperation::Delete, e)
+            })?;
+        stmt.execute(params![self.prefix, start, end])
             .map_err(|e| {
                 error!(table = %self.table, start = %start, end = %end, error = %e, "Failed to delete collection range");
 sqlite_store_error(StoreOperation::Delete, e)
@@ -3627,5 +3819,67 @@ mod commit_failure_tests {
             }
         }
         assert_eq!(wins, 1, "only one insertion may create the row");
+    }
+
+    #[test]
+    fn test_empty_purge_and_empty_batch_skip_checkout() {
+        let valid_dir = tempfile::tempdir().unwrap();
+        let valid_path = valid_dir.path().join("database.db");
+        let admin_conn = open_with_tuning(
+            &valid_path,
+            Durability::Relaxed,
+            tuning_for_ram(1024),
+            Instant::now() + Duration::from_secs(5),
+            true,
+        )
+        .unwrap();
+        let pool = Arc::new(SqlitePool {
+            path: PathBuf::from("/dev/null/invalid_sqlite_path"),
+            durability: Durability::Relaxed,
+            tuning: tuning_for_ram(1024),
+            max_size: 1,
+            idle_keep: 1,
+            checkout_timeout: Duration::from_secs(5),
+            closing: AtomicBool::new(false),
+            #[cfg(test)]
+            temp_dir: None,
+            state: Mutex::new(PoolState {
+                available: Vec::new(),
+                total: 0,
+            }),
+            condvar: Condvar::new(),
+        });
+        let manager = SqliteManager {
+            admin_conn: Arc::new(Mutex::new(admin_conn)),
+            pool,
+            #[cfg(test)]
+            temp_dir: None,
+        };
+        manager.purge_scopes(&[]).expect("empty purge");
+        let writer = manager.batch_writer().expect("batch writer");
+        writer.write_batch("prefix", &[]).expect("empty batch");
+        assert_eq!(
+            manager.pool.state.lock().unwrap().total,
+            0,
+            "empty operations must not check out a connection"
+        );
+    }
+
+    #[test]
+    fn test_batch_writer_caches_preformatted_statements() {
+        let manager = SqliteManager::default();
+        let writer = SqliteBatchWriter {
+            manager,
+            statements: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let first = writer.statements_for("events_a");
+        let again = writer.statements_for("events_a");
+        assert!(Arc::ptr_eq(&first, &again));
+        let second = writer.statements_for("states_b");
+        assert!(!Arc::ptr_eq(&first, &second));
+        let cache = writer.statements.lock().unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("events_a"));
+        assert!(cache.contains_key("states_b"));
     }
 }

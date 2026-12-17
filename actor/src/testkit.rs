@@ -371,14 +371,16 @@ impl<M: Message> Handler<Self> for ProbeActor<M> {
 
 impl<M> TestProbe<M> {
     fn push(&self, msg: M) -> Result<(), Error> {
+        let mut queue = self.lock();
         if self
             .queue
             .capacity
-            .is_some_and(|capacity| self.len() >= capacity)
+            .is_some_and(|capacity| queue.len() >= capacity)
         {
             return Err(Error::MailboxFull);
         }
-        self.lock().push_back(msg);
+        queue.push_back(msg);
+        drop(queue);
         self.queue.notify.notify_one();
         Ok(())
     }
@@ -423,6 +425,40 @@ mod tests {
         assert_eq!(got, Ping(1));
         assert!(probe.is_empty());
         system.shutdown().await;
+    }
+
+    #[test]
+    fn probe_capacity_is_atomic_under_concurrent_push() {
+        use std::sync::{Arc, Barrier};
+
+        let probe = TestProbe::with_capacity(1).expect("capacity one");
+        let barrier = Arc::new(Barrier::new(16));
+        let mut threads = Vec::new();
+        for index in 0..16u64 {
+            let probe = probe.clone();
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                (index, probe.push(index))
+            }));
+        }
+        let outcomes: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().expect("thread"))
+            .collect();
+        let accepted: Vec<u64> = outcomes
+            .iter()
+            .filter_map(|(index, result)| result.is_ok().then_some(*index))
+            .collect();
+        assert_eq!(accepted.len(), 1, "exactly one push must fit capacity");
+        assert!(
+            outcomes
+                .iter()
+                .filter(|(_, result)| result.is_err())
+                .all(|(_, result)| matches!(result, Err(Error::MailboxFull)))
+        );
+        assert_eq!(probe.len(), 1);
+        assert_eq!(probe.try_msg(), Some(accepted[0]));
     }
 
     #[test(tokio::test)]

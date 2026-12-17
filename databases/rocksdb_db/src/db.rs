@@ -23,6 +23,53 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+/// Per-prefix exclusion for fence check+write units.
+///
+/// Only operations on the same store prefix need to serialize against each
+/// other (and against state compare-and-swap); independent prefixes retain
+/// RocksDB's native write concurrency. Entries are weak so idle prefixes are
+/// reclaimed automatically.
+#[derive(Default)]
+struct PrefixLocks {
+    map: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            std::sync::Weak<std::sync::Mutex<()>>,
+        >,
+    >,
+}
+
+impl PrefixLocks {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn mutex_for(&self, prefix: &str) -> Arc<std::sync::Mutex<()>> {
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) =
+            map.get(prefix).and_then(std::sync::Weak::upgrade)
+        {
+            return existing;
+        }
+        if map.len() >= 64 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(std::sync::Mutex::new(()));
+        map.insert(prefix.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn with_prefix_lock<R>(&self, prefix: &str, f: impl FnOnce() -> R) -> R {
+        let lock = self.mutex_for(prefix);
+        let _guard =
+            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
+    }
+}
+
 /// Atomic multi-write handle over a shared RocksDB instance.
 ///
 /// Every op lands in a single [`WriteBatch`] applied with one `write_opt`
@@ -31,12 +78,12 @@ use std::{
 /// events as `{prefix}.{key}`, states as `{prefix}`.
 struct RocksBatchWriter {
     db: Arc<DB>,
-    durability: Durability,
-    /// Serializes fence verification with the write batch. RocksDB holds an
-    /// exclusive process lock on the database directory, so a second process
-    /// cannot open the same DB; within the process this mutex makes
-    /// check+write one unit.
-    fence_lock: Arc<std::sync::Mutex<()>>,
+    /// Preconfigured write options reused by every batch write.
+    write_options: WriteOptions,
+    /// Serializes fence verification with the write batch per prefix.
+    fence_lock: Arc<PrefixLocks>,
+    #[cfg(test)]
+    after_fence_check: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     #[allow(dead_code)]
     temp_dir: Option<TestDatabaseDir>,
@@ -52,131 +99,179 @@ impl BatchWrite for RocksBatchWriter {
             return Ok(());
         }
         validate_key_prefix(prefix)?;
-        let _guard = self
-            .fence_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Verify fences before building any mutation.
-        for op in ops {
-            if let BatchOp::CheckFence { store, expected } = *op {
-                let Some(handle) = self.db.cf_handle(store) else {
-                    return Err(Error::Store {
-                        source: None,
-                        code: None,
-                        operation: StoreOperation::CheckFence,
-                        reason: format!(
-                            "fence column family '{store}' does not exist"
-                        ),
-                    });
-                };
-                let current = self.db.get_cf(&handle, prefix).map_err(|e| {
-                    Error::Store {
-                        source: None,
-                        code: None,
-                        operation: StoreOperation::CheckFence,
-                        reason: format!("{e:?}"),
-                    }
-                })?;
-                if current.as_deref() != Some(expected) {
-                    return Err(Error::Store {
-                        source: None,
-                        code: None,
-                        operation: StoreOperation::CheckFence,
-                        reason: "store fenced by a newer generation or \
+        self.fence_lock.with_prefix_lock(prefix, || {
+            // Verify fences before building any mutation.
+            for op in ops {
+                if let BatchOp::CheckFence { store, expected } = *op {
+                    let Some(handle) = self.db.cf_handle(store) else {
+                        return Err(Error::Store {
+                            source: None,
+                            code: None,
+                            operation: StoreOperation::CheckFence,
+                            reason: format!(
+                                "fence column family '{store}' does not exist"
+                            ),
+                        });
+                    };
+                    let current =
+                        self.db.get_cf(&handle, prefix).map_err(|e| {
+                            Error::Store {
+                                source: None,
+                                code: None,
+                                operation: StoreOperation::CheckFence,
+                                reason: format!("{e:?}"),
+                            }
+                        })?;
+                    if current.as_deref() != Some(expected) {
+                        return Err(Error::Store {
+                            source: None,
+                            code: None,
+                            operation: StoreOperation::CheckFence,
+                            reason: "store fenced by a newer generation or \
                                  missing fence"
-                            .to_owned(),
-                    });
+                                .to_owned(),
+                        });
+                    }
                 }
             }
-        }
-        let mut batch = WriteBatch::default();
-        for op in ops {
-            match *op {
-                BatchOp::CheckFence { .. } => {}
-                BatchOp::DeleteState { store } => {
-                    let Some(handle) = self.db.cf_handle(store) else {
-                        return Err(Error::Store {
-                            source: None,
-                            code: None,
-                            operation: StoreOperation::ColumnAccess,
-                            reason: "RocksDB column for the store does not \
+            #[cfg(test)]
+            if let Some(hook) = &self.after_fence_check {
+                hook();
+            }
+            let mut batch = WriteBatch::default();
+            // Reuse key buffers across every op in this batch instead of
+            // formatting a new String per event.
+            let mut key_buf = String::with_capacity(prefix.len() + 32);
+            let mut end_buf = String::with_capacity(prefix.len() + 32);
+            for op in ops {
+                match *op {
+                    BatchOp::CheckFence { .. } => {}
+                    BatchOp::DeleteState { store } => {
+                        let Some(handle) = self.db.cf_handle(store) else {
+                            return Err(Error::Store {
+                                source: None,
+                                code: None,
+                                operation: StoreOperation::ColumnAccess,
+                                reason:
+                                    "RocksDB column for the store does not \
                                      exist."
-                                .to_owned(),
-                        });
-                    };
-                    batch.delete_cf(&handle, prefix);
-                }
-                BatchOp::DeleteEventRange {
-                    collection,
-                    start,
-                    end,
-                } => {
-                    let Some(handle) = self.db.cf_handle(collection) else {
-                        return Err(Error::Store {
-                            source: None,
-                            code: None,
-                            operation: StoreOperation::ColumnAccess,
-                            reason: "RocksDB column for the store does not \
+                                        .to_owned(),
+                            });
+                        };
+                        batch.delete_cf(&handle, prefix);
+                    }
+                    BatchOp::DeleteEventRange {
+                        collection,
+                        start,
+                        end,
+                    } => {
+                        let Some(handle) = self.db.cf_handle(collection) else {
+                            return Err(Error::Store {
+                                source: None,
+                                code: None,
+                                operation: StoreOperation::ColumnAccess,
+                                reason:
+                                    "RocksDB column for the store does not \
                                      exist."
-                                .to_owned(),
-                        });
-                    };
-                    let start_key = format!("{prefix}.{start}");
-                    let mut end_key = format!("{prefix}.{end}");
-                    // Range-delete end is exclusive; append the smallest
-                    // byte so the inclusive logical end is removed too.
-                    end_key.push('\0');
-                    batch.delete_range_cf(&handle, start_key, end_key);
-                }
-                BatchOp::PutEvent {
-                    collection,
-                    key,
-                    data,
-                } => {
-                    let Some(handle) = self.db.cf_handle(collection) else {
-                        error!(
-                            cf = collection,
-                            "Column family not found for batch event"
+                                        .to_owned(),
+                            });
+                        };
+                        key_buf.clear();
+                        key_buf.push_str(prefix);
+                        key_buf.push('.');
+                        key_buf.push_str(start);
+                        end_buf.clear();
+                        end_buf.push_str(prefix);
+                        end_buf.push('.');
+                        end_buf.push_str(end);
+                        // Range-delete end is exclusive; append the smallest
+                        // byte so the inclusive logical end is removed too.
+                        end_buf.push('\0');
+                        batch.delete_range_cf(
+                            &handle,
+                            key_buf.as_bytes(),
+                            end_buf.as_bytes(),
                         );
-                        return Err(Error::Store {
-                            source: None,
-                            code: None,
-                            operation: StoreOperation::ColumnAccess,
-                            reason: "RocksDB column for the store does not \
+                    }
+                    BatchOp::PurgeEvents { collection } => {
+                        let Some(handle) = self.db.cf_handle(collection) else {
+                            return Err(Error::Store {
+                                source: None,
+                                code: None,
+                                operation: StoreOperation::ColumnAccess,
+                                reason:
+                                    "RocksDB column for the store does not \
                                      exist."
-                                .to_owned(),
-                        });
-                    };
-                    batch.put_cf(&handle, format!("{prefix}.{key}"), data);
-                }
-                BatchOp::PutState { store, data } => {
-                    let Some(handle) = self.db.cf_handle(store) else {
-                        error!(
-                            cf = store,
-                            "Column family not found for batch state"
+                                        .to_owned(),
+                            });
+                        };
+                        key_buf.clear();
+                        key_buf.push_str(prefix);
+                        key_buf.push('.');
+                        end_buf.clear();
+                        end_buf.push_str(prefix);
+                        end_buf.push('/');
+                        batch.delete_range_cf(
+                            &handle,
+                            key_buf.as_bytes(),
+                            end_buf.as_bytes(),
                         );
-                        return Err(Error::Store {
-                            source: None,
-                            code: None,
-                            operation: StoreOperation::ColumnAccess,
-                            reason: "RocksDB column for the store does not \
+                    }
+                    BatchOp::PutEvent {
+                        collection,
+                        key,
+                        data,
+                    } => {
+                        let Some(handle) = self.db.cf_handle(collection) else {
+                            error!(
+                                cf = collection,
+                                "Column family not found for batch event"
+                            );
+                            return Err(Error::Store {
+                                source: None,
+                                code: None,
+                                operation: StoreOperation::ColumnAccess,
+                                reason:
+                                    "RocksDB column for the store does not \
                                      exist."
-                                .to_owned(),
-                        });
-                    };
-                    batch.put_cf(&handle, prefix, data);
+                                        .to_owned(),
+                            });
+                        };
+                        key_buf.clear();
+                        key_buf.push_str(prefix);
+                        key_buf.push('.');
+                        key_buf.push_str(key);
+                        batch.put_cf(&handle, key_buf.as_bytes(), data);
+                    }
+                    BatchOp::PutState { store, data } => {
+                        let Some(handle) = self.db.cf_handle(store) else {
+                            error!(
+                                cf = store,
+                                "Column family not found for batch state"
+                            );
+                            return Err(Error::Store {
+                                source: None,
+                                code: None,
+                                operation: StoreOperation::ColumnAccess,
+                                reason:
+                                    "RocksDB column for the store does not \
+                                     exist."
+                                        .to_owned(),
+                            });
+                        };
+                        batch.put_cf(&handle, prefix, data);
+                    }
                 }
             }
-        }
-        let wopts = write_options(self.durability.is_sync());
-        self.db.write_opt(batch, &wopts).map_err(|e| {
-            error!(error = %e, "Failed to write batch");
-            Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::RocksdbOperation,
-                reason: format!("{:?}", e),
-            }
+            self.db.write_opt(batch, &self.write_options).map_err(|e| {
+                error!(error = %e, "Failed to write batch");
+                Error::Store {
+                    source: None,
+                    code: None,
+                    operation: StoreOperation::RocksdbOperation,
+                    reason: format!("{:?}", e),
+                }
+            })
         })
     }
 }
@@ -206,8 +301,8 @@ pub struct RocksDbManager {
     db: Arc<DB>,
     /// Per-write durability policy.
     strong_durability: Durability,
-    /// Serializes atomic fence+write batches within the process.
-    fence_lock: Arc<std::sync::Mutex<()>>,
+    /// Per-prefix serialization of atomic fence+write batches.
+    fence_lock: Arc<PrefixLocks>,
     /// Shared aggregate memtable limit, retained for deterministic tests.
     #[cfg(test)]
     write_buffer_manager: WriteBufferManager,
@@ -365,7 +460,7 @@ impl RocksDbManager {
             path: path.to_path_buf(),
             db: Arc::new(db),
             strong_durability: durability,
-            fence_lock: Arc::new(std::sync::Mutex::new(())),
+            fence_lock: Arc::new(PrefixLocks::new()),
             #[cfg(test)]
             write_buffer_manager: _write_buffer_manager,
             #[cfg(test)]
@@ -583,10 +678,14 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
     }
 
     fn batch_writer(&self) -> Option<Box<dyn BatchWrite>> {
+        let mut write_options = WriteOptions::default();
+        write_options.set_sync(self.strong_durability.is_sync());
         Some(Box::new(RocksBatchWriter {
             db: Arc::clone(&self.db),
-            durability: self.strong_durability,
+            write_options,
             fence_lock: Arc::clone(&self.fence_lock),
+            #[cfg(test)]
+            after_fence_check: None,
             #[cfg(test)]
             temp_dir: self.temp_dir.clone(),
         }))
@@ -599,10 +698,20 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
         if scopes.is_empty() {
             return Ok(());
         }
-        let _guard = self
-            .fence_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut prefixes: Vec<&str> =
+            scopes.iter().map(|scope| scope.prefix).collect();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        let locks: Vec<Arc<std::sync::Mutex<()>>> = prefixes
+            .iter()
+            .map(|prefix| self.fence_lock.mutex_for(prefix))
+            .collect();
+        let _guards: Vec<_> = locks
+            .iter()
+            .map(|lock| {
+                lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+            .collect();
         // One WriteBatch over every scope: all-or-nothing, same key
         // mapping as the handle implementations (events under
         // `{prefix}.{key}`, states under bare `{prefix}`). Missing
@@ -654,6 +763,15 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
                 reason: format!("{:?}", e),
             }
         })
+    }
+
+    fn stop_if_last(self) -> Result<(), Error> {
+        // Flushing a database still owned by another store/manager clone is
+        // unnecessary; only the last lifecycle owner performs backend stop.
+        if Arc::strong_count(&self.db) > 1 {
+            return Ok(());
+        }
+        self.stop()
     }
 
     fn stop(self) -> Result<(), Error> {
@@ -724,8 +842,8 @@ pub struct RocksDbStore {
     store: Arc<DB>,
     /// Per-write durability policy.
     strong_durability: Durability,
-    /// Serializes state compare-and-swap with batch fence writes.
-    write_lock: Arc<std::sync::Mutex<()>>,
+    /// Serializes state compare-and-swap with batch fence writes per prefix.
+    write_lock: Arc<PrefixLocks>,
     /// Pauses a range read after pinning and checking its snapshot.
     #[cfg(test)]
     after_range_from_check: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -881,44 +999,42 @@ impl State for RocksDbStore {
         old: Option<&[u8]>,
         new: &[u8],
     ) -> Result<bool, Error> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(handle) = self.cf() else {
-            return Err(Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::ColumnAccess,
-                reason: "RocksDB column for the store does not exist."
-                    .to_owned(),
-            });
-        };
-        let current =
-            self.store.get_cf(&handle, &self.prefix).map_err(|e| {
-                Error::Get {
-                    key: self.prefix.clone(),
+        self.write_lock.with_prefix_lock(&self.prefix, || {
+            let Some(handle) = self.cf() else {
+                return Err(Error::Store {
+                    source: None,
+                    code: None,
+                    operation: StoreOperation::ColumnAccess,
+                    reason: "RocksDB column for the store does not exist."
+                        .to_owned(),
+                });
+            };
+            let current =
+                self.store.get_cf(&handle, &self.prefix).map_err(|e| {
+                    Error::Get {
+                        key: self.prefix.clone(),
+                        reason: format!("{e:?}"),
+                    }
+                })?;
+            let matches = match (current.as_deref(), old) {
+                (None, None) => true,
+                (Some(current), Some(expected)) => current == expected,
+                _ => false,
+            };
+            if !matches {
+                return Ok(false);
+            }
+            let wopts = write_options(self.strong_durability.is_sync());
+            self.store
+                .put_cf_opt(&handle, &self.prefix, new, &wopts)
+                .map_err(|e| Error::Store {
+                    source: None,
+                    code: None,
+                    operation: StoreOperation::RocksdbOperation,
                     reason: format!("{e:?}"),
-                }
-            })?;
-        let matches = match (current.as_deref(), old) {
-            (None, None) => true,
-            (Some(current), Some(expected)) => current == expected,
-            _ => false,
-        };
-        if !matches {
-            return Ok(false);
-        }
-        let wopts = write_options(self.strong_durability.is_sync());
-        self.store
-            .put_cf_opt(&handle, &self.prefix, new, &wopts)
-            .map_err(|e| Error::Store {
-                source: None,
-                code: None,
-                operation: StoreOperation::RocksdbOperation,
-                reason: format!("{e:?}"),
-            })?;
-        Ok(true)
+                })?;
+            Ok(true)
+        })
     }
 }
 
@@ -1682,7 +1798,7 @@ mod tests {
             prefix: "pref".to_owned(),
             store: manager.raw_db(),
             strong_durability: Durability::Relaxed,
-            write_lock: Arc::new(std::sync::Mutex::new(())),
+            write_lock: Arc::new(PrefixLocks::new()),
             after_range_from_check: None,
             temp_dir: manager.temp_dir.clone(),
         };
@@ -2331,5 +2447,140 @@ mod range_tests {
             }
         }
         assert_eq!(wins, 1, "only one insertion may create the row");
+    }
+
+    #[test]
+    fn paused_batch_on_one_prefix_does_not_block_another_prefix() {
+        use std::sync::Barrier;
+
+        let manager = RocksDbManager::default();
+        let col_a = manager
+            .create_collection("prefix_locks", "pause_a")
+            .unwrap();
+        let col_b = manager
+            .create_collection("prefix_locks", "pause_b")
+            .unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let hook_entered = Arc::clone(&entered);
+        let hook_release = Arc::clone(&release);
+        let writer = RocksBatchWriter {
+            db: manager.raw_db(),
+            write_options: WriteOptions::default(),
+            fence_lock: Arc::clone(&manager.fence_lock),
+            after_fence_check: Some(Arc::new(move || {
+                hook_entered.wait();
+                hook_release.wait();
+            })),
+            temp_dir: manager.temp_dir.clone(),
+        };
+        let paused = std::thread::spawn(move || {
+            writer.write_batch(
+                "pause_a",
+                &[BatchOp::PutEvent {
+                    collection: "prefix_locks",
+                    key: "1",
+                    data: b"a",
+                }],
+            )
+        });
+        entered.wait();
+
+        let other_manager = manager.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let writer = other_manager.batch_writer().expect("batch writer");
+            let result = writer.write_batch(
+                "pause_b",
+                &[BatchOp::PutEvent {
+                    collection: "prefix_locks",
+                    key: "2",
+                    data: b"b",
+                }],
+            );
+            let _ = done_tx.send(result);
+        });
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("independent prefix must not block behind a paused batch");
+        result.expect("second prefix write");
+        other.join().unwrap();
+
+        release.wait();
+        paused.join().unwrap().expect("paused write");
+        assert_eq!(Collection::get(&col_a, "1").unwrap(), b"a");
+        assert_eq!(Collection::get(&col_b, "2").unwrap(), b"b");
+    }
+
+    #[test]
+    fn same_prefix_cas_serializes_with_batch_and_has_one_winner() {
+        use std::sync::Barrier;
+
+        let manager = RocksDbManager::default();
+        let mut state = manager.create_state("lock_state", "same").unwrap();
+        State::put(&mut state, b"old").unwrap();
+        let mut fence = manager.create_state("lock_fence", "same").unwrap();
+        State::put(&mut fence, b"fence").unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let hook_entered = Arc::clone(&entered);
+        let hook_release = Arc::clone(&release);
+        let writer = RocksBatchWriter {
+            db: manager.raw_db(),
+            write_options: WriteOptions::default(),
+            fence_lock: Arc::clone(&manager.fence_lock),
+            after_fence_check: Some(Arc::new(move || {
+                hook_entered.wait();
+                hook_release.wait();
+            })),
+            temp_dir: manager.temp_dir.clone(),
+        };
+        let batch = std::thread::spawn(move || {
+            writer.write_batch(
+                "same",
+                &[
+                    BatchOp::CheckFence {
+                        store: "lock_fence",
+                        expected: b"fence",
+                    },
+                    BatchOp::PutState {
+                        store: "lock_state",
+                        data: b"batch",
+                    },
+                ],
+            )
+        });
+        entered.wait();
+
+        let cas_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cas_done_thread = Arc::clone(&cas_done);
+        let cas = std::thread::spawn(move || {
+            let result = state.compare_and_swap(Some(b"old"), b"cas");
+            cas_done_thread.store(true, std::sync::atomic::Ordering::SeqCst);
+            result
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !cas_done.load(std::sync::atomic::Ordering::SeqCst),
+            "same-prefix CAS must wait for the paused batch"
+        );
+        release.wait();
+        batch.join().unwrap().expect("batch write");
+        let cas_result = cas.join().unwrap().expect("cas");
+        assert!(!cas_result, "CAS must lose after the batch changed state");
+        let state = manager.create_state("lock_state", "same").unwrap();
+        assert_eq!(State::get(&state).unwrap(), b"batch");
+    }
+
+    #[test]
+    fn empty_batch_and_empty_purge_are_noops() {
+        let manager = RocksDbManager::default();
+        let writer = manager.batch_writer().expect("batch writer");
+        // Empty ops return before validating the prefix or touching RocksDB.
+        writer
+            .write_batch("invalid prefix!", &[])
+            .expect("empty batch");
+        manager.purge_scopes(&[]).expect("empty purge scopes");
     }
 }

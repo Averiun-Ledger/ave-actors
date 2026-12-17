@@ -215,7 +215,8 @@ impl BatchWrite for MemoryBatchWriter {
             ops.iter()
                 .map(|op| match op {
                     BatchOp::PutEvent { collection, .. }
-                    | BatchOp::DeleteEventRange { collection, .. } => {
+                    | BatchOp::DeleteEventRange { collection, .. }
+                    | BatchOp::PurgeEvents { collection } => {
                         ((*collection).to_owned(), prefix.to_owned())
                     }
                     BatchOp::PutState { store, .. }
@@ -321,6 +322,13 @@ impl BatchWrite for MemoryBatchWriter {
                         let start = format!("{prefix}.{start}");
                         let end = format!("{prefix}.{end}");
                         guards[pos].retain(|key, _| key < &start || key > &end);
+                    }
+                    BatchOp::PurgeEvents { collection } => {
+                        let pos = position(collection)?;
+                        let collection_prefix = format!("{prefix}.");
+                        guards[pos].retain(|key, _| {
+                            !key.starts_with(&collection_prefix)
+                        });
                     }
                 }
             }

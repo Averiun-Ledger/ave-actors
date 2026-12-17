@@ -50,6 +50,12 @@ pub enum BatchOp<'a> {
         /// Last logical event key (inclusive).
         end: &'a str,
     },
+    /// Delete every entry stored under the batch prefix in `collection`,
+    /// including non-canonical or corrupt keys outside any valid range.
+    PurgeEvents {
+        /// Backend collection name.
+        collection: &'a str,
+    },
     /// Compare the fencing state value with `expected` before applying the
     /// rest of the batch. A missing or different value fails the whole
     /// batch atomically.
@@ -174,6 +180,18 @@ where
         Self: Sized,
     {
         Ok(())
+    }
+
+    /// Lifecycle cleanup hook used by a `Store` when its engine is released.
+    ///
+    /// Shareable backends override this to avoid closing a pool or database
+    /// that is still referenced by another manager/store owner; unshared
+    /// backends inherit the regular [`DbManager::stop`] behavior.
+    fn stop_if_last(self) -> Result<(), Error>
+    where
+        Self: Sized,
+    {
+        self.stop()
     }
 
     /// Returns an atomic multi-write handle for this backend, if supported.

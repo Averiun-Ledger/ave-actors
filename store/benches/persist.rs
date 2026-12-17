@@ -4,8 +4,9 @@
 
 use async_trait::async_trait;
 use ave_actors_actor::{
-    Actor, ActorContext, ActorPath, ActorRef, ActorSystem, Error as ActorError,
-    Event, Handler, Message, NotPersistentActor, Response, SystemRef,
+    Actor, ActorContext, ActorPath, ActorRef, ActorSystem, EncryptedKey,
+    Error as ActorError, Event, Handler, Message, NotPersistentActor, Response,
+    SystemRef,
 };
 use ave_actors_store::database::Durability;
 use ave_actors_store::database::{Collection, DbManager};
@@ -352,6 +353,7 @@ fn bench_ask_overhead(c: &mut Criterion) {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum ProbeMsg {
     Lookup,
+    CachedLookup,
 }
 
 impl Message for ProbeMsg {}
@@ -433,7 +435,14 @@ impl Handler<Self> for ProbeParent {
         _msg: ProbeMsg,
         ctx: &mut ActorContext<Self>,
     ) -> Result<ProbeResp, ActorError> {
-        let _ = ctx.get_child::<ProbeChild>("probe-child").await?;
+        match _msg {
+            ProbeMsg::Lookup => {
+                let _ = ctx.get_child::<ProbeChild>("probe-child").await?;
+            }
+            ProbeMsg::CachedLookup => {
+                let _ = ctx.cached_child::<ProbeChild>("probe-child").await?;
+            }
+        }
         Ok(ProbeResp)
     }
 }
@@ -456,6 +465,32 @@ fn bench_get_child(c: &mut Criterion) {
         b.to_async(&rt).iter(|| async {
             for _ in 0..50 {
                 parent.ask(ProbeMsg::Lookup).await.expect("lookup");
+            }
+        });
+    });
+    system.stop_system();
+}
+
+fn bench_cached_child(c: &mut Criterion) {
+    let (system, _runner, rt) = system();
+    let parent = rt
+        .block_on(system.create_root_actor("probe-cached", ProbeParent))
+        .expect("root");
+    rt.block_on(async {
+        for _ in 0..100 {
+            if parent.ask(ProbeMsg::CachedLookup).await.is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    c.bench_function("cached_child/lookup_x50", |b| {
+        b.to_async(&rt).iter(|| async {
+            for _ in 0..50 {
+                parent
+                    .ask(ProbeMsg::CachedLookup)
+                    .await
+                    .expect("cached lookup");
             }
         });
     });
@@ -534,6 +569,55 @@ fn bench_persist_sqlite(c: &mut Criterion) {
     system.stop_system();
 }
 
+fn bench_persist_encrypted(c: &mut Criterion) {
+    let key = EncryptedKey::new(&[9u8; 32]).expect("encryption key");
+    let (system, _runner, rt) = system();
+    let store = store_new!(
+        BenchActor,
+        "bench",
+        "encrypted",
+        MemoryManager::default(),
+        Some(key),
+        Arc::new(BenchState::default()),
+    )
+    .expect("store");
+    let store_ref = rt
+        .block_on(system.create_root_actor("store", store))
+        .expect("root");
+    {
+        let mut group = c.benchmark_group("persist_encrypted");
+        group.sample_size(20);
+        group.bench_function("memory_10_per_iter", |b| {
+            b.to_async(&rt).iter(|| async {
+                for _ in 0..10 {
+                    store_ref
+                        .ask(StoreCommand::Persist {
+                            event: Arc::new(BenchPersistEvent { delta: 1 }),
+                            state: Arc::new(BenchState { value: 1 }),
+                            snapshot_every: None,
+                        })
+                        .await
+                        .expect("persist");
+                }
+            });
+        });
+        group.bench_function("snapshot_10_per_iter", |b| {
+            b.to_async(&rt).iter(|| async {
+                for _ in 0..10 {
+                    store_ref
+                        .ask(StoreCommand::Snapshot(Arc::new(BenchState {
+                            value: 1,
+                        })))
+                        .await
+                        .expect("snapshot");
+                }
+            });
+        });
+        group.finish();
+    }
+    system.stop_system();
+}
+
 criterion_group!(
     benches,
     bench_persist_memory,
@@ -542,7 +626,9 @@ criterion_group!(
     bench_get_events_range_5k,
     bench_ask_overhead,
     bench_get_child,
+    bench_cached_child,
     bench_memory_backend,
     bench_persist_sqlite,
+    bench_persist_encrypted,
 );
 criterion_main!(benches);

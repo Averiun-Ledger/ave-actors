@@ -54,7 +54,7 @@ impl CompiledPattern {
         self.segments
             .iter()
             .zip(value_segments.iter())
-            .all(|(pattern, value)| pattern.matches(value))
+            .all(|(pattern, value)| pattern.matches(value.as_ref()))
     }
 }
 
@@ -360,7 +360,7 @@ mod tests {
         pattern_segments
             .iter()
             .zip(value_segments.iter())
-            .all(|(pat, val)| reference_segment_matches(pat, val))
+            .all(|(pat, val)| reference_segment_matches(pat, val.as_ref()))
     }
 
     fn compiled_segment(pattern: &str, value: &str) -> bool {

@@ -1014,9 +1014,6 @@ where
                                     error!("Failed to send action to child");
                                 }
                             }
-                            ChildError::ChildStopped(path) => {
-                                ctx.remove_closed_child(&path);
-                            }
                         }
                         error_budget -= 1;
                         if error_budget == 0 {
@@ -1093,28 +1090,31 @@ where
             }
         }
         let intercept_start = observed.then(std::time::Instant::now);
+        // Skip clock reads and metric-only message probes when no per-message
+        // metrics are installed.
         #[cfg(feature = "prometheus")]
-        let kind = match &*envelope {
-            Envelope::Tell { .. } | Envelope::Timer { .. } => "tell",
-            Envelope::Ask { .. } => "ask",
-        };
+        let start = self
+            .message_metrics
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         #[cfg(feature = "prometheus")]
-        let critical = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-            envelope.is_critical()
-        })) {
-            Ok(critical) => critical,
-            Err(_) => {
-                error!(
-                    path = %self.path,
-                    "Message::is_critical panicked; treating the message as \
-                     non-critical"
-                );
-                false
+        let critical = if self.message_metrics.is_some() {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                envelope.is_critical()
+            })) {
+                Ok(critical) => critical,
+                Err(_) => {
+                    error!(
+                        path = %self.path,
+                        "Message::is_critical panicked; treating the \
+                         message as non-critical"
+                    );
+                    false
+                }
             }
+        } else {
+            false
         };
-        // Skip clock reads when no metrics are installed.
-        #[cfg(feature = "prometheus")]
-        let start = self.metrics.as_ref().map(|_| std::time::Instant::now());
         // A panicking handler must not kill the actor task: answer pending
         // asks with an error and keep the mailbox running under the usual
         // error semantics.
@@ -1164,6 +1164,10 @@ where
         {
             if let (Some(handles), Some(start)) = (&self.message_metrics, start)
             {
+                let kind = match &*envelope {
+                    Envelope::Tell { .. } | Envelope::Timer { .. } => "tell",
+                    Envelope::Ask { .. } => "ask",
+                };
                 let queued_at = envelope.queued_at();
                 let wait_seconds =
                     start.saturating_duration_since(queued_at).as_secs_f64();

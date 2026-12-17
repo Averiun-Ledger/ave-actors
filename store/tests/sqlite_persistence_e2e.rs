@@ -423,8 +423,14 @@ async fn test_sqlite_same_leaf_under_different_parents_is_isolated() {
 
     system.add_helper("db", manager.clone());
 
-    let parent_a = system.create_root_actor("p1", BranchParent).await.unwrap();
-    let parent_b = system.create_root_actor("p2", BranchParent).await.unwrap();
+    let parent_a = system
+        .create_root_actor("branch_a", BranchParent)
+        .await
+        .unwrap();
+    let parent_b = system
+        .create_root_actor("branch_b", BranchParent)
+        .await
+        .unwrap();
 
     parent_a.ask(StandardMessage::Increment(10)).await.unwrap();
     parent_b.ask(StandardMessage::Increment(100)).await.unwrap();

@@ -67,6 +67,7 @@ where
             StoreCommand::GetEvents { .. } => StoreOperation::GetEventsRange,
             StoreCommand::Recover => StoreOperation::Recover,
             StoreCommand::Purge => StoreOperation::Purge,
+            StoreCommand::SnapshotIfNeeded(_) => StoreOperation::Snapshot,
         },
         WorkerCommand::SnapshotIfNeeded => StoreOperation::Snapshot,
         WorkerCommand::Shutdown => StoreOperation::Worker,
@@ -114,6 +115,47 @@ where
             )
         },
     )
+}
+
+fn stop_manager(
+    on_stop: Option<Box<dyn FnOnce() -> Result<(), Error> + Send>>,
+) -> Result<(), String> {
+    let Some(on_stop) = on_stop else {
+        return Ok(());
+    };
+    match std::panic::catch_unwind(AssertUnwindSafe(on_stop)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("store manager stop failed: {error}")),
+        Err(payload) => Err(format!(
+            "store manager stop panicked: {}",
+            panic_message(payload.as_ref())
+        )),
+    }
+}
+
+fn dispose_engine<A>(mut engine: Option<StoreEngine<A>>) -> Result<(), String>
+where
+    A: PersistentActor,
+    A::Event: BorshSerialize + BorshDeserialize,
+{
+    let on_stop = engine.as_mut().and_then(|store| store.on_stop.take());
+    let drop_result = drop_engine_checked(engine.take());
+    let stop_result = stop_manager(on_stop);
+    match (drop_result, stop_result) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+fn cleanup_engine<A>(engine: StoreEngine<A>)
+where
+    A: PersistentActor,
+    A::Event: BorshSerialize + BorshDeserialize,
+{
+    if let Err(error) = dispose_engine(Some(engine)) {
+        error!(error = %error, "Store engine cleanup failed");
+    }
 }
 
 /// Serializes every engine access on one blocking drain at a time.
@@ -394,10 +436,10 @@ where
 
             let operation = command_operation(&command);
             if matches!(&command, WorkerCommand::Shutdown) {
-                let result = match drop_engine_checked(engine.take()) {
+                let result = match dispose_engine(engine.take()) {
                     Ok(()) => Ok(StoreResponse::None),
                     Err(reason) => {
-                        error!(error = %reason, "Store engine drop panicked during shutdown");
+                        error!(error = %reason, "Store engine cleanup failed during shutdown");
                         self.mark_poisoned(reason.clone());
                         Err(worker_error(StoreOperation::Worker, reason))
                     }
@@ -458,10 +500,10 @@ where
                         "Store worker poisoned after engine panic"
                     );
                     self.mark_poisoned(reason.clone());
-                    if let Err(error) = drop_engine_checked(engine.take()) {
+                    if let Err(error) = dispose_engine(engine.take()) {
                         error!(
                             error = %error,
-                            "Store engine drop panicked after poisoning"
+                            "Store engine cleanup failed after poisoning"
                         );
                     }
                     let _ = reply
@@ -511,6 +553,30 @@ where
 {
     fn drop(&mut self) {
         self.initiate_close();
+        let engine = self
+            .engine
+            .try_lock()
+            .ok()
+            .and_then(|mut engine| engine.take());
+        let Some(engine) = engine else {
+            return;
+        };
+        let spawner = self
+            .spawner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Some(spawner) = spawner {
+                drop(spawner.spawn_blocking(move || cleanup_engine(engine)));
+            } else {
+                drop(tokio::task::spawn_blocking(move || {
+                    cleanup_engine(engine)
+                }));
+            }
+            return;
+        }
+        cleanup_engine(engine);
     }
 }
 
@@ -521,6 +587,7 @@ mod tests {
     use crate::memory::{MemoryManager, MemoryStore};
     use crate::store::tests::{CounterActor, CounterEvent, CounterState};
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use test_log::test;
     use tokio::time::timeout;
@@ -1002,6 +1069,89 @@ mod tests {
             .await
             .expect("second shutdown must not hang")
             .expect("cleanup already completed");
+    }
+
+    #[test(tokio::test)]
+    async fn manager_stop_failure_and_panic_do_not_hang_shutdown() {
+        for panic in [false, true] {
+            let manager = MemoryManager::default();
+            let prefix = if panic {
+                "worker_stop_panic"
+            } else {
+                "worker_stop_error"
+            };
+            let mut engine = StoreEngine::<CounterActor>::test_new(
+                "store",
+                prefix,
+                manager,
+                None,
+                Arc::new(CounterState::default()),
+            )
+            .expect("test engine");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = Arc::clone(&calls);
+            engine.on_stop = Some(Box::new(move || {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                if panic {
+                    panic!("injected manager stop panic");
+                }
+                Err(Error::Store {
+                    operation: StoreOperation::Worker,
+                    reason: "injected manager stop failure".to_owned(),
+                    source: None,
+                    code: None,
+                })
+            }));
+            let worker = StoreWorker::from_engine(engine);
+            let error = timeout(Duration::from_secs(2), worker.shutdown())
+                .await
+                .expect("stop failure must not hang shutdown")
+                .expect_err("stop failure must be reported");
+            match error {
+                ActorError::StoreOperation {
+                    operation, reason, ..
+                } => {
+                    assert_eq!(operation, "worker");
+                    if panic {
+                        assert!(reason.contains("stop panicked"), "{reason}");
+                    } else {
+                        assert!(reason.contains("stop failed"), "{reason}");
+                    }
+                }
+                other => panic!("expected worker error, got {other:?}"),
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            timeout(Duration::from_secs(2), worker.shutdown())
+                .await
+                .expect("second shutdown must not hang")
+                .expect("cleanup already completed");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(worker.submit(persist(1)).await.is_err());
+        }
+    }
+
+    #[test(tokio::test)]
+    async fn manager_stop_hook_runs_once_on_normal_shutdown() {
+        let engine = StoreEngine::<CounterActor>::test_new(
+            "store",
+            "worker_stop_once",
+            MemoryManager::default(),
+            None,
+            Arc::new(CounterState::default()),
+        )
+        .expect("test engine");
+        let mut engine = engine;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        engine.on_stop = Some(Box::new(move || {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        let worker = StoreWorker::from_engine(engine);
+        worker.shutdown().await.expect("shutdown");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(worker);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test(tokio::test)]

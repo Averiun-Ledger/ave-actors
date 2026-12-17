@@ -5,7 +5,7 @@
 //! spawning one task per timer.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -13,7 +13,6 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
 use crate::{
@@ -58,12 +57,74 @@ fn validate_timer_period(
 /// Opaque identifier returned by `ActorContext::schedule_once` and
 /// `ActorContext::schedule`. It can be passed to
 /// `ActorContext::cancel_timer` to abort a pending timer.
+///
+/// The key is bound to the actor incarnation that created the timer, so a
+/// key from one actor can never cancel a timer belonging to another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TimerKey(u64);
+pub struct TimerKey {
+    instance: ActorInstanceId,
+    id: u64,
+}
 
 impl TimerKey {
-    pub(crate) const fn new(id: u64) -> Self {
-        Self(id)
+    pub(crate) const fn new(instance: ActorInstanceId, id: u64) -> Self {
+        Self { instance, id }
+    }
+
+    pub(crate) const fn instance(self) -> ActorInstanceId {
+        self.instance
+    }
+}
+
+/// Shared, non-generic timer delivery state.
+///
+/// A delivery captures one `Arc<TimerShared>` instead of four separately
+/// cloned `Arc` fields and lock tokens. Active keys and cancellation notices
+/// are guarded by one mutex; heap/cancelled bookkeeping lives in the scheduler.
+pub(crate) struct TimerShared {
+    running: AtomicBool,
+    epoch: AtomicU64,
+    active: Mutex<HashSet<TimerKey>>,
+    cancel_notify: Notify,
+}
+
+impl TimerShared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            running: AtomicBool::new(true),
+            epoch: AtomicU64::new(0),
+            active: Mutex::new(HashSet::new()),
+            cancel_notify: Notify::new(),
+        })
+    }
+
+    fn active_guard(&self) -> MutexGuard<'_, HashSet<TimerKey>> {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn is_pending(&self, key: &TimerKey, epoch: u64) -> bool {
+        self.running.load(AtomicOrdering::SeqCst)
+            && self.epoch.load(AtomicOrdering::SeqCst) == epoch
+            && self.active_guard().contains(key)
+    }
+
+    pub(crate) fn finish(&self, key: &TimerKey) {
+        let removed = self.active_guard().remove(key);
+        if removed {
+            self.cancel_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) async fn wait_cancelled(&self, key: TimerKey, epoch: u64) {
+        loop {
+            let notified = self.cancel_notify.notified();
+            if !self.is_pending(&key, epoch) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -74,6 +135,11 @@ struct TimerEntry<A: Actor + Handler<A>> {
     period: Option<Duration>,
     /// Generation used to discard timers created before a `cancel_all` call.
     epoch: u64,
+}
+
+struct HeapState<A: Actor + Handler<A>> {
+    heap: BinaryHeap<TimerEntry<A>>,
+    cancelled: HashSet<TimerKey>,
 }
 
 impl<A: Actor + Handler<A>> PartialEq for TimerEntry<A> {
@@ -107,22 +173,15 @@ pub struct TimerScheduler<A: Actor + Handler<A>> {
     system: SystemRef,
     path: ActorPath,
     instance: ActorInstanceId,
-    running: Arc<AtomicBool>,
+    shared: Arc<TimerShared>,
     accepting: Arc<AtomicBool>,
-    epoch: Arc<AtomicU64>,
     next_id: Arc<AtomicU64>,
     max_timers: usize,
     has_task: Arc<AtomicBool>,
-    heap: Arc<Mutex<BinaryHeap<TimerEntry<A>>>>,
-    cancelled: Arc<Mutex<HashSet<TimerKey>>>,
-    /// Keys that still own a slot. Cancelled entries stop counting
-    /// immediately even though their heap node is removed lazily.
-    active: Arc<Mutex<HashSet<TimerKey>>>,
+    heaps: Arc<Mutex<HeapState<A>>>,
     notify: Arc<Notify>,
     stopped: Arc<Notify>,
     task: Arc<Mutex<Option<JoinHandle<()>>>>,
-    epoch_cancel: Arc<Mutex<CancellationToken>>,
-    key_cancels: Arc<Mutex<HashMap<TimerKey, CancellationToken>>>,
     #[cfg(test)]
     test_delivery_pause: TestDeliveryPause,
 }
@@ -133,20 +192,15 @@ impl<A: Actor + Handler<A>> Clone for TimerScheduler<A> {
             system: self.system.clone(),
             path: self.path.clone(),
             instance: self.instance,
-            running: Arc::clone(&self.running),
+            shared: Arc::clone(&self.shared),
             accepting: Arc::clone(&self.accepting),
-            epoch: Arc::clone(&self.epoch),
             next_id: Arc::clone(&self.next_id),
             max_timers: self.max_timers,
             has_task: Arc::clone(&self.has_task),
-            heap: Arc::clone(&self.heap),
-            cancelled: Arc::clone(&self.cancelled),
-            active: Arc::clone(&self.active),
+            heaps: Arc::clone(&self.heaps),
             notify: Arc::clone(&self.notify),
             stopped: Arc::clone(&self.stopped),
             task: Arc::clone(&self.task),
-            epoch_cancel: Arc::clone(&self.epoch_cancel),
-            key_cancels: Arc::clone(&self.key_cancels),
             #[cfg(test)]
             test_delivery_pause: Arc::clone(&self.test_delivery_pause),
         }
@@ -169,14 +223,14 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
             max_timers > 0,
             "TimerScheduler requires max_timers >= 1"
         );
-        let running = Arc::new(AtomicBool::new(true));
+        let shared = TimerShared::new();
         let accepting = Arc::new(AtomicBool::new(false));
-        let epoch = Arc::new(AtomicU64::new(0));
         let next_id = Arc::new(AtomicU64::new(1));
         let has_task = Arc::new(AtomicBool::new(false));
-        let heap = Arc::new(Mutex::new(BinaryHeap::new()));
-        let cancelled = Arc::new(Mutex::new(HashSet::new()));
-        let active = Arc::new(Mutex::new(HashSet::new()));
+        let heaps = Arc::new(Mutex::new(HeapState {
+            heap: BinaryHeap::new(),
+            cancelled: HashSet::new(),
+        }));
         let notify = Arc::new(Notify::new());
         let stopped = Arc::new(Notify::new());
         let task = Arc::new(Mutex::new(None));
@@ -185,54 +239,42 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
             system,
             path,
             instance,
-            running,
+            shared,
             accepting,
-            epoch,
             next_id,
             max_timers,
             has_task,
-            heap,
-            cancelled,
-            active,
+            heaps,
             notify,
             stopped,
             task,
-            epoch_cancel: Arc::new(Mutex::new(CancellationToken::new())),
-            key_cancels: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             test_delivery_pause: Arc::new(Mutex::new(None)),
         }
     }
 
     fn next_key(&self) -> TimerKey {
-        TimerKey::new(self.next_id.fetch_add(1, AtomicOrdering::SeqCst))
+        TimerKey::new(
+            self.instance,
+            self.next_id.fetch_add(1, AtomicOrdering::SeqCst),
+        )
     }
 
-    fn lock_heap(&self) -> MutexGuard<'_, BinaryHeap<TimerEntry<A>>> {
-        self.heap.lock().unwrap_or_else(|poisoned| {
+    fn lock_heap(&self) -> MutexGuard<'_, HeapState<A>> {
+        self.heaps.lock().unwrap_or_else(|poisoned| {
             tracing::error!("Timer heap lock poisoned; recovering state");
             poisoned.into_inner()
         })
     }
 
-    fn lock_cancelled(&self) -> MutexGuard<'_, HashSet<TimerKey>> {
-        self.cancelled.lock().unwrap_or_else(|poisoned| {
-            tracing::error!("Timer cancelled-set lock poisoned; recovering");
-            poisoned.into_inner()
-        })
-    }
-
     fn lock_active(&self) -> MutexGuard<'_, HashSet<TimerKey>> {
-        self.active.lock().unwrap_or_else(|poisoned| {
-            tracing::error!("Timer active-set lock poisoned; recovering");
-            poisoned.into_inner()
-        })
+        self.shared.active_guard()
     }
 
     /// Starts the background timer task if it has not been started yet and the
     /// scheduler has not been shut down.
     fn ensure_task_running(&self) {
-        if !self.running.load(AtomicOrdering::SeqCst) {
+        if !self.shared.running.load(AtomicOrdering::SeqCst) {
             return;
         }
         if self
@@ -249,17 +291,12 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
                 system: self.system.clone(),
                 path: self.path.clone(),
                 instance: self.instance,
-                running: self.running.clone(),
-                epoch: self.epoch.clone(),
-                heap: self.heap.clone(),
-                cancelled: self.cancelled.clone(),
-                active: self.active.clone(),
-                notify: self.notify.clone(),
-                stopped: self.stopped.clone(),
-                epoch_cancel: self.epoch_cancel.clone(),
-                key_cancels: self.key_cancels.clone(),
+                shared: Arc::clone(&self.shared),
+                heaps: Arc::clone(&self.heaps),
+                notify: Arc::clone(&self.notify),
+                stopped: Arc::clone(&self.stopped),
                 #[cfg(test)]
-                test_delivery_pause: self.test_delivery_pause.clone(),
+                test_delivery_pause: Arc::clone(&self.test_delivery_pause),
             }));
             *self
                 .task
@@ -298,7 +335,7 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
             return Ok(key);
         }
 
-        let mut heap = self.lock_heap();
+        let mut heaps = self.lock_heap();
         let mut active = self.lock_active();
         if active.len() >= self.max_timers {
             return Err(Error::InvalidConfiguration {
@@ -311,22 +348,17 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
         }
 
         let deadline = Instant::now() + delay;
-        let epoch = self.epoch.load(AtomicOrdering::SeqCst);
-        let entry = TimerEntry {
+        let epoch = self.shared.epoch.load(AtomicOrdering::SeqCst);
+        heaps.heap.push(TimerEntry {
             deadline,
             key,
             msg,
             period: None,
             epoch,
-        };
-        self.key_cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, CancellationToken::new());
-        heap.push(entry);
+        });
         active.insert(key);
         drop(active);
-        drop(heap);
+        drop(heaps);
         self.ensure_task_running();
         self.notify.notify_one();
         Ok(key)
@@ -355,7 +387,7 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
             return Ok(key);
         }
 
-        let mut heap = self.lock_heap();
+        let mut heaps = self.lock_heap();
         let mut active = self.lock_active();
         if active.len() >= self.max_timers {
             return Err(Error::InvalidConfiguration {
@@ -368,22 +400,17 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
         }
 
         let deadline = Instant::now() + period;
-        let epoch = self.epoch.load(AtomicOrdering::SeqCst);
-        let entry = TimerEntry {
+        let epoch = self.shared.epoch.load(AtomicOrdering::SeqCst);
+        heaps.heap.push(TimerEntry {
             deadline,
             key,
             msg,
             period: Some(period),
             epoch,
-        };
-        self.key_cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, CancellationToken::new());
-        heap.push(entry);
+        });
         active.insert(key);
         drop(active);
-        drop(heap);
+        drop(heaps);
         self.ensure_task_running();
         self.notify.notify_one();
         Ok(key)
@@ -395,41 +422,38 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
     /// `max_timers` accounting no longer counts it, so churn cannot exhaust
     /// the limit until an old deadline expires.
     pub(crate) fn cancel(&self, key: TimerKey) {
-        // Heap -> cancelled -> active: every site takes them in this order.
-        let mut heap = self.lock_heap();
-        let mut cancelled = self.lock_cancelled();
-        let mut active = self.lock_active();
-        if active.remove(&key) {
-            cancelled.insert(key);
+        if key.instance() != self.instance {
+            return;
         }
-        let token = self
-            .key_cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&key);
-        if let Some(token) = token {
-            token.cancel();
+        let mut heaps = self.lock_heap();
+        let mut active = self.lock_active();
+        let removed = active.remove(&key);
+        if removed {
+            heaps.cancelled.insert(key);
         }
         // Compact lazily once cancelled nodes are a significant part of a
         // large heap. Active entries and the current epoch are preserved;
         // cancelling still releases capacity immediately through `active`.
-        // Clearing `cancelled` is safe because every cancelled heap node was
-        // just removed and delivery also revalidates `active`.
-        if heap.len() >= 1024 && cancelled.len() * 2 >= heap.len() {
-            let epoch = self.epoch.load(AtomicOrdering::SeqCst);
-            heap.retain(|entry| {
+        if heaps.heap.len() >= 1024
+            && heaps.cancelled.len() * 2 >= heaps.heap.len()
+        {
+            let epoch = self.shared.epoch.load(AtomicOrdering::SeqCst);
+            heaps.heap.retain(|entry| {
                 entry.epoch == epoch && active.contains(&entry.key)
             });
-            cancelled.clear();
-        } else if cancelled.len() > 1024 && cancelled.len() > heap.len() * 2 {
-            // Keys for already-fired timers never reach the top again.
+            heaps.cancelled.clear();
+        } else if heaps.cancelled.len() > 1024
+            && heaps.cancelled.len() > heaps.heap.len() * 2
+        {
             let live: HashSet<TimerKey> =
-                heap.iter().map(|entry| entry.key).collect();
-            cancelled.retain(|key| live.contains(key));
+                heaps.heap.iter().map(|entry| entry.key).collect();
+            heaps.cancelled.retain(|key| live.contains(key));
         }
         drop(active);
-        drop(cancelled);
-        drop(heap);
+        drop(heaps);
+        if removed {
+            self.shared.cancel_notify.notify_waiters();
+        }
         self.notify.notify_one();
     }
 
@@ -438,33 +462,23 @@ impl<A: Actor + Handler<A>> TimerScheduler<A> {
     /// be created again after a restart.
     pub(crate) fn cancel_all(&self) {
         self.accepting.store(false, AtomicOrdering::SeqCst);
-        self.epoch.fetch_add(1, AtomicOrdering::SeqCst);
-        {
-            let mut epoch_cancel = self
-                .epoch_cancel
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            epoch_cancel.cancel();
-            *epoch_cancel = CancellationToken::new();
-        }
-        self.key_cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.lock_heap().clear();
-        self.lock_cancelled().clear();
-        self.lock_active().clear();
+        self.shared.epoch.fetch_add(1, AtomicOrdering::SeqCst);
+        let mut heaps = self.lock_heap();
+        let mut active = self.lock_active();
+        heaps.heap.clear();
+        heaps.cancelled.clear();
+        active.clear();
+        drop(active);
+        drop(heaps);
+        self.shared.cancel_notify.notify_waiters();
         self.notify.notify_one();
     }
 
     /// Stops the background task permanently (without waiting).
     pub(crate) fn shutdown(&self) {
-        self.running.store(false, AtomicOrdering::SeqCst);
+        self.shared.running.store(false, AtomicOrdering::SeqCst);
         self.accepting.store(false, AtomicOrdering::SeqCst);
-        self.epoch_cancel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .cancel();
+        self.shared.cancel_notify.notify_waiters();
         self.notify.notify_one();
     }
 
@@ -505,52 +519,24 @@ struct TimerLoopState<A: Actor + Handler<A>> {
     system: SystemRef,
     path: ActorPath,
     instance: ActorInstanceId,
-    running: Arc<AtomicBool>,
-    epoch: Arc<AtomicU64>,
-    heap: Arc<Mutex<BinaryHeap<TimerEntry<A>>>>,
-    cancelled: Arc<Mutex<HashSet<TimerKey>>>,
-    active: Arc<Mutex<HashSet<TimerKey>>>,
+    shared: Arc<TimerShared>,
+    heaps: Arc<Mutex<HeapState<A>>>,
     notify: Arc<Notify>,
     stopped: Arc<Notify>,
-    epoch_cancel: Arc<Mutex<CancellationToken>>,
-    key_cancels: Arc<Mutex<HashMap<TimerKey, CancellationToken>>>,
     #[cfg(test)]
     test_delivery_pause: TestDeliveryPause,
 }
 
-/// Returns cancellation tokens used while a timer waits for capacity.
-fn delivery_tokens<A: Actor + Handler<A>>(
-    state: &TimerLoopState<A>,
-    key: TimerKey,
-) -> (CancellationToken, CancellationToken) {
-    let epoch = state
-        .epoch_cancel
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let key_cancel = state
-        .key_cancels
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key)
-        .cloned()
-        .unwrap_or_else(|| {
-            let token = CancellationToken::new();
-            token.cancel();
-            token
-        });
-    (epoch, key_cancel)
-}
-
 async fn timer_loop<A: Actor + Handler<A>>(state: TimerLoopState<A>) {
-    while state.running.load(AtomicOrdering::SeqCst) {
+    while state.shared.running.load(AtomicOrdering::SeqCst) {
         let next_deadline = state
-            .heap
+            .heaps
             .lock()
             .unwrap_or_else(|poisoned| {
                 error!("Timer heap lock poisoned; recovering state");
                 poisoned.into_inner()
             })
+            .heap
             .peek()
             .map(|entry| entry.deadline);
 
@@ -560,7 +546,7 @@ async fn timer_loop<A: Actor + Handler<A>>(state: TimerLoopState<A>) {
                 tokio::select! {
                     _ = sleep => {
                         let current_epoch =
-                            state.epoch.load(AtomicOrdering::SeqCst);
+                            state.shared.epoch.load(AtomicOrdering::SeqCst);
                         fire_expired_timers(&state, current_epoch).await;
                     }
                     _ = state.notify.notified() => {}
@@ -582,28 +568,19 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
     let mut to_fire = Vec::new();
 
     {
-        let mut heap = state.heap.lock().unwrap_or_else(|poisoned| {
+        let mut heaps = state.heaps.lock().unwrap_or_else(|poisoned| {
             error!("Timer heap lock poisoned; recovering state");
             poisoned.into_inner()
         });
-        let mut cancelled = state.cancelled.lock().unwrap_or_else(|poisoned| {
-            error!("Timer cancelled-set lock poisoned; recovering");
-            poisoned.into_inner()
-        });
-        let mut active = state.active.lock().unwrap_or_else(|poisoned| {
-            error!("Timer active-set lock poisoned; recovering");
-            poisoned.into_inner()
-        });
+        let mut active = state.shared.active_guard();
 
-        while let Some(entry) = heap.pop() {
+        while let Some(entry) = heaps.heap.pop() {
             if entry.deadline > now {
-                // The earliest deadline is in the future, so all remaining
-                // entries are also in the future. Put it back and stop.
-                heap.push(entry);
+                heaps.heap.push(entry);
                 break;
             }
 
-            let was_cancelled = cancelled.remove(&entry.key);
+            let was_cancelled = heaps.cancelled.remove(&entry.key);
             let is_active = !was_cancelled
                 && entry.epoch == current_epoch
                 && active.contains(&entry.key);
@@ -615,9 +592,6 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
                 to_fire.push(entry);
             }
         }
-        drop(active);
-        drop(cancelled);
-        drop(heap);
     }
 
     for entry in to_fire {
@@ -635,15 +609,11 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
 
         // Revalidate immediately before each delivery: `cancel_all`,
         // restart or termination may have happened after the extraction.
-        if !state.running.load(AtomicOrdering::SeqCst)
-            || state.epoch.load(AtomicOrdering::SeqCst) != current_epoch
+        if !state.shared.running.load(AtomicOrdering::SeqCst)
+            || state.shared.epoch.load(AtomicOrdering::SeqCst) != current_epoch
             || entry.epoch != current_epoch
         {
-            state
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&entry.key);
+            state.shared.active_guard().remove(&entry.key);
             debug!(
                 path = %state.path,
                 "Timer epoch changed before delivery; discarding message"
@@ -651,20 +621,17 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
             continue;
         }
         let still_active = {
-            let mut cancelled = state
-                .cancelled
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut active = state
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if cancelled.remove(&entry.key) {
+            let mut heaps = state.heaps.lock().unwrap_or_else(|poisoned| {
+                error!("Timer heap lock poisoned; recovering state");
+                poisoned.into_inner()
+            });
+            let mut active = state.shared.active_guard();
+            let was_cancelled = heaps.cancelled.remove(&entry.key);
+            let still_active = !was_cancelled && active.contains(&entry.key);
+            if !still_active {
                 active.remove(&entry.key);
-                false
-            } else {
-                active.contains(&entry.key)
             }
+            still_active
         };
         if !still_active {
             debug!(
@@ -674,89 +641,96 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
             continue;
         }
 
-        let delivery = crate::handler::TimerDelivery {
-            instance: state.instance,
-            epoch: current_epoch,
-            key: entry.key,
-            active: state.active.clone(),
-            running: state.running.clone(),
-            current_epoch: state.epoch.clone(),
-            key_cancels: state.key_cancels.clone(),
-            one_shot: entry.period.is_none(),
-        };
-        let (epoch_cancel, key_cancel) = delivery_tokens(state, entry.key);
+        let TimerEntry {
+            deadline,
+            key,
+            msg,
+            period,
+            epoch: entry_epoch,
+        } = entry;
+        let delivery = crate::handler::TimerDelivery::new(
+            state.instance,
+            current_epoch,
+            key,
+            period.is_none(),
+            Arc::clone(&state.shared),
+        );
+        let sender = state.path.clone();
         match state
             .system
             .get_actor_checked::<A>(&state.path, state.instance)
             .await
         {
             Ok(actor_ref) => {
-                let sender = state.path.clone();
-                let delivered = crate::actor::with_sender_path(
-                    sender,
-                    actor_ref.tell_timer(
-                        entry.msg.clone(),
-                        delivery.clone(),
-                        epoch_cancel,
-                        key_cancel,
-                    ),
-                )
-                .await
-                .is_ok();
-                if !delivered {
-                    delivery.complete();
-                    debug!(
-                        path = %state.path,
-                        "Timer message could not be delivered; actor stopped"
-                    );
+                if let Some(period) = period {
+                    let delivered = crate::actor::with_sender_path(
+                        sender,
+                        actor_ref.tell_timer(msg.clone(), delivery),
+                    )
+                    .await
+                    .is_ok();
+                    if !delivered {
+                        debug!(
+                            path = %state.path,
+                            "Timer message could not be delivered; actor stopped"
+                        );
+                    }
+                    // Reprogram only after the delivery attempt. Heap and
+                    // active locks are taken in the shared order.
+                    let mut heaps =
+                        state.heaps.lock().unwrap_or_else(|poisoned| {
+                            error!(
+                                "Timer heap lock poisoned; recovering state"
+                            );
+                            poisoned.into_inner()
+                        });
+                    let active = state.shared.active_guard();
+                    let reschedule =
+                        state.shared.running.load(AtomicOrdering::SeqCst)
+                            && state.shared.epoch.load(AtomicOrdering::SeqCst)
+                                == entry_epoch
+                            && !heaps.cancelled.contains(&key)
+                            && active.contains(&key);
+                    if reschedule {
+                        let now = Instant::now();
+                        let next = deadline + period;
+                        let deadline =
+                            if next <= now { now + period } else { next };
+                        heaps.heap.push(TimerEntry {
+                            deadline,
+                            key,
+                            msg,
+                            period: Some(period),
+                            epoch: entry_epoch,
+                        });
+                    }
+                    drop(active);
+                    drop(heaps);
+                    if reschedule {
+                        state.notify.notify_one();
+                    }
+                } else {
+                    let delivered = crate::actor::with_sender_path(
+                        sender,
+                        actor_ref.tell_timer(msg, delivery),
+                    )
+                    .await
+                    .is_ok();
+                    if !delivered {
+                        state.shared.finish(&key);
+                        debug!(
+                            path = %state.path,
+                            "Timer message could not be delivered; actor stopped"
+                        );
+                    }
                 }
             }
             Err(_) => {
-                delivery.finish();
+                state.shared.finish(&key);
                 debug!(
                     path = %state.path,
                     "Timer target actor incarnation is gone; discarding timer message"
                 );
-            }
-        }
-
-        if let Some(period) = entry.period {
-            // Reprogram only after the delivery attempt. Taking heap,
-            // cancelled and active in the shared order makes the check+insert
-            // atomic with individual cancellation and cancel_all.
-            let mut heap = state.heap.lock().unwrap_or_else(|poisoned| {
-                error!("Timer heap lock poisoned; recovering state");
-                poisoned.into_inner()
-            });
-            let cancelled = state.cancelled.lock().unwrap_or_else(|poisoned| {
-                error!("Timer cancelled-set lock poisoned; recovering");
-                poisoned.into_inner()
-            });
-            let active = state.active.lock().unwrap_or_else(|poisoned| {
-                error!("Timer active-set lock poisoned; recovering");
-                poisoned.into_inner()
-            });
-            let reschedule = state.running.load(AtomicOrdering::SeqCst)
-                && state.epoch.load(AtomicOrdering::SeqCst) == entry.epoch
-                && !cancelled.contains(&entry.key)
-                && active.contains(&entry.key);
-            if reschedule {
-                let now = Instant::now();
-                let next = entry.deadline + period;
-                let deadline = if next <= now { now + period } else { next };
-                heap.push(TimerEntry {
-                    deadline,
-                    key: entry.key,
-                    msg: entry.msg,
-                    period: Some(period),
-                    epoch: entry.epoch,
-                });
-            }
-            drop(active);
-            drop(cancelled);
-            drop(heap);
-            if reschedule {
-                state.notify.notify_one();
             }
         }
     }
@@ -819,11 +793,11 @@ mod tests {
         // Cancel keys that were never scheduled: without sweeping, all
         // 5000 would accumulate forever; the sweep bounds the set.
         for id in 0..5000u64 {
-            scheduler.cancel(TimerKey::new(id));
+            scheduler.cancel(TimerKey::new(scheduler.instance, id));
         }
 
         assert!(
-            scheduler.lock_cancelled().len() <= 1024,
+            scheduler.lock_heap().cancelled.len() <= 1024,
             "stale cancelled keys must be swept"
         );
     }
@@ -849,19 +823,21 @@ mod tests {
             scheduler.cancel(key);
         }
 
-        let heap = scheduler.lock_heap();
-        let cancelled = scheduler.lock_cancelled();
+        let heaps = scheduler.lock_heap();
         let active = scheduler.lock_active();
-        assert!(heap.len() <= 1024, "heap grew to {}", heap.len());
         assert!(
-            cancelled.len() <= 1024,
+            heaps.heap.len() <= 1024,
+            "heap grew to {}",
+            heaps.heap.len()
+        );
+        assert!(
+            heaps.cancelled.len() <= 1024,
             "cancelled set grew to {}",
-            cancelled.len()
+            heaps.cancelled.len()
         );
         assert!(active.is_empty(), "cancelled timers still own slots");
         drop(active);
-        drop(cancelled);
-        drop(heap);
+        drop(heaps);
 
         scheduler
             .schedule_once(Duration::from_secs(3600), ())
@@ -1077,7 +1053,6 @@ mod tests {
     async fn test_timer_reserve_is_cancelled_for_key_epoch_and_shutdown() {
         use crate::handler::{Envelope, HandleHelper, mailbox};
         use crate::middleware::MessageMetadata;
-        use std::sync::atomic::{AtomicBool, AtomicU64};
 
         enum Cancellation {
             Key,
@@ -1111,43 +1086,24 @@ mod tests {
                 None,
             );
 
-            let key = TimerKey::new(1);
-            let active = Arc::new(Mutex::new(HashSet::from([key])));
-            let running = Arc::new(AtomicBool::new(true));
-            let current_epoch = Arc::new(AtomicU64::new(0));
-            let key_cancel = CancellationToken::new();
-            let key_cancels = Arc::new(Mutex::new(HashMap::from([(
+            let delivery_instance = ActorInstanceId::next();
+            let key = TimerKey::new(delivery_instance, 1);
+            let shared = TimerShared::new();
+            shared.active_guard().insert(key);
+            let delivery = crate::handler::TimerDelivery::new(
+                delivery_instance,
+                0,
                 key,
-                key_cancel.clone(),
-            )])));
-            let epoch_cancel = CancellationToken::new();
-            let delivery = crate::handler::TimerDelivery {
-                instance: ActorInstanceId::next(),
-                epoch: 0,
-                key,
-                active: Arc::clone(&active),
-                running: Arc::clone(&running),
-                current_epoch: Arc::clone(&current_epoch),
-                key_cancels,
-                one_shot: true,
-            };
+                true,
+                Arc::clone(&shared),
+            );
             let started = Arc::new(Notify::new());
             let sending = tokio::spawn({
                 let delivery = delivery.clone();
                 let started = Arc::clone(&started);
-                let epoch_cancel = epoch_cancel.clone();
-                let key_cancel = key_cancel.clone();
                 async move {
                     started.notify_one();
-                    helper
-                        .tell_timer(
-                            path,
-                            (),
-                            delivery,
-                            epoch_cancel,
-                            key_cancel,
-                        )
-                        .await
+                    helper.tell_timer(path, (), delivery).await
                 }
             });
             started.notified().await;
@@ -1156,27 +1112,18 @@ mod tests {
 
             match cancellation {
                 Cancellation::Key => {
-                    active
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&key);
-                    key_cancel.cancel();
+                    shared.active_guard().remove(&key);
+                    shared.cancel_notify.notify_waiters();
                 }
                 Cancellation::Epoch => {
-                    current_epoch.fetch_add(1, AtomicOrdering::SeqCst);
-                    active
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clear();
-                    epoch_cancel.cancel();
+                    shared.epoch.fetch_add(1, AtomicOrdering::SeqCst);
+                    shared.active_guard().clear();
+                    shared.cancel_notify.notify_waiters();
                 }
                 Cancellation::Shutdown => {
-                    running.store(false, AtomicOrdering::SeqCst);
-                    active
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clear();
-                    epoch_cancel.cancel();
+                    shared.running.store(false, AtomicOrdering::SeqCst);
+                    shared.active_guard().clear();
+                    shared.cancel_notify.notify_waiters();
                 }
             }
             receiver.try_recv().expect("free the mailbox");
@@ -1187,5 +1134,50 @@ mod tests {
             assert!(receiver.try_recv().is_err());
             delivery.complete();
         }
+    }
+
+    #[tokio::test]
+    async fn test_foreign_timer_key_cannot_cancel_or_free_local_slot() {
+        let (system, _) = ActorSystem::create(
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        let first = TimerScheduler::<TimerTestActor>::new(
+            system.clone(),
+            crate::ActorPath::from("/user/timer_a"),
+            ActorInstanceId::next(),
+            1,
+        );
+        let second = TimerScheduler::<TimerTestActor>::new(
+            system,
+            crate::ActorPath::from("/user/timer_b"),
+            ActorInstanceId::next(),
+            1,
+        );
+        first.set_accepting(true);
+        second.set_accepting(true);
+
+        let key_a = first
+            .schedule_once(Duration::from_secs(3600), ())
+            .expect("timer a");
+        let key_b = second
+            .schedule_once(Duration::from_secs(3600), ())
+            .expect("timer b");
+        assert_eq!(key_a.id, key_b.id);
+        assert_ne!(key_a, key_b);
+
+        second.cancel(key_a);
+        assert!(second.lock_active().contains(&key_b));
+        assert!(
+            second.schedule_once(Duration::from_secs(3600), ()).is_err(),
+            "foreign cancel must not release the local timer slot"
+        );
+        assert!(first.lock_active().contains(&key_a));
+
+        second.cancel(key_b);
+        assert!(second.schedule_once(Duration::from_secs(3600), ()).is_ok());
+        assert!(first.lock_active().contains(&key_a));
+        assert!(first.shutdown_and_wait().await);
+        assert!(second.shutdown_and_wait().await);
     }
 }

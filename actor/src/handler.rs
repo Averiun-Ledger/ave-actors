@@ -2,46 +2,58 @@ use crate::{
     ActorInstanceId, ActorPath, Error, OverflowStrategy, TimerKey,
     actor::{Actor, ActorContext, Handler, Message},
     middleware::MessageMetadata,
+    timer::TimerShared,
 };
 
-#[cfg(feature = "prometheus")]
+use std::fmt;
 use std::sync::Arc;
 #[cfg(feature = "prometheus")]
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
 
 use tracing::error;
 
 /// Identity of one timer delivery, checked again by the receiving runner.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TimerDelivery {
-    pub instance: ActorInstanceId,
-    pub epoch: u64,
-    pub key: TimerKey,
-    pub active:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<TimerKey>>>,
-    pub running: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub current_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    pub key_cancels: std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<TimerKey, CancellationToken>,
-        >,
-    >,
-    pub one_shot: bool,
+    instance: ActorInstanceId,
+    epoch: u64,
+    key: TimerKey,
+    one_shot: bool,
+    shared: Arc<TimerShared>,
+}
+
+impl fmt::Debug for TimerDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TimerDelivery")
+            .field("instance", &self.instance)
+            .field("epoch", &self.epoch)
+            .field("key", &self.key)
+            .field("one_shot", &self.one_shot)
+            .finish()
+    }
 }
 
 impl TimerDelivery {
+    pub(crate) fn new(
+        instance: ActorInstanceId,
+        epoch: u64,
+        key: TimerKey,
+        one_shot: bool,
+        shared: Arc<TimerShared>,
+    ) -> Self {
+        Self {
+            instance,
+            epoch,
+            key,
+            one_shot,
+            shared,
+        }
+    }
+
     pub(crate) fn finish(&self) {
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.key);
-        self.key_cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.key);
+        self.shared.finish(&self.key);
     }
 
     /// Releases capacity after a one-shot delivery. Periodic timers retain
@@ -52,16 +64,16 @@ impl TimerDelivery {
         }
     }
 
+    fn is_pending(&self) -> bool {
+        self.shared.is_pending(&self.key, self.epoch)
+    }
+
     fn is_active(&self, actor_instance: ActorInstanceId) -> bool {
-        self.instance == actor_instance
-            && self.running.load(std::sync::atomic::Ordering::SeqCst)
-            && self.current_epoch.load(std::sync::atomic::Ordering::SeqCst)
-                == self.epoch
-            && self
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(&self.key)
+        self.instance == actor_instance && self.is_pending()
+    }
+
+    async fn cancelled(&self) {
+        self.shared.wait_cancelled(self.key, self.epoch).await;
     }
 }
 
@@ -84,9 +96,9 @@ pub enum Envelope<A: Actor + Handler<A>> {
     /// Fire-and-forget message.
     Tell {
         /// The actual message to be processed by the actor.
-        message: A::Message,
+        message: Option<A::Message>,
         /// The path of the actor that sent this message.
-        sender: ActorPath,
+        sender: Option<ActorPath>,
         /// Time when the envelope was placed in the mailbox.
         #[cfg(feature = "prometheus")]
         queued_at: Instant,
@@ -96,23 +108,23 @@ pub enum Envelope<A: Actor + Handler<A>> {
     /// Message emitted by an actor's timer scheduler.
     Timer {
         /// The actual message to be processed by the actor.
-        message: A::Message,
+        message: Option<A::Message>,
         /// The path of the actor that sent this message.
-        sender: ActorPath,
+        sender: Option<ActorPath>,
         /// Time when the envelope was placed in the mailbox.
         #[cfg(feature = "prometheus")]
         queued_at: Instant,
         /// Envelope metadata: unique id, correlation chain, send time.
         metadata: MessageMetadata,
         /// Incarnation, scheduler epoch and timer key to revalidate.
-        delivery: TimerDelivery,
+        delivery: Option<TimerDelivery>,
     },
     /// Request-response message.
     Ask {
         /// The actual message to be processed by the actor.
-        message: A::Message,
+        message: Option<A::Message>,
         /// The path of the actor that sent this message.
-        sender: ActorPath,
+        sender: Option<ActorPath>,
         /// Response channel for the ask pattern.
         rsvp: Option<oneshot::Sender<Result<A::Response, Error>>>,
         /// Time when the envelope was placed in the mailbox.
@@ -130,8 +142,8 @@ impl<A: Actor + Handler<A>> Envelope<A> {
         metadata: MessageMetadata,
     ) -> Self {
         Self::Tell {
-            message,
-            sender,
+            message: Some(message),
+            sender: Some(sender),
             #[cfg(feature = "prometheus")]
             queued_at: metadata.sent_at,
             metadata,
@@ -145,12 +157,12 @@ impl<A: Actor + Handler<A>> Envelope<A> {
         delivery: TimerDelivery,
     ) -> Self {
         Self::Timer {
-            message,
-            sender,
+            message: Some(message),
+            sender: Some(sender),
             #[cfg(feature = "prometheus")]
             queued_at: metadata.sent_at,
             metadata,
-            delivery,
+            delivery: Some(delivery),
         }
     }
 
@@ -161,8 +173,8 @@ impl<A: Actor + Handler<A>> Envelope<A> {
         metadata: MessageMetadata,
     ) -> Self {
         Self::Ask {
-            message,
-            sender,
+            message: Some(message),
+            sender: Some(sender),
             rsvp: Some(rsvp),
             #[cfg(feature = "prometheus")]
             queued_at: metadata.sent_at,
@@ -192,12 +204,18 @@ impl<A: Actor + Handler<A>> Envelope<A> {
         match self {
             Self::Tell { message, .. }
             | Self::Timer { message, .. }
-            | Self::Ask { message, .. } => message.is_critical(),
+            | Self::Ask { message, .. } => {
+                message.as_ref().is_some_and(Message::is_critical)
+            }
         }
     }
 
     fn complete_dropped_timer(&self) {
-        if let Self::Timer { delivery, .. } = self {
+        if let Self::Timer {
+            delivery: Some(delivery),
+            ..
+        } = self
+        {
             delivery.complete();
         }
     }
@@ -231,42 +249,55 @@ impl<A: Actor + Handler<A>> Envelope<A> {
         actor: &mut A,
         ctx: &mut ActorContext<A>,
     ) -> Result<(), Error> {
-        match self {
+        enum DeliveryKind {
+            Tell,
+            Ask,
+            Timer,
+        }
+
+        let (kind, message, sender, delivery) = match self {
             Self::Timer {
                 message,
                 sender,
                 delivery,
                 ..
-            } => {
+            } => (
+                DeliveryKind::Timer,
+                message.take(),
+                sender.take(),
+                delivery.take(),
+            ),
+            Self::Tell {
+                message, sender, ..
+            } => (DeliveryKind::Tell, message.take(), sender.take(), None),
+            Self::Ask {
+                message, sender, ..
+            } => (DeliveryKind::Ask, message.take(), sender.take(), None),
+        };
+        let (Some(message), Some(sender)) = (message, sender) else {
+            return Ok(());
+        };
+
+        match kind {
+            DeliveryKind::Timer => {
+                let Some(delivery) = delivery else {
+                    return Ok(());
+                };
                 if !delivery.is_active(ctx.instance_id()) {
                     return Ok(());
                 }
-                let _completion = TimerDeliveryCompletion {
-                    delivery: delivery.clone(),
-                };
-                let message = message.clone();
-                let sender = sender.clone();
+                let _completion = TimerDeliveryCompletion { delivery };
                 actor.handle_message(sender, message, ctx).await.map(|_| ())
             }
-            Self::Tell {
-                message, sender, ..
-            } => {
-                let message = message.clone();
-                let sender = sender.clone();
+            DeliveryKind::Tell => {
                 actor.handle_message(sender, message, ctx).await.map(|_| ())
             }
-            Self::Ask {
-                message,
-                sender,
-                rsvp,
-                ..
-            } => {
-                let message = message.clone();
-                let sender = sender.clone();
+            DeliveryKind::Ask => {
                 let result = actor.handle_message(sender, message, ctx).await;
                 let outcome =
                     result.as_ref().map(|_| ()).map_err(|err| err.clone());
-                if let Some(r) = rsvp.take()
+                if let Self::Ask { rsvp, .. } = self
+                    && let Some(r) = rsvp.take()
                     && r.send(result).is_err()
                 {
                     error!("Failed to send response back to caller");
@@ -292,7 +323,7 @@ where
 {
     use std::future::poll_fn;
     use std::task::Poll;
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     poll_fn(|cx| {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             future.as_mut().poll(cx)
@@ -395,22 +426,66 @@ where
             .await
     }
 
-    /// Sends a timer with cancellation tied to its epoch and key.
+    /// Sends a timer with cancellation tied to its delivery state.
     pub(crate) async fn tell_timer(
         &self,
         sender: ActorPath,
         message: A::Message,
         delivery: TimerDelivery,
-        epoch_cancel: CancellationToken,
-        key_cancel: CancellationToken,
     ) -> Result<(), Error> {
-        self.tell_inner(
-            sender,
+        self.tell_inner(sender, message, None, Some(delivery)).await
+    }
+
+    /// Attempts a non-blocking enqueue for a watch notification.
+    ///
+    /// Watch notifications are best-effort and never block cleanup on a full
+    /// or closed watcher mailbox. The overflow is reported through the
+    /// mailbox-drop metrics and returned to the caller for diagnostics.
+    pub(crate) fn try_tell(
+        &self,
+        sender: ActorPath,
+        message: A::Message,
+    ) -> Result<(), Error> {
+        match self.sender.try_send(Envelope::tell(
             message,
-            None,
-            Some((delivery, epoch_cancel, key_cancel)),
-        )
-        .await
+            sender,
+            MessageMetadata::root(),
+        )) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(envelope)) => {
+                envelope.complete_dropped_timer();
+                #[cfg(feature = "prometheus")]
+                if let Some(m) = &self.metrics {
+                    m.inc_mailbox_dropped(
+                        Arc::clone(&self.scope),
+                        Arc::clone(&self.actor_type),
+                        "overflow_drop",
+                    );
+                    if A::detailed_metrics() {
+                        m.inc_mailbox_dropped_detailed(
+                            &self.path,
+                            "overflow_drop",
+                        );
+                    }
+                }
+                Err(Error::MailboxFull)
+            }
+            Err(mpsc::error::TrySendError::Closed(envelope)) => {
+                envelope.complete_dropped_timer();
+                #[cfg(feature = "prometheus")]
+                if let Some(m) = &self.metrics {
+                    m.inc_mailbox_dropped(
+                        Arc::clone(&self.scope),
+                        Arc::clone(&self.actor_type),
+                        "closed",
+                    );
+                    if A::detailed_metrics() {
+                        m.inc_mailbox_dropped_detailed(&self.path, "closed");
+                    }
+                }
+                Err(Error::ActorStopped)
+            }
+        }
     }
 
     /// Enqueues an internal message using backpressure regardless of the
@@ -447,16 +522,16 @@ where
         sender: ActorPath,
         message: A::Message,
         correlation_id: Option<u64>,
-        timer: Option<(TimerDelivery, CancellationToken, CancellationToken)>,
+        timer: Option<TimerDelivery>,
     ) -> Result<(), Error> {
         let metadata = || {
             correlation_id
                 .map_or_else(MessageMetadata::root, MessageMetadata::correlated)
         };
         let cancelled = || {
-            timer.as_ref().is_some_and(|(_, epoch, key)| {
-                epoch.is_cancelled() || key.is_cancelled()
-            })
+            timer
+                .as_ref()
+                .is_some_and(|delivery| !delivery.is_pending())
         };
         if cancelled() {
             return Err(Error::ActorStopped);
@@ -465,14 +540,10 @@ where
             OverflowStrategy::Backpressure => {
                 // Reserve capacity first: the timestamp must mark the real
                 // enqueue, not the time spent waiting behind backpressure.
-                let permit = if let Some((_, epoch_cancel, key_cancel)) = &timer
-                {
+                let permit = if let Some(delivery) = &timer {
                     tokio::select! {
                         result = self.sender.reserve() => result,
-                        _ = epoch_cancel.cancelled() => {
-                            return Err(Error::ActorStopped);
-                        }
-                        _ = key_cancel.cancelled() => {
+                        _ = delivery.cancelled() => {
                             return Err(Error::ActorStopped);
                         }
                     }
@@ -502,7 +573,7 @@ where
                     return Err(Error::ActorStopped);
                 }
                 match timer {
-                    Some((delivery, ..)) => {
+                    Some(delivery) => {
                         permit.send(Envelope::timer(
                             message,
                             sender,
@@ -522,7 +593,7 @@ where
             }
             OverflowStrategy::DropNewest => {
                 match self.sender.try_send(match timer {
-                    Some((delivery, ..)) => {
+                    Some(delivery) => {
                         Envelope::timer(message, sender, metadata(), delivery)
                     }
                     None => Envelope::tell(message, sender, metadata()),
@@ -570,7 +641,7 @@ where
             }
             OverflowStrategy::Fail => {
                 match self.sender.try_send(match timer {
-                    Some((delivery, ..)) => {
+                    Some(delivery) => {
                         Envelope::timer(message, sender, metadata(), delivery)
                     }
                     None => Envelope::tell(message, sender, metadata()),
@@ -1039,5 +1110,45 @@ mod internal_delivery_tests {
             .expect("internal sender must finish")
             .expect("internal sender task must not panic")
             .expect("internal delivery must succeed");
+    }
+
+    #[test(tokio::test)]
+    async fn catch_panic_handles_non_unpin_future_and_panics() {
+        use std::cell::Cell;
+        use std::future::Future;
+        use std::marker::PhantomPinned;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct NonUnpinFuture {
+            polled: Cell<usize>,
+            _pin: PhantomPinned,
+        }
+
+        impl Future for NonUnpinFuture {
+            type Output = usize;
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<usize> {
+                let polled = self.polled.get() + 1;
+                self.polled.set(polled);
+                if polled == 1 {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(polled)
+                }
+            }
+        }
+
+        let ok = catch_panic(NonUnpinFuture {
+            polled: Cell::new(0),
+            _pin: PhantomPinned,
+        })
+        .await;
+        assert_eq!(ok.expect("non-Unpin future completes"), 2);
+
+        let panicked =
+            catch_panic(async { panic!("catch_panic boundary") }).await;
+        assert!(panicked.is_err());
     }
 }

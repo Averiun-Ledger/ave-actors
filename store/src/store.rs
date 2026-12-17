@@ -25,13 +25,15 @@ use borsh::{BorshDeserialize, BorshSerialize};
 
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit, Payload},
+    aead::{AeadInOut, KeyInit, Tag, inout::InOutBuf},
 };
 use getrandom::fill as fill_random;
 
 use tracing::{debug, error, info_span, warn};
 
+use std::borrow::Cow;
 use std::fmt::Debug;
+use std::io::{self, Write};
 use std::sync::Arc;
 #[cfg(feature = "prometheus")]
 use std::time::Instant;
@@ -87,6 +89,7 @@ struct DecodedRecord<'a> {
 /// The header stays outside encryption on purpose: the store can route
 /// decoding without the data key. It is also part of the AAD, so modifying
 /// it invalidates the authentication tag.
+#[cfg(test)]
 fn encode_versioned(version: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(&RECORD_MAGIC);
@@ -111,20 +114,191 @@ fn decode_versioned(data: &[u8]) -> Result<DecodedRecord<'_>, &'static str> {
     })
 }
 
+struct LimitedVecWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl Write for LimitedVecWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next = self.buf.len().checked_add(data.len());
+        if next.is_none_or(|len| len > self.limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "record payload exceeds maximum size ({} bytes)",
+                    MAX_RECORD_BYTES
+                ),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Canonical 20-digit event key, formatted without heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EventKey([u8; 20]);
+
+impl EventKey {
+    fn new(mut sequence: u64) -> Self {
+        let mut buf = [b'0'; 20];
+        let mut index = 20;
+        while sequence > 0 {
+            index -= 1;
+            buf[index] = b'0' + (sequence % 10) as u8;
+            sequence /= 10;
+        }
+        Self(buf)
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0)
+            .expect("event key is always 20 ASCII digits")
+    }
+
+    fn matches(&self, key: &str) -> bool {
+        key.as_bytes() == self.0
+    }
+}
+
+/// AAD fields identifying one stored record.
+#[derive(Clone, Copy)]
+struct RecordAad<'a> {
+    store: &'a str,
+    prefix: &'a str,
+    kind: RecordKind,
+    version: u32,
+    sequence: u64,
+}
+
+/// Header fields describing one encoded record.
+struct RecordDescriptor<'a> {
+    kind: RecordKind,
+    version: u32,
+    sequence: u64,
+    prefix: &'a [u8],
+    operation: StoreOperation,
+}
+
+/// Per-operation encryption context: one decrypted key/cipher setup and a
+/// reusable AAD buffer shared by every record encoded/decoded in the operation.
+struct RecordCrypto {
+    cipher: XChaCha20Poly1305,
+    aad: Vec<u8>,
+}
+
+impl RecordCrypto {
+    fn new(cipher: XChaCha20Poly1305, aad_capacity: usize) -> Self {
+        Self {
+            cipher,
+            aad: Vec::with_capacity(aad_capacity),
+        }
+    }
+
+    fn fill_aad(&mut self, header: RecordAad<'_>) {
+        record_aad_into(
+            &mut self.aad,
+            header.store,
+            header.prefix,
+            header.kind,
+            header.version,
+            header.sequence,
+        );
+    }
+
+    fn encrypt(
+        &mut self,
+        header: RecordAad<'_>,
+        nonce: &XNonce,
+        data: &mut [u8],
+    ) -> Result<Tag<XChaCha20Poly1305>, Error> {
+        self.fill_aad(header);
+        self.cipher
+            .encrypt_inout_detached(nonce, &self.aad, InOutBuf::from(data))
+            .map_err(|e| {
+                error!(error = %e, "Encryption failed");
+                store_error(StoreOperation::EncryptData, e)
+            })
+    }
+
+    fn decrypt(
+        &mut self,
+        header: RecordAad<'_>,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        if ciphertext.len() < NONCE_SIZE + 16 {
+            warn!(
+                expected_min = NONCE_SIZE + 16,
+                got = ciphertext.len(),
+                "Invalid ciphertext length, possible corruption"
+            );
+            return Err(Error::Store {
+                operation: StoreOperation::ValidateCiphertext,
+                reason: format!(
+                    "Invalid ciphertext length: expected at least {} \
+                     bytes, got {}",
+                    NONCE_SIZE + 16,
+                    ciphertext.len()
+                ),
+                source: None,
+                code: None,
+            });
+        }
+        let nonce = XNonce::try_from(&ciphertext[..NONCE_SIZE])
+            .map_err(|e| store_error(StoreOperation::DecryptData, e))?;
+        let ciphertext_data = &ciphertext[NONCE_SIZE..];
+        let tag_start = ciphertext_data.len() - 16;
+        let tag =
+            Tag::<XChaCha20Poly1305>::try_from(&ciphertext_data[tag_start..])
+                .map_err(|_| {
+                store_error(
+                    StoreOperation::DecryptData,
+                    "invalid authentication tag",
+                )
+            })?;
+        self.fill_aad(header);
+        let mut plaintext = ciphertext_data[..tag_start].to_vec();
+        self.cipher
+            .decrypt_inout_detached(
+                &nonce,
+                &self.aad,
+                InOutBuf::from(plaintext.as_mut_slice()),
+                &tag,
+            )
+            .map_err(|e| {
+                warn!(
+                    error = %e,
+                    aad = true,
+                    "Decryption failed, possible tampering or corruption"
+                );
+                store_error(
+                    StoreOperation::DecryptData,
+                    format!("Decryption failed (possible tampering): {}", e),
+                )
+            })?;
+        Ok(plaintext)
+    }
+}
+
 /// Canonical, unambiguous AAD for one record.
 ///
 /// Length-prefixing every variable field prevents concatenation ambiguity
 /// (`"ab"+"c"` vs `"a"+"bc"`). The envelope version and record kind separate
 /// domains, and the sequence binds an event to its exact log position.
-fn record_aad(
+fn record_aad_into(
+    out: &mut Vec<u8>,
     store: &str,
     prefix: &str,
     kind: RecordKind,
     version: u32,
     sequence: u64,
-) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(AAD_DOMAIN.len() + store.len() + prefix.len() + 32);
+) {
+    out.clear();
     out.extend_from_slice(AAD_DOMAIN);
     out.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
     out.push(kind.code());
@@ -134,7 +308,6 @@ fn record_aad(
     out.extend_from_slice(prefix.as_bytes());
     out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&sequence.to_le_bytes());
-    out
 }
 
 fn store_error(operation: StoreOperation, reason: impl ToString) -> Error {
@@ -420,10 +593,9 @@ where
         event: Self::Event,
         ctx: &mut ActorContext<Self>,
     ) -> Result<(), ActorError> {
-        let store = ctx.get_child::<Store<Self>>("store").await?;
-
         let new_state = Self::apply(self.state(), &event)?;
 
+        let store = ctx.cached_child::<Store<Self>>("store").await?;
         let response = store
             .ask(StoreCommand::Persist {
                 event: Arc::new(event),
@@ -432,7 +604,6 @@ where
             })
             .await
             .map_err(|e| actor_store_error(StoreOperation::Persist, e))?;
-        drop(store);
 
         match response {
             StoreResponse::Persisted => {
@@ -467,12 +638,29 @@ where
         state: Arc<Self::State>,
         ctx: &mut ActorContext<Self>,
     ) -> Result<(), ActorError> {
-        let store = ctx.get_child::<Store<Self>>("store").await?;
+        let store = ctx.cached_child::<Store<Self>>("store").await?;
         store
             .ask(StoreCommand::Snapshot(state))
             .await
             .map_err(|e| actor_store_error(StoreOperation::Snapshot, e))?;
-        drop(store);
+        Ok(())
+    }
+
+    /// Snapshots pending events from the actor's live state before shutdown.
+    ///
+    /// Call from [`Actor::pre_stop`] so
+    /// stopping a persistent actor does not re-read and replay its pending
+    /// event log just to build the final snapshot. If it is not called, the
+    /// store falls back to replaying the log during its own `pre_stop`.
+    async fn snapshot_on_stop(
+        &self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), ActorError> {
+        let store = ctx.cached_child::<Store<Self>>("store").await?;
+        store
+            .ask(StoreCommand::SnapshotIfNeeded(self.state()))
+            .await
+            .map_err(|e| actor_store_error(StoreOperation::Snapshot, e))?;
         Ok(())
     }
 
@@ -607,6 +795,8 @@ where
     poisoned: Option<String>,
     /// Fencing generation owned by this store instance (see [`Store::new`]).
     fence_id: u64,
+    /// Borsh encoding of [`Self::fence_id`], reused by every batch check.
+    fence_bytes: [u8; 8],
     /// Backend state holding the fencing generation (`{name}_fence`).
     fence: Box<dyn State>,
     /// Atomic multi-write handle when the backend supports it. `Some`
@@ -635,11 +825,27 @@ where
     /// Pre-created per-operation metric handles (hot path without lookups).
     #[cfg(feature = "prometheus")]
     metrics_cache: Option<crate::metrics::StoreMetricsCache>,
+    /// Backend manager cleanup hook invoked once when the engine is released.
+    on_stop: Option<Box<dyn FnOnce() -> Result<(), Error> + Send>>,
+    /// Snapshot decoded during startup, consumed by the first Recover.
+    cached_snapshot: Option<StateSnapshot<A::State>>,
+    /// Whether the persisted metadata marks the prefix as purged and ready
+    /// for baseline rebinding on the next empty reopen.
+    metadata_purged: bool,
 }
 
 /// Metadata persisted alongside snapshots to resume event replay correctly.
 #[derive(Debug, Clone, BorshSerialize, BorshDeserialize)]
 struct StoreMetadata {
+    next_event_index: u64,
+    state_counter: u64,
+    purged: bool,
+}
+
+/// Previous metadata layout without the purge marker, kept readable for logs
+/// written before that marker existed.
+#[derive(Debug, Clone, BorshSerialize, BorshDeserialize)]
+struct StoreMetadataV1 {
     next_event_index: u64,
     state_counter: u64,
 }
@@ -760,16 +966,22 @@ const MAX_DERIVED_PREFIX_LEN: usize = 200;
 
 /// Encodes one path segment injectively for the v2 prefix format.
 ///
-/// `_` is escaped as `_u`, so an encoded segment can never contain the `__`
-/// separator. All other characters allowed in a path segment (`-` and ASCII
-/// alphanumerics) pass through unchanged.
+/// Allowed ASCII characters (`-` and alphanumerics) pass through unchanged,
+/// `_` is escaped as `_u`, and every other UTF-8 byte is escaped as `_xHH`.
+/// The output is always accepted by [`validate_store_prefix`], even for paths
+/// constructed with [`ActorPath::from`] without validation.
 fn encode_prefix_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(segment.len());
-    for ch in segment.chars() {
-        if ch == '_' {
+    for byte in segment.bytes() {
+        if byte == b'_' {
             out.push_str("_u");
+        } else if byte.is_ascii_alphanumeric() || byte == b'-' {
+            out.push(byte as char);
         } else {
-            out.push(ch);
+            out.push_str("_x");
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     out
@@ -802,7 +1014,10 @@ pub fn default_store_prefix(path: &ActorPath) -> String {
         .join("__");
     if encoded.len() > MAX_DERIVED_PREFIX_LEN {
         let hash = fnv1a128_hex(encoded.as_bytes());
-        let keep = MAX_DERIVED_PREFIX_LEN.saturating_sub(33);
+        let mut keep = MAX_DERIVED_PREFIX_LEN.saturating_sub(33);
+        while !encoded.is_char_boundary(keep) {
+            keep = keep.saturating_sub(1);
+        }
         let mut prefix = encoded;
         prefix.truncate(keep);
         prefix.push('_');
@@ -825,6 +1040,13 @@ fn fnv1a128_hex(data: &[u8]) -> String {
         second = second.wrapping_mul(PRIME);
     }
     format!("{first:016x}{second:016x}")
+}
+
+/// Construction-time baseline/fencing/cache behavior for a store engine.
+struct StoreInitOptions {
+    write_baseline: bool,
+    require_atomic: bool,
+    cache_snapshot: bool,
 }
 
 /// Initial state and recovery inputs shared by store constructors.
@@ -853,7 +1075,7 @@ where
     pub fn new<C, S>(
         name: &str,
         prefix: &str,
-        manager: impl DbManager<C, S>,
+        manager: impl DbManager<C, S> + 'static,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
         #[cfg(feature = "prometheus")] metrics: StoreMetricsConfig,
@@ -871,8 +1093,11 @@ where
                 initial_state,
                 recovery_baseline: None,
             },
-            true,
-            false,
+            StoreInitOptions {
+                write_baseline: true,
+                require_atomic: false,
+                cache_snapshot: true,
+            },
             #[cfg(feature = "prometheus")]
             metrics,
         )
@@ -890,7 +1115,7 @@ where
     pub fn new_with_baseline<C, S>(
         name: &str,
         prefix: &str,
-        manager: impl DbManager<C, S>,
+        manager: impl DbManager<C, S> + 'static,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
         recovery_baseline: Option<Arc<A::State>>,
@@ -909,8 +1134,11 @@ where
                 initial_state,
                 recovery_baseline,
             },
-            true,
-            true,
+            StoreInitOptions {
+                write_baseline: true,
+                require_atomic: true,
+                cache_snapshot: true,
+            },
             #[cfg(feature = "prometheus")]
             metrics,
         )
@@ -919,16 +1147,20 @@ where
     fn new_inner<C, S>(
         name: &str,
         prefix: &str,
-        manager: impl DbManager<C, S>,
+        manager: impl DbManager<C, S> + 'static,
         seed: StoreSeed<A>,
-        write_baseline: bool,
-        require_atomic: bool,
+        options: StoreInitOptions,
         #[cfg(feature = "prometheus")] metrics: StoreMetricsConfig,
     ) -> Result<Self, Error>
     where
         C: Collection + 'static,
         S: State + 'static,
     {
+        let StoreInitOptions {
+            write_baseline,
+            require_atomic,
+            cache_snapshot,
+        } = options;
         let StoreSeed {
             key_box,
             initial_state,
@@ -960,6 +1192,8 @@ where
         let states = manager.create_state(&batch_states, prefix)?;
         let metadata = manager.create_state(&batch_metadata, prefix)?;
         let fence = manager.create_state(&fence_name, prefix)?;
+        let on_stop: Box<dyn FnOnce() -> Result<(), Error> + Send> =
+            Box::new(move || manager.stop_if_last());
 
         // Fencing: this instance owns the prefix from now on. Any older
         // live Store on the same handles fails its next fenced write
@@ -982,6 +1216,7 @@ where
             recovery_baseline,
             poisoned: None,
             fence_id,
+            fence_bytes: fence_id.to_le_bytes(),
             fence: Box::new(fence),
             batch,
             store_name: name.to_owned(),
@@ -996,6 +1231,9 @@ where
             metrics,
             #[cfg(feature = "prometheus")]
             metrics_cache: None,
+            on_stop: Some(on_stop),
+            cached_snapshot: None,
+            metadata_purged: false,
         };
 
         let last_event_counter = store
@@ -1016,9 +1254,10 @@ where
             .transpose()?
             .unwrap_or(0);
 
-        let existing_snapshot = store.get_state()?;
+        let mut crypto = store.open_crypto()?;
+        let existing_snapshot = store.get_state_with(crypto.as_mut())?;
 
-        if let Some(metadata) = store.get_metadata()? {
+        if let Some(metadata) = store.get_metadata_with(crypto.as_mut())? {
             // The high-water mark is authoritative. A last key below it means
             // the suffix was deleted or never made it to disk; accepting the
             // shorter log would silently reuse sequence numbers.
@@ -1051,6 +1290,7 @@ where
             store.event_counter =
                 last_event_counter.max(metadata.next_event_index);
             store.state_counter = metadata.state_counter;
+            store.metadata_purged = metadata.purged;
         } else if last_event_counter == 0 && existing_snapshot.is_none() {
             // Fresh store: no events and no baseline yet.
             store.event_counter = 0;
@@ -1087,9 +1327,11 @@ where
         // rebind the baseline to the new actor's initial state instead of
         // resurrecting the purged instance's seed.
         let empty_purged_prefix = existing_snapshot.is_some()
+            && store.metadata_purged
             && last_event_counter == 0
             && store.event_counter == 0
             && store.state_counter == 0;
+        let mut wrote_baseline = false;
         if write_baseline
             && (existing_snapshot.is_none() || empty_purged_prefix)
         {
@@ -1099,11 +1341,18 @@ where
                 store.recovery_baseline.clone()
             };
             if let Some(baseline) = baseline {
+                if empty_purged_prefix {
+                    store.metadata_purged = false;
+                }
                 // Required, not best-effort: without it, events persisted
                 // before the next snapshot would make the log unrecoverable
                 // after a crash.
                 store.snapshot_with_counter(baseline.as_ref(), 0)?;
+                wrote_baseline = true;
             }
+        }
+        if !wrote_baseline && cache_snapshot {
+            store.cached_snapshot = existing_snapshot;
         }
 
         debug!(
@@ -1134,7 +1383,7 @@ where
     pub fn test_new<C, S>(
         name: &str,
         prefix: &str,
-        manager: impl DbManager<C, S>,
+        manager: impl DbManager<C, S> + 'static,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
     ) -> Result<Self, Error>
@@ -1151,8 +1400,11 @@ where
                 initial_state,
                 recovery_baseline: None,
             },
-            false,
-            false,
+            StoreInitOptions {
+                write_baseline: false,
+                require_atomic: false,
+                cache_snapshot: false,
+            },
             #[cfg(feature = "prometheus")]
             StoreMetricsConfig::disabled("/test"),
         )
@@ -1162,7 +1414,7 @@ where
     pub fn test_new_with_baseline<C, S>(
         name: &str,
         prefix: &str,
-        manager: impl DbManager<C, S>,
+        manager: impl DbManager<C, S> + 'static,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
         recovery_baseline: Option<Arc<A::State>>,
@@ -1180,8 +1432,11 @@ where
                 initial_state,
                 recovery_baseline,
             },
-            true,
-            false,
+            StoreInitOptions {
+                write_baseline: true,
+                require_atomic: false,
+                cache_snapshot: true,
+            },
             #[cfg(feature = "prometheus")]
             StoreMetricsConfig::disabled("/test"),
         )
@@ -1193,7 +1448,7 @@ where
     pub fn test_new_without_baseline<C, S>(
         name: &str,
         prefix: &str,
-        manager: impl DbManager<C, S>,
+        manager: impl DbManager<C, S> + 'static,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
         recovery_baseline: Option<Arc<A::State>>,
@@ -1211,8 +1466,11 @@ where
                 initial_state,
                 recovery_baseline,
             },
-            false,
-            false,
+            StoreInitOptions {
+                write_baseline: false,
+                require_atomic: false,
+                cache_snapshot: true,
+            },
             #[cfg(feature = "prometheus")]
             StoreMetricsConfig::disabled("/test"),
         )
@@ -1252,7 +1510,16 @@ where
         }
     }
 
+    #[cfg(test)]
     fn get_metadata(&self) -> Result<Option<StoreMetadata>, Error> {
+        let mut crypto = self.open_crypto()?;
+        self.get_metadata_with(crypto.as_mut())
+    }
+
+    fn get_metadata_with(
+        &self,
+        crypto: Option<&mut RecordCrypto>,
+    ) -> Result<Option<StoreMetadata>, Error> {
         let data = match self.metadata.get() {
             Ok(data) => data,
             Err(Error::EntryNotFound { .. }) => return Ok(None),
@@ -1279,21 +1546,33 @@ where
                 format!("unsupported metadata version {}", record.version),
             ));
         }
-        let bytes = self.maybe_decrypt(
-            record.payload.to_vec(),
+        let bytes = self.maybe_decrypt_with(
+            record.payload,
             RecordKind::Metadata,
             record.version,
             0,
+            crypto,
         )?;
 
         match borsh::from_slice::<StoreMetadata>(&bytes) {
             Ok(metadata) => Ok(Some(metadata)),
-            Err(e) => {
-                error!(error = %e, "Can't decode metadata: incompatible format");
-                Err(store_error(
-                    StoreOperation::DecodeMetadata,
-                    format!("Metadata format is incompatible: {e}"),
-                ))
+            Err(new_error) => {
+                match borsh::from_slice::<StoreMetadataV1>(&bytes) {
+                    Ok(legacy) => Ok(Some(StoreMetadata {
+                        next_event_index: legacy.next_event_index,
+                        state_counter: legacy.state_counter,
+                        purged: false,
+                    })),
+                    Err(_) => {
+                        error!(error = %new_error, "Can't decode metadata: incompatible format");
+                        Err(store_error(
+                            StoreOperation::DecodeMetadata,
+                            format!(
+                                "Metadata format is incompatible: {new_error}"
+                            ),
+                        ))
+                    }
+                }
             }
         }
     }
@@ -1311,8 +1590,7 @@ where
             Err(Error::EntryNotFound { .. }) => None,
             Err(e) => return Err(e),
         };
-        let bytes = borsh::to_vec(&id)
-            .map_err(|e| store_error(StoreOperation::StoreInit, e))?;
+        let bytes = id.to_le_bytes();
         if !require_atomic {
             // Low-level synchronous constructor: single-writer opt-in.
             fence.put(&bytes)?;
@@ -1362,91 +1640,196 @@ where
         }
     }
 
-    fn encode_event_bytes(
-        &self,
-        event: &A::Event,
-        sequence: u64,
-    ) -> Result<Vec<u8>, Error> {
-        let data = borsh::to_vec(event).map_err(|e| {
-            error!("Can't encode event: {}", e);
-            store_error(StoreOperation::EncodeEvent, e)
+    fn open_crypto(&self) -> Result<Option<RecordCrypto>, Error> {
+        let Some(key_box) = &self.key_box else {
+            return Ok(None);
+        };
+        let key = key_box.key().map_err(|_| {
+            error!("Failed to decrypt encryption key");
+            store_error(StoreOperation::DecryptKey, "Can't decrypt key")
         })?;
-
-        let bytes = self.maybe_encrypt(
-            &data,
-            RecordKind::Event,
-            A::EVENT_VERSION,
-            sequence,
-        )?;
-        if bytes.len() > MAX_RECORD_BYTES {
+        if key.len() != 32 {
+            error!(
+                expected = 32,
+                got = key.len(),
+                "Invalid encryption key length"
+            );
             return Err(store_error(
-                StoreOperation::EncodeEvent,
+                StoreOperation::ValidateKeyLength,
                 format!(
-                    "event payload is too large: {} bytes (limit {})",
-                    bytes.len(),
+                    "Invalid key length: expected 32 bytes, got {}",
+                    key.len()
+                ),
+            ));
+        }
+        let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
+            .map_err(|e| store_error(StoreOperation::ValidateKeyLength, e))?;
+        let capacity = AAD_DOMAIN.len()
+            + self.store_name.len()
+            + self.batch_prefix.len()
+            + 32;
+        Ok(Some(RecordCrypto::new(cipher, capacity)))
+    }
+
+    fn encode_record<F>(
+        &self,
+        crypto: Option<&mut RecordCrypto>,
+        descriptor: RecordDescriptor<'_>,
+        serialize: F,
+    ) -> Result<Vec<u8>, Error>
+    where
+        F: FnOnce(&mut LimitedVecWriter<'_>) -> Result<(), Error>,
+    {
+        let RecordDescriptor {
+            kind,
+            version,
+            sequence,
+            prefix,
+            operation,
+        } = descriptor;
+        let encrypted = crypto.is_some();
+        let crypto_head = if encrypted { NONCE_SIZE } else { 0 };
+        let tag_len = if encrypted { 16 } else { 0 };
+        let fixed = 8usize
+            .checked_add(prefix.len())
+            .and_then(|value| value.checked_add(crypto_head))
+            .ok_or_else(|| {
+                store_error(operation, "record metadata exceeds size limit")
+            })?;
+        let total_limit = MAX_RECORD_BYTES
+            .checked_sub(tag_len)
+            .ok_or_else(|| store_error(operation, "record limit overflow"))?;
+        if fixed > total_limit {
+            return Err(store_error(
+                operation,
+                format!(
+                    "record header exceeds maximum size (limit {})",
                     MAX_RECORD_BYTES
                 ),
             ));
         }
-        Ok(encode_versioned(A::EVENT_VERSION, &bytes))
+        let mut buf = Vec::new();
+        buf.try_reserve(fixed).map_err(|_| {
+            store_error(operation, "failed to reserve record buffer")
+        })?;
+        buf.resize(fixed, 0);
+        {
+            let mut writer = LimitedVecWriter {
+                buf: &mut buf,
+                limit: total_limit,
+            };
+            serialize(&mut writer)?;
+        }
+        buf[..4].copy_from_slice(&RECORD_MAGIC);
+        buf[4..8].copy_from_slice(&version.to_le_bytes());
+        buf[8..8 + prefix.len()].copy_from_slice(prefix);
+
+        if let Some(crypto) = crypto {
+            let nonce_start = 8 + prefix.len();
+            let mut nonce_bytes = [0u8; NONCE_SIZE];
+            fill_random(&mut nonce_bytes).map_err(|e| {
+                error!(error = %e, "Failed to generate encryption nonce");
+                store_error(StoreOperation::EncryptData, e)
+            })?;
+            buf[nonce_start..nonce_start + NONCE_SIZE]
+                .copy_from_slice(&nonce_bytes);
+            let nonce = XNonce::from(nonce_bytes);
+            let header = RecordAad {
+                store: &self.store_name,
+                prefix: &self.batch_prefix,
+                kind,
+                version,
+                sequence,
+            };
+            let tag = crypto.encrypt(
+                header,
+                &nonce,
+                &mut buf[nonce_start + NONCE_SIZE..],
+            )?;
+            buf.extend_from_slice(tag.as_slice());
+        }
+        Ok(buf)
+    }
+
+    fn encode_event_bytes(
+        &self,
+        event: &A::Event,
+        sequence: u64,
+        crypto: Option<&mut RecordCrypto>,
+    ) -> Result<Vec<u8>, Error> {
+        self.encode_record(
+            crypto,
+            RecordDescriptor {
+                kind: RecordKind::Event,
+                version: A::EVENT_VERSION,
+                sequence,
+                prefix: &[],
+                operation: StoreOperation::EncodeEvent,
+            },
+            |writer| {
+                borsh::BorshSerialize::serialize(event, writer).map_err(|e| {
+                    error!("Can't encode event: {}", e);
+                    store_error(StoreOperation::EncodeEvent, e)
+                })
+            },
+        )
     }
 
     fn encode_snapshot_bytes(
         &self,
         state: &A::State,
         counter: u64,
+        crypto: Option<&mut RecordCrypto>,
     ) -> Result<Vec<u8>, Error> {
-        let data = borsh::to_vec(&(state, counter)).map_err(|e| {
-            error!("Can't encode state: {}", e);
-            store_error(StoreOperation::EncodeActor, e)
-        })?;
-
-        let bytes = self.maybe_encrypt(
-            &data,
-            RecordKind::Snapshot,
-            A::STATE_VERSION,
-            counter,
-        )?;
-        // The coverage counter is part of the AAD, so it must be readable
-        // before decryption. It is authenticated by the tag and compared
-        // with the counter embedded in the plaintext on decode.
-        let mut payload = Vec::with_capacity(8 + bytes.len());
-        payload.extend_from_slice(&counter.to_le_bytes());
-        payload.extend_from_slice(&bytes);
-        if payload.len() > MAX_RECORD_BYTES {
-            return Err(store_error(
-                StoreOperation::EncodeActor,
-                format!(
-                    "snapshot payload is too large: {} bytes (limit {})",
-                    payload.len(),
-                    MAX_RECORD_BYTES
-                ),
-            ));
-        }
-        Ok(encode_versioned(A::STATE_VERSION, &payload))
+        let counter_bytes = counter.to_le_bytes();
+        self.encode_record(
+            crypto,
+            RecordDescriptor {
+                kind: RecordKind::Snapshot,
+                version: A::STATE_VERSION,
+                sequence: counter,
+                prefix: &counter_bytes,
+                operation: StoreOperation::EncodeActor,
+            },
+            |writer| {
+                borsh::BorshSerialize::serialize(&(state, counter), writer)
+                    .map_err(|e| {
+                        error!("Can't encode state: {}", e);
+                        store_error(StoreOperation::EncodeActor, e)
+                    })
+            },
+        )
     }
 
     fn encode_metadata_bytes(
         &self,
         next_event_index: u64,
         state_counter: u64,
+        crypto: Option<&mut RecordCrypto>,
     ) -> Result<Vec<u8>, Error> {
         let metadata = StoreMetadata {
             next_event_index,
             state_counter,
+            purged: self.metadata_purged,
         };
-        let data = borsh::to_vec(&metadata).map_err(|e| {
-            error!("Can't encode metadata: {}", e);
-            store_error(StoreOperation::EncodeMetadata, e)
-        })?;
-
-        let bytes = self.maybe_encrypt(
-            &data,
-            RecordKind::Metadata,
-            METADATA_VERSION,
-            0,
-        )?;
-        Ok(encode_versioned(METADATA_VERSION, &bytes))
+        self.encode_record(
+            crypto,
+            RecordDescriptor {
+                kind: RecordKind::Metadata,
+                version: METADATA_VERSION,
+                sequence: 0,
+                prefix: &[],
+                operation: StoreOperation::EncodeMetadata,
+            },
+            |writer| {
+                borsh::BorshSerialize::serialize(&metadata, writer).map_err(
+                    |e| {
+                        error!("Can't encode metadata: {}", e);
+                        store_error(StoreOperation::EncodeMetadata, e)
+                    },
+                )
+            },
+        )
     }
 
     fn ensure_healthy(&self, operation: StoreOperation) -> Result<(), Error> {
@@ -1500,7 +1883,11 @@ where
         );
 
         self.ensure_healthy(StoreOperation::Persist)?;
-        self.check_fence(StoreOperation::Persist)?;
+        // The atomic batch verifies the fence inside its transaction/lock;
+        // only the sequential fallback needs the separate pre-check.
+        if self.batch.is_none() {
+            self.check_fence(StoreOperation::Persist)?;
+        }
 
         // Compute the high-water mark before writing anything: an overflow
         // must fail without leaving a partial event behind.
@@ -1508,25 +1895,28 @@ where
         let next = self.event_counter.checked_add(1).ok_or_else(|| {
             store_error(StoreOperation::Persist, "event counter overflow")
         })?;
-        let key = format!("{next_event_number:020}");
-        let bytes = self.encode_event_bytes(event, next_event_number)?;
-        let metadata_bytes =
-            self.encode_metadata_bytes(next, self.state_counter)?;
+        let key = EventKey::new(next_event_number);
+        let mut crypto = self.open_crypto()?;
+        let bytes =
+            self.encode_event_bytes(event, next_event_number, crypto.as_mut())?;
+        let metadata_bytes = self.encode_metadata_bytes(
+            next,
+            self.state_counter,
+            crypto.as_mut(),
+        )?;
 
         if let Some(batch) = &self.batch {
-            let expected_fence = borsh::to_vec(&self.fence_id)
-                .map_err(|e| store_error(StoreOperation::CheckFence, e))?;
             batch
                 .write_batch(
                     &self.batch_prefix,
                     &[
                         BatchOp::CheckFence {
                             store: &self.batch_fence,
-                            expected: &expected_fence,
+                            expected: &self.fence_bytes,
                         },
                         BatchOp::PutEvent {
                             collection: &self.batch_events,
-                            key: &key,
+                            key: key.as_str(),
                             data: &bytes,
                         },
                         BatchOp::PutState {
@@ -1542,9 +1932,9 @@ where
                 Err(Error::EntryNotFound { .. }) => None,
                 Err(err) => return Err(err),
             };
-            self.events.put(&key, &bytes)?;
+            self.events.put(key.as_str(), &bytes)?;
             if let Err(metadata_err) = self.metadata.put(&metadata_bytes) {
-                if let Err(rollback_err) = self.events.del(&key) {
+                if let Err(rollback_err) = self.events.del(key.as_str()) {
                     return Err(self.poison(
                         StoreOperation::Persist,
                         &metadata_err,
@@ -1589,8 +1979,6 @@ where
             return self.persist(event);
         }
 
-        self.check_fence(StoreOperation::Persist)?;
-
         let next = self.event_counter.checked_add(1).ok_or_else(|| {
             store_error(StoreOperation::Persist, "event counter overflow")
         })?;
@@ -1599,24 +1987,28 @@ where
         // batch. No compensation needed on error: either everything is
         // durable or nothing is, so counters stay untouched.
         if let Some(batch) = &self.batch {
-            let event_bytes =
-                self.encode_event_bytes(event, self.event_counter)?;
-            let snapshot_bytes = self.encode_snapshot_bytes(state, next)?;
-            let metadata_bytes = self.encode_metadata_bytes(next, next)?;
-            let key = format!("{:020}", self.event_counter);
-            let expected_fence = borsh::to_vec(&self.fence_id)
-                .map_err(|e| store_error(StoreOperation::CheckFence, e))?;
+            let mut crypto = self.open_crypto()?;
+            let event_bytes = self.encode_event_bytes(
+                event,
+                self.event_counter,
+                crypto.as_mut(),
+            )?;
+            let snapshot_bytes =
+                self.encode_snapshot_bytes(state, next, crypto.as_mut())?;
+            let metadata_bytes =
+                self.encode_metadata_bytes(next, next, crypto.as_mut())?;
+            let key = EventKey::new(self.event_counter);
             batch
                 .write_batch(
                     &self.batch_prefix,
                     &[
                         BatchOp::CheckFence {
                             store: &self.batch_fence,
-                            expected: &expected_fence,
+                            expected: &self.fence_bytes,
                         },
                         BatchOp::PutEvent {
                             collection: &self.batch_events,
-                            key: &key,
+                            key: key.as_str(),
                             data: &event_bytes,
                         },
                         BatchOp::PutState {
@@ -1632,6 +2024,7 @@ where
                 .map_err(|e| store_error(StoreOperation::Persist, e))?;
             self.event_counter = next;
             self.state_counter = next;
+            self.cached_snapshot = None;
             #[cfg(feature = "prometheus")]
             self.record_pending_events();
             // Same guarantee as the sequential path: the batch made
@@ -1658,8 +2051,8 @@ where
 
         if let Err(snapshot_err) = self.snapshot(state) {
             error!(error = %snapshot_err, "Snapshot failed during persistence; rolling back event {written_index}");
-            let key = format!("{:020}", written_index);
-            if let Err(rollback_err) = self.events.del(&key) {
+            let key = EventKey::new(written_index);
+            if let Err(rollback_err) = self.events.del(key.as_str()) {
                 return Err(self.poison(
                     StoreOperation::Persist,
                     &snapshot_err,
@@ -1680,13 +2073,14 @@ where
     }
 
     fn last_event(&self) -> Result<Option<A::Event>, Error> {
+        let mut crypto = self.open_crypto()?;
         self.events
             .last()?
             .map(|(key, data)| {
                 let sequence = key.parse::<u64>().map_err(|e| {
                     store_error(StoreOperation::ParseEventKey, e)
                 })?;
-                self.decode_event(data, sequence)
+                self.decode_event(data, sequence, crypto.as_mut())
             })
             .transpose()
     }
@@ -1701,6 +2095,7 @@ where
         &self,
         data: Vec<u8>,
         sequence: u64,
+        crypto: Option<&mut RecordCrypto>,
     ) -> Result<A::Event, Error> {
         let record = decode_versioned(&data).map_err(|reason| {
             store_error(StoreOperation::DecodeEvent, reason)
@@ -1715,11 +2110,12 @@ where
                 ),
             ));
         }
-        let payload = self.maybe_decrypt(
-            record.payload.to_vec(),
+        let payload = self.maybe_decrypt_with(
+            record.payload,
             RecordKind::Event,
             record.version,
             sequence,
+            crypto,
         )?;
         A::upcast_event(record.version, &payload).map_err(|source| {
             error!(version = record.version, "Can't decode event");
@@ -1733,7 +2129,11 @@ where
 
     /// Splits the version header, decrypts, and converts one stored
     /// snapshot (plus its event counter) to the current shape.
-    fn decode_snapshot(&self, data: Vec<u8>) -> Result<(A::State, u64), Error> {
+    fn decode_snapshot(
+        &self,
+        data: Vec<u8>,
+        crypto: Option<&mut RecordCrypto>,
+    ) -> Result<(A::State, u64), Error> {
         let record = decode_versioned(&data).map_err(|reason| {
             store_error(StoreOperation::DecodeState, reason)
         })?;
@@ -1756,11 +2156,12 @@ where
         let mut raw = [0u8; 8];
         raw.copy_from_slice(&record.payload[..8]);
         let counter = u64::from_le_bytes(raw);
-        let payload = self.maybe_decrypt(
-            record.payload[8..].to_vec(),
+        let payload = self.maybe_decrypt_with(
+            &record.payload[8..],
             RecordKind::Snapshot,
             record.version,
             counter,
+            crypto,
         )?;
         let (state, embedded_counter) =
             A::upcast_state(record.version, &payload).map_err(|source| {
@@ -1787,6 +2188,14 @@ where
     }
 
     fn get_state(&self) -> Result<Option<StateSnapshot<A::State>>, Error> {
+        let mut crypto = self.open_crypto()?;
+        self.get_state_with(crypto.as_mut())
+    }
+
+    fn get_state_with(
+        &self,
+        crypto: Option<&mut RecordCrypto>,
+    ) -> Result<Option<StateSnapshot<A::State>>, Error> {
         let data = match self.states.get() {
             Ok(data) => data,
             Err(Error::EntryNotFound { .. }) => {
@@ -1795,7 +2204,7 @@ where
             Err(e) => return Err(e),
         };
 
-        let (state, counter) = self.decode_snapshot(data)?;
+        let (state, counter) = self.decode_snapshot(data, crypto)?;
 
         Ok(Some(StateSnapshot {
             state: Arc::new(state),
@@ -1804,12 +2213,22 @@ where
     }
 
     fn events(&self, from: u64, to: u64) -> Result<Vec<A::Event>, Error> {
+        let mut crypto = self.open_crypto()?;
+        self.events_with(from, to, crypto.as_mut())
+    }
+
+    fn events_with(
+        &self,
+        from: u64,
+        to: u64,
+        mut crypto: Option<&mut RecordCrypto>,
+    ) -> Result<Vec<A::Event>, Error> {
         if from > to {
             return Ok(Vec::new());
         }
 
-        let from_key = format!("{:020}", from);
-        let to_key = format!("{:020}", to);
+        let from_key = EventKey::new(from);
+        let to_key = EventKey::new(to);
         let expected = (to - from).checked_add(1).ok_or_else(|| {
             store_error(
                 StoreOperation::GetEventsRange,
@@ -1831,25 +2250,30 @@ where
 
         let iter = self
             .events
-            .iter_range(&from_key, &to_key, false)
+            .iter_range(from_key.as_str(), to_key.as_str(), false)
             .map_err(|e| store_error(StoreOperation::GetEventsRange, e))?;
 
         let mut expected_sequence = from;
         for item in iter {
             let (key, data) = item
                 .map_err(|e| store_error(StoreOperation::GetEventsRange, e))?;
-            let canonical = format!("{expected_sequence:020}");
-            if key != canonical {
+            let canonical = EventKey::new(expected_sequence);
+            if !canonical.matches(&key) {
                 return Err(store_error(
                     StoreOperation::GetEventsRange,
                     format!(
                         "event log sequence mismatch: expected key \
-                         '{canonical}' (sequence {expected_sequence}), \
-                         found '{key}'"
+                         '{}' (sequence {expected_sequence}), \
+                         found '{key}'",
+                        canonical.as_str()
                     ),
                 ));
             }
-            events.push(self.decode_event(data, expected_sequence)?);
+            events.push(self.decode_event(
+                data,
+                expected_sequence,
+                crypto.as_deref_mut(),
+            )?);
             expected_sequence =
                 expected_sequence.checked_add(1).ok_or_else(|| {
                     store_error(
@@ -1888,12 +2312,10 @@ where
             from
         };
 
-        // O(1)-ish emptiness probe: `last()` seeks the end instead of
-        // cloning the whole collection like `iter(false)` does. An empty
-        // or already-exhausted range is empty even when `to` is
-        // `u64::MAX`; check it before the range-size limit.
-        let empty_events = self.events.last()?.is_none();
-        if from > to || from >= self.event_counter || empty_events {
+        // An inverted or already-exhausted range is empty even when `to`
+        // is `u64::MAX`; check the in-memory counters before touching the
+        // backend or applying the range-size limit.
+        if from > to || from >= self.event_counter {
             return Ok(Vec::new());
         }
 
@@ -1927,22 +2349,30 @@ where
     ) -> Result<(), Error> {
         debug!("Snapshotting state");
         self.ensure_healthy(StoreOperation::Snapshot)?;
-        self.check_fence(StoreOperation::Snapshot)?;
+        if self.batch.is_none() {
+            self.check_fence(StoreOperation::Snapshot)?;
+        }
 
-        let bytes = self.encode_snapshot_bytes(state, next_state_counter)?;
-        let metadata_bytes =
-            self.encode_metadata_bytes(self.event_counter, next_state_counter)?;
+        let mut crypto = self.open_crypto()?;
+        let bytes = self.encode_snapshot_bytes(
+            state,
+            next_state_counter,
+            crypto.as_mut(),
+        )?;
+        let metadata_bytes = self.encode_metadata_bytes(
+            self.event_counter,
+            next_state_counter,
+            crypto.as_mut(),
+        )?;
 
         if let Some(batch) = &self.batch {
-            let expected_fence = borsh::to_vec(&self.fence_id)
-                .map_err(|e| store_error(StoreOperation::CheckFence, e))?;
             batch
                 .write_batch(
                     &self.batch_prefix,
                     &[
                         BatchOp::CheckFence {
                             store: &self.batch_fence,
-                            expected: &expected_fence,
+                            expected: &self.fence_bytes,
                         },
                         BatchOp::PutState {
                             store: &self.batch_states,
@@ -1997,6 +2427,7 @@ where
             }
         }
 
+        self.cached_snapshot = None;
         #[cfg(feature = "prometheus")]
         self.record_pending_events();
         // The snapshot (and its coverage in metadata) is durable at
@@ -2018,27 +2449,20 @@ where
         if self.state_counter == 0 {
             return;
         }
-        let start = format!("{:020}", 0u64);
-        let end = format!("{:020}", self.state_counter - 1);
+        let start = EventKey::new(0);
+        let end = EventKey::new(self.state_counter - 1);
         if let Some(batch) = &self.batch {
-            let expected_fence = match borsh::to_vec(&self.fence_id) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    warn!(error = %e, "Event prune skipped: fence encode failed");
-                    return;
-                }
-            };
             if let Err(e) = batch.write_batch(
                 &self.batch_prefix,
                 &[
                     BatchOp::CheckFence {
                         store: &self.batch_fence,
-                        expected: &expected_fence,
+                        expected: &self.fence_bytes,
                     },
                     BatchOp::DeleteEventRange {
                         collection: &self.batch_events,
-                        start: &start,
-                        end: &end,
+                        start: start.as_str(),
+                        end: end.as_str(),
                     },
                 ],
             ) {
@@ -2055,7 +2479,7 @@ where
             warn!(error = %e, "Event prune skipped: fencing check failed");
             return;
         }
-        if let Err(e) = self.events.del_range(&start, &end) {
+        if let Err(e) = self.events.del_range(start.as_str(), end.as_str()) {
             warn!(
                 error = %e,
                 covered_through = self.state_counter - 1,
@@ -2068,7 +2492,11 @@ where
     fn recover(&mut self) -> Result<Option<Arc<A::State>>, Error> {
         debug!("Starting recovery process");
 
-        if let Some(snapshot) = self.get_state()? {
+        let snapshot = match self.cached_snapshot.take() {
+            Some(snapshot) => Some(snapshot),
+            None => self.get_state()?,
+        };
+        if let Some(snapshot) = snapshot {
             return self
                 .recover_from_snapshot(snapshot.state, snapshot.counter);
         }
@@ -2099,11 +2527,12 @@ where
     ) -> Result<Arc<A::State>, Error> {
         const REPLAY_WINDOW: u64 = 1024;
 
+        let mut crypto = self.open_crypto()?;
         let mut state = state;
         let mut cursor = from;
         while cursor <= to {
             let end = to.min(cursor.saturating_add(REPLAY_WINDOW - 1));
-            let events = self.events(cursor, end)?;
+            let events = self.events_with(cursor, end, crypto.as_mut())?;
             for (i, event) in events.iter().enumerate() {
                 debug!("Applying event {} of {}", i + 1, events.len());
                 state = A::apply(state, event).map_err(|e| {
@@ -2251,28 +2680,47 @@ where
     }
 
     fn snapshot_if_needed(&mut self) -> Result<(), Error> {
+        self.snapshot_if_needed_inner(None)
+    }
+
+    fn snapshot_if_needed_with(
+        &mut self,
+        state: Arc<A::State>,
+    ) -> Result<(), Error> {
+        self.snapshot_if_needed_inner(Some(state))
+    }
+
+    fn snapshot_if_needed_inner(
+        &mut self,
+        provided_state: Option<Arc<A::State>>,
+    ) -> Result<(), Error> {
         self.ensure_healthy(StoreOperation::Snapshot)?;
         if self.event_counter == 0 || self.event_counter <= self.state_counter {
             return Ok(());
         }
 
-        let mut state = self
-            .get_state()?
-            .map(|s| s.state)
-            .unwrap_or_else(|| Arc::clone(&self.initial_state));
-
-        // Same placeholder hazard as boot recovery: replay onto live
-        // runtime fields, or the snapshot then written bakes it in.
-        state = A::restore_runtime(state, &self.initial_state);
-        state = self.apply_events(
-            self.state_counter,
-            self.event_counter - 1,
-            state,
-            StoreOperation::ApplyEventOnStop,
-        )?;
-
         #[cfg(feature = "prometheus")]
         let start = Instant::now();
+
+        let state = if let Some(state) = provided_state {
+            state
+        } else {
+            let mut state = self
+                .get_state()?
+                .map(|s| s.state)
+                .unwrap_or_else(|| Arc::clone(&self.initial_state));
+
+            // Same placeholder hazard as boot recovery: replay onto live
+            // runtime fields, or the snapshot then written bakes it in.
+            state = A::restore_runtime(state, &self.initial_state);
+            self.apply_events(
+                self.state_counter,
+                self.event_counter - 1,
+                state,
+                StoreOperation::ApplyEventOnStop,
+            )?
+        };
+
         let result = self.snapshot(state.as_ref());
         #[cfg(feature = "prometheus")]
         self.record_command_metrics(
@@ -2293,22 +2741,16 @@ where
     pub fn purge(&mut self) -> Result<(), Error> {
         self.ensure_healthy(StoreOperation::Purge)?;
         if let Some(batch) = &self.batch {
-            let expected_fence = borsh::to_vec(&self.fence_id)
-                .map_err(|e| store_error(StoreOperation::CheckFence, e))?;
-            let start = format!("{:020}", 0u64);
-            let end = format!("{:020}", u64::MAX);
             batch
                 .write_batch(
                     &self.batch_prefix,
                     &[
                         BatchOp::CheckFence {
                             store: &self.batch_fence,
-                            expected: &expected_fence,
+                            expected: &self.fence_bytes,
                         },
-                        BatchOp::DeleteEventRange {
+                        BatchOp::PurgeEvents {
                             collection: &self.batch_events,
-                            start: &start,
-                            end: &end,
                         },
                         BatchOp::DeleteState {
                             store: &self.batch_states,
@@ -2343,6 +2785,7 @@ where
         // `recover_from_initial_events` must reject (no baseline to replay
         // onto). The baseline is internal state, not user data.
         let baseline = Arc::clone(&self.initial_state);
+        self.metadata_purged = true;
         if let Err(err) = self.snapshot_with_counter(baseline.as_ref(), 0) {
             let reason = format!(
                 "purge reset the data but failed to persist the coverage-0 \
@@ -2354,179 +2797,55 @@ where
                 reason,
             });
         }
+        // Persisted metadata now carries `purged = true`; keep the live
+        // instance from writing that marker into later non-purge snapshots
+        // if it continues operating before reopening.
+        self.metadata_purged = false;
         #[cfg(feature = "prometheus")]
         self.record_pending_events();
         Ok(())
     }
 
-    fn encrypt(
+    fn maybe_decrypt_with<'a>(
         &self,
-        key_box: &EncryptedKey,
-        bytes: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        let key = key_box.key().map_err(|_| {
-            error!("Failed to decrypt encryption key");
-            store_error(StoreOperation::DecryptKey, "Can't decrypt key")
-        })?;
-
-        if key.len() != 32 {
-            error!(
-                expected = 32,
-                got = key.len(),
-                "Invalid encryption key length"
-            );
-            return Err(Error::Store {
-                operation: StoreOperation::ValidateKeyLength,
-                reason: format!(
-                    "Invalid key length: expected 32 bytes, got {}",
-                    key.len()
-                ),
-                source: None,
-                code: None,
-            });
-        }
-
-        let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
-            .map_err(|e| store_error(StoreOperation::ValidateKeyLength, e))?;
-        let mut nonce_bytes = [0u8; NONCE_SIZE];
-        fill_random(&mut nonce_bytes).map_err(|e| {
-            error!(error = %e, "Failed to generate encryption nonce");
-            store_error(StoreOperation::EncryptData, e)
-        })?;
-        let nonce = XNonce::from(nonce_bytes);
-        let ciphertext: Vec<u8> = cipher
-            .encrypt(&nonce, Payload { msg: bytes, aad })
-            .map_err(|e| {
-                error!(error = %e, "Encryption failed");
-                store_error(StoreOperation::EncryptData, e)
-            })?;
-
-        let mut out = Vec::with_capacity(NONCE_SIZE + ciphertext.len());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ciphertext);
-        Ok(out)
-    }
-
-    fn decrypt(
-        &self,
-        key_box: &EncryptedKey,
-        ciphertext: &[u8],
-        aad: Option<&[u8]>,
-    ) -> Result<Vec<u8>, Error> {
-        if ciphertext.len() < NONCE_SIZE + 16 {
-            warn!(
-                expected_min = NONCE_SIZE + 16,
-                got = ciphertext.len(),
-                "Invalid ciphertext length, possible corruption"
-            );
-            return Err(Error::Store {
-                operation: StoreOperation::ValidateCiphertext,
-                reason: format!(
-                    "Invalid ciphertext length: expected at least {} \
-                     bytes, got {}",
-                    NONCE_SIZE + 16,
-                    ciphertext.len()
-                ),
-                source: None,
-                code: None,
-            });
-        }
-
-        let key = key_box.key().map_err(|_| {
-            error!("Failed to decrypt decryption key");
-            store_error(StoreOperation::DecryptKey, "Can't decrypt key")
-        })?;
-
-        if key.len() != 32 {
-            error!(
-                expected = 32,
-                got = key.len(),
-                "Invalid decryption key length"
-            );
-            return Err(store_error(
-                StoreOperation::ValidateKeyLength,
-                format!(
-                    "Invalid key length: expected 32 bytes, got {}",
-                    key.len()
-                ),
-            ));
-        }
-
-        let nonce = XNonce::try_from(&ciphertext[..NONCE_SIZE])
-            .map_err(|e| store_error(StoreOperation::DecryptData, e))?;
-        let ciphertext_data = &ciphertext[NONCE_SIZE..];
-
-        let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
-            .map_err(|e| store_error(StoreOperation::ValidateKeyLength, e))?;
-        let plaintext = aad
-            .map_or_else(
-                || cipher.decrypt(&nonce, ciphertext_data),
-                |aad| {
-                    cipher.decrypt(
-                        &nonce,
-                        Payload {
-                            msg: ciphertext_data,
-                            aad,
-                        },
-                    )
-                },
-            )
-            .map_err(|e| {
-                warn!(
-                    error = %e,
-                    aad = aad.is_some(),
-                    "Decryption failed, possible tampering or corruption"
-                );
-                store_error(
-                    StoreOperation::DecryptData,
-                    format!("Decryption failed (possible tampering): {}", e),
-                )
-            })?;
-
-        Ok(plaintext)
-    }
-
-    fn maybe_encrypt(
-        &self,
-        data: &[u8],
+        data: &'a [u8],
         kind: RecordKind,
         version: u32,
         sequence: u64,
-    ) -> Result<Vec<u8>, Error> {
-        self.key_box.as_ref().map_or_else(
-            || Ok(data.to_vec()),
-            |key_box| {
-                let aad = record_aad(
-                    &self.store_name,
-                    &self.batch_prefix,
-                    kind,
-                    version,
-                    sequence,
-                );
-                self.encrypt(key_box, data, &aad)
-            },
-        )
-    }
-
-    fn maybe_decrypt(
-        &self,
-        data: Vec<u8>,
-        kind: RecordKind,
-        version: u32,
-        sequence: u64,
-    ) -> Result<Vec<u8>, Error> {
-        let Some(key_box) = &self.key_box else {
-            return Ok(data);
+        crypto: Option<&mut RecordCrypto>,
+    ) -> Result<Cow<'a, [u8]>, Error> {
+        let Some(crypto) = crypto else {
+            return Ok(Cow::Borrowed(data));
         };
-        let aad = record_aad(
-            &self.store_name,
-            &self.batch_prefix,
+        let header = RecordAad {
+            store: &self.store_name,
+            prefix: &self.batch_prefix,
             kind,
             version,
             sequence,
-        );
-        self.decrypt(key_box, &data, Some(&aad))
+        };
+        crypto.decrypt(header, data).map(Cow::Owned)
+    }
+}
+
+impl<A> Drop for StoreEngine<A>
+where
+    A: PersistentActor,
+    A::Event: BorshSerialize + BorshDeserialize,
+{
+    fn drop(&mut self) {
+        let Some(on_stop) = self.on_stop.take() else {
+            return;
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_stop)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                error!(error = %error, "Store manager stop failed during drop");
+            }
+            Err(_) => {
+                error!("Store manager stop panicked during drop");
+            }
+        }
     }
 }
 
@@ -2569,7 +2888,7 @@ where
     pub fn new<C, S>(
         name: &str,
         prefix: &str,
-        manager: impl DbManager<C, S>,
+        manager: impl DbManager<C, S> + 'static,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
         #[cfg(feature = "prometheus")] metrics: StoreMetricsConfig,
@@ -2594,7 +2913,7 @@ where
     pub fn new_with_baseline<C, S>(
         name: &str,
         prefix: &str,
-        manager: impl DbManager<C, S>,
+        manager: impl DbManager<C, S> + 'static,
         key_box: Option<EncryptedKey>,
         initial_state: Arc<A::State>,
         recovery_baseline: Option<Arc<A::State>>,
@@ -2702,6 +3021,9 @@ where
     Recover,
     /// Delete all events, snapshots, and metadata for this actor.
     Purge,
+    /// Snapshot pending events using the supplied live actor state instead of
+    /// replaying the event log. A no-op when no events are pending.
+    SnapshotIfNeeded(Arc<A::State>),
 }
 
 impl<A: PersistentActor> Clone for StoreCommand<A>
@@ -2729,6 +3051,9 @@ where
             },
             Self::Recover => Self::Recover,
             Self::Purge => Self::Purge,
+            Self::SnapshotIfNeeded(state) => {
+                Self::SnapshotIfNeeded(Arc::clone(state))
+            }
         }
     }
 }
@@ -2954,6 +3279,21 @@ where
                     actor_store_error_from(StoreOperation::Purge, &e)
                 })?;
                 debug!("Purged store");
+                Ok(StoreResponse::None)
+            }
+            StoreCommand::SnapshotIfNeeded(state) => {
+                #[cfg(feature = "prometheus")]
+                let start = Instant::now();
+                let result = self.snapshot_if_needed_with(state);
+                #[cfg(feature = "prometheus")]
+                self.record_command_metrics(
+                    start,
+                    "snapshot",
+                    &result.as_ref().map(|_| ()),
+                );
+                result.map_err(|e| {
+                    actor_store_error_from(StoreOperation::Snapshot, &e)
+                })?;
                 Ok(StoreResponse::None)
             }
             StoreCommand::NextEventNumber => {
@@ -4289,6 +4629,135 @@ mod tests {
     }
 
     #[test]
+    fn test_default_store_prefix_handles_multibyte_and_truncation() {
+        use ave_actors_actor::ActorPath;
+
+        let long_n = format!("/user/{}", "ñ".repeat(200));
+        let long_emoji = format!("/user/{}", "😀".repeat(120));
+        let mixed = format!("/user/{}{}", "a".repeat(150), "ñ".repeat(100));
+        for raw in [long_n, long_emoji, mixed] {
+            let path = ActorPath::from(raw.as_str());
+            let prefix = default_store_prefix(&path);
+            assert!(
+                prefix.len() <= MAX_DERIVED_PREFIX_LEN,
+                "derived prefix exceeded bound: {}",
+                prefix.len()
+            );
+            validate_store_prefix(&prefix)
+                .expect("derived prefix must be valid");
+        }
+
+        // Exact-length ASCII path is not hashed; one more byte hashes it.
+        let exact = "a".repeat(MAX_DERIVED_PREFIX_LEN);
+        let exact_path = ActorPath::from(exact.as_str());
+        assert_eq!(default_store_prefix(&exact_path), exact);
+        let over = "a".repeat(MAX_DERIVED_PREFIX_LEN + 1);
+        let over_path = ActorPath::from(over.as_str());
+        let over_prefix = default_store_prefix(&over_path);
+        assert!(over_prefix.len() <= MAX_DERIVED_PREFIX_LEN);
+        validate_store_prefix(&over_prefix).unwrap();
+
+        // Escaped Unicode bytes are injective with literal escape-looking
+        // ASCII segments.
+        let ñ = default_store_prefix(&ActorPath::from("/user/ñ"));
+        let literal = default_store_prefix(&ActorPath::from("/user/_xf1"));
+        let emoji = default_store_prefix(&ActorPath::from("/user/😀"));
+        assert_ne!(ñ, literal);
+        assert_ne!(ñ, emoji);
+        validate_store_prefix(&ñ).unwrap();
+        validate_store_prefix(&literal).unwrap();
+        validate_store_prefix(&emoji).unwrap();
+    }
+
+    #[test]
+    fn test_encode_record_enforces_size_limit_before_encryption() {
+        fn encode_filled<A>(
+            store: &StoreEngine<A>,
+            zeros: &[u8],
+            bytes: usize,
+            crypto: Option<&mut RecordCrypto>,
+        ) -> Result<Vec<u8>, Error>
+        where
+            A: PersistentActor,
+            A::Event: BorshSerialize + BorshDeserialize,
+        {
+            store.encode_record(
+                crypto,
+                RecordDescriptor {
+                    kind: RecordKind::Event,
+                    version: 1,
+                    sequence: 0,
+                    prefix: &[],
+                    operation: StoreOperation::EncodeEvent,
+                },
+                |writer| {
+                    writer.write_all(&zeros[..bytes]).map_err(|e| {
+                        store_error(StoreOperation::EncodeEvent, e)
+                    })?;
+                    Ok(())
+                },
+            )
+        }
+
+        let zeros = vec![0u8; MAX_RECORD_BYTES];
+        let plain = StoreEngine::<CounterActor>::test_new(
+            "store",
+            "limit_plain",
+            MemoryManager::default(),
+            None,
+            Arc::new(CounterState::default()),
+        )
+        .unwrap();
+        let exact_plain = MAX_RECORD_BYTES - 8;
+        let encoded = encode_filled(&plain, &zeros, exact_plain, None).unwrap();
+        assert_eq!(encoded.len(), MAX_RECORD_BYTES);
+        drop(encoded);
+        let too_large = encode_filled(&plain, &zeros, exact_plain + 1, None);
+        assert!(matches!(
+            too_large,
+            Err(Error::Store {
+                operation: StoreOperation::EncodeEvent,
+                ..
+            })
+        ));
+
+        let key = EncryptedKey::new(&[7u8; 32]).unwrap();
+        let encrypted = StoreEngine::<CounterActor>::test_new(
+            "store",
+            "limit_encrypted",
+            MemoryManager::default(),
+            Some(key),
+            Arc::new(CounterState::default()),
+        )
+        .unwrap();
+        let mut crypto = encrypted.open_crypto().unwrap();
+        let header = 8 + NONCE_SIZE + 16;
+        let encoded = encode_filled(
+            &encrypted,
+            &zeros,
+            MAX_RECORD_BYTES - header,
+            crypto.as_mut(),
+        )
+        .unwrap();
+        assert_eq!(encoded.len(), MAX_RECORD_BYTES);
+        drop(encoded);
+        let mut crypto = encrypted.open_crypto().unwrap();
+        let too_large = encode_filled(
+            &encrypted,
+            &zeros,
+            MAX_RECORD_BYTES - header + 1,
+            crypto.as_mut(),
+        );
+        assert!(matches!(
+            too_large,
+            Err(Error::Store {
+                operation: StoreOperation::EncodeEvent,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn test_only_current_record_envelope_is_accepted() {
         assert!(
             decode_versioned(b"AVE\x02\x01\x00\x00\x00x").is_err(),
@@ -4547,6 +5016,7 @@ mod tests {
         let meta = StoreMetadata {
             next_event_index: counter,
             state_counter: counter,
+            purged: false,
         };
         State::put(
             &mut metadata,
@@ -4580,6 +5050,7 @@ mod tests {
         let meta = StoreMetadata {
             next_event_index: 2,
             state_counter: 2,
+            purged: false,
         };
         State::put(
             &mut metadata,
@@ -4613,6 +5084,7 @@ mod tests {
         let meta = StoreMetadata {
             next_event_index: 0,
             state_counter: 0,
+            purged: false,
         };
         State::put(
             &mut metadata,

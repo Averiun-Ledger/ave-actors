@@ -2,7 +2,7 @@
 //! store actor layer (serialization, ask round-trip, fencing).
 
 use ave_actors_sqlite::SqliteManager;
-use ave_actors_store::database::{Collection, DbManager, Durability};
+use ave_actors_store::database::{BatchOp, Collection, DbManager, Durability};
 use criterion::{Criterion, criterion_group, criterion_main};
 
 const PAYLOAD: &[u8] = &[7u8; 32];
@@ -97,5 +97,39 @@ fn bench_scan_5k(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_put, bench_put_sync, bench_get, bench_scan_5k,);
+fn bench_batch_write(c: &mut Criterion) {
+    let (_tmp, manager) = manager();
+    let _table = manager
+        .create_collection("batch_events", "batch")
+        .expect("batch table");
+    let writer = manager.batch_writer().expect("sqlite batch writer");
+    for ops in [1usize, 64, 1_000] {
+        let keys: Vec<String> = (0..ops as u64).map(key).collect();
+        let mut group = c.benchmark_group(format!("sqlite_batch_put_{ops}"));
+        group.sample_size(20);
+        group.bench_function("one_batch", |b| {
+            b.iter(|| {
+                let batch_ops: Vec<BatchOp<'_>> = keys
+                    .iter()
+                    .map(|key| BatchOp::PutEvent {
+                        collection: "batch_events",
+                        key: key.as_str(),
+                        data: PAYLOAD,
+                    })
+                    .collect();
+                writer.write_batch("batch", &batch_ops).expect("batch");
+            });
+        });
+        group.finish();
+    }
+}
+
+criterion_group!(
+    benches,
+    bench_put,
+    bench_put_sync,
+    bench_get,
+    bench_scan_5k,
+    bench_batch_write,
+);
 criterion_main!(benches);

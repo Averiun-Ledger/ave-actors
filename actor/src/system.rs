@@ -23,8 +23,13 @@ use std::{
     },
 };
 
+enum PauseKey {
+    Path(ActorPath),
+    Name(String),
+}
+
 struct ArmedSystemPause {
-    key: String,
+    key: PauseKey,
     instance: Option<ActorInstanceId>,
     entered: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
@@ -259,6 +264,8 @@ pub enum SystemEvent {
     StopSystem(ShutdownReason),
 }
 
+type WatcherTargets = HashSet<(ActorPath, ActorInstanceId)>;
+
 /// Cloneable, thread-safe handle to the actor system.
 ///
 /// Use this to create root actors, spawn event sinks, and shut down the system.
@@ -300,6 +307,10 @@ pub struct SystemRef {
     /// restart re-points the name. Stale entries are pruned lazily on
     /// resolve and eagerly when actors are removed.
     names: Arc<DashMap<String, NameEntry>>,
+    /// Inverse index: actor incarnation -> names pointing at it.
+    actor_names: Arc<DashMap<(ActorPath, ActorInstanceId), Vec<String>>>,
+    /// Inverse index: watcher incarnation -> watched target incidences.
+    watcher_targets: Arc<DashMap<(ActorPath, ActorInstanceId), WatcherTargets>>,
 
     /// One-shot pauses for deterministic registry interleavings in tests.
     registry_cleanup_pause: Arc<Mutex<Option<ArmedSystemPause>>>,
@@ -412,6 +423,8 @@ impl SystemRef {
                 system_event_sender,
                 watchers,
                 names: Arc::new(DashMap::new()),
+                actor_names: Arc::new(DashMap::new()),
+                watcher_targets: Arc::new(DashMap::new()),
                 registry_cleanup_pause: Arc::new(Mutex::new(None)),
                 name_resolution_pause: Arc::new(Mutex::new(None)),
                 config,
@@ -706,7 +719,7 @@ impl SystemRef {
 
     fn arm_pause(
         slot: &Arc<Mutex<Option<ArmedSystemPause>>>,
-        key: String,
+        key: PauseKey,
         instance: Option<ActorInstanceId>,
     ) -> SystemPause {
         let (entered_sender, entered) = std::sync::mpsc::channel();
@@ -726,17 +739,14 @@ impl SystemRef {
         SystemPause { entered, release }
     }
 
-    fn pause(
+    fn pause_with(
         slot: &Arc<Mutex<Option<ArmedSystemPause>>>,
-        key: &str,
-        instance: Option<ActorInstanceId>,
+        matches: impl Fn(&ArmedSystemPause) -> bool,
     ) {
         let pause = {
             let mut armed =
                 slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if armed.as_ref().is_some_and(|pause| {
-                pause.key == key && pause.instance == instance
-            }) {
+            if armed.as_ref().is_some_and(matches) {
                 armed.take()
             } else {
                 None
@@ -746,6 +756,24 @@ impl SystemRef {
             let _ = pause.entered.send(());
             let _ = pause.release.recv();
         }
+    }
+
+    fn pause_path(
+        slot: &Arc<Mutex<Option<ArmedSystemPause>>>,
+        path: &ActorPath,
+        instance: ActorInstanceId,
+    ) {
+        Self::pause_with(slot, |pause| {
+            pause.instance == Some(instance)
+                && matches!(&pause.key, PauseKey::Path(armed) if armed == path)
+        });
+    }
+
+    fn pause_name(slot: &Arc<Mutex<Option<ArmedSystemPause>>>, name: &str) {
+        Self::pause_with(slot, |pause| {
+            pause.instance.is_none()
+                && matches!(&pause.key, PauseKey::Name(armed) if armed == name)
+        });
     }
 
     /// Pauses one cleanup after removing its actor entry and before updating
@@ -758,7 +786,7 @@ impl SystemRef {
     ) -> SystemPause {
         Self::arm_pause(
             &self.registry_cleanup_pause,
-            path.to_string(),
+            PauseKey::Path(path.clone()),
             Some(instance),
         )
     }
@@ -770,7 +798,77 @@ impl SystemRef {
         &self,
         name: &str,
     ) -> SystemPause {
-        Self::arm_pause(&self.name_resolution_pause, name.to_owned(), None)
+        Self::arm_pause(
+            &self.name_resolution_pause,
+            PauseKey::Name(name.to_owned()),
+            None,
+        )
+    }
+
+    fn add_actor_name_index(
+        &self,
+        path: &ActorPath,
+        instance: ActorInstanceId,
+        name: &str,
+    ) {
+        let mut names = self
+            .actor_names
+            .entry((path.clone(), instance))
+            .or_default();
+        if !names.iter().any(|current| current == name) {
+            names.push(name.to_owned());
+        }
+    }
+
+    fn remove_actor_name_index(
+        &self,
+        path: &ActorPath,
+        instance: ActorInstanceId,
+        name: &str,
+    ) {
+        let key = (path.clone(), instance);
+        let mut remove_entry = false;
+        if let Some(mut names) = self.actor_names.get_mut(&key) {
+            names.retain(|current| current != name);
+            remove_entry = names.is_empty();
+        }
+        if remove_entry {
+            self.actor_names
+                .remove_if(&key, |_, value| value.is_empty());
+        }
+    }
+
+    fn index_watcher(
+        &self,
+        target_path: &ActorPath,
+        target_instance: ActorInstanceId,
+        watcher_path: &ActorPath,
+        watcher_instance: ActorInstanceId,
+    ) {
+        self.watcher_targets
+            .entry((watcher_path.clone(), watcher_instance))
+            .or_default()
+            .insert((target_path.clone(), target_instance));
+    }
+
+    fn deindex_watcher(
+        &self,
+        target_path: &ActorPath,
+        target_instance: ActorInstanceId,
+        watcher_path: &ActorPath,
+        watcher_instance: ActorInstanceId,
+    ) {
+        let key = (watcher_path.clone(), watcher_instance);
+        let target = (target_path.clone(), target_instance);
+        let mut remove_entry = false;
+        if let Some(mut targets) = self.watcher_targets.get_mut(&key) {
+            targets.remove(&target);
+            remove_entry = targets.is_empty();
+        }
+        if remove_entry {
+            self.watcher_targets
+                .remove_if(&key, |_, value| value.is_empty());
+        }
     }
 
     /// Removes the registry entry only when `instance` still owns `path`.
@@ -794,29 +892,45 @@ impl SystemRef {
         if !removed {
             return;
         }
-        Self::pause(
-            &self.registry_cleanup_pause,
-            &path.to_string(),
-            Some(instance),
-        );
+        Self::pause_path(&self.registry_cleanup_pause, path, instance);
         self.deindex_actor(path, instance);
         self.actor_types
             .remove_if(path, |_, value| value.instance == instance);
         self.stop_senders
             .remove_if(path, |_, value| value.0 == instance);
-        self.names.retain(|_, value| {
-            !(value.path == *path && value.instance == instance)
-        });
+        if let Some((_, names)) =
+            self.actor_names.remove(&(path.clone(), instance))
+        {
+            for name in names {
+                self.names.remove_if(&name, |_, value| {
+                    value.path == *path && value.instance == instance
+                });
+            }
+        }
         // Remove entries where this incarnation was the *watcher*: a stale
         // closure would otherwise be reused by a later incarnation at the
         // same path and notifications would go to a dead mailbox.
-        self.watchers.retain(|_, entries| {
-            entries.retain(|entry| {
-                !(entry.watcher_path == *path
-                    && entry.watcher_instance == instance)
-            });
-            !entries.is_empty()
-        });
+        if let Some((_, targets)) =
+            self.watcher_targets.remove(&(path.clone(), instance))
+        {
+            let mut empty_targets = Vec::new();
+            for (target_path, target_instance) in targets {
+                if let Some(mut entries) = self.watchers.get_mut(&target_path) {
+                    entries.retain(|entry| {
+                        !(entry.watcher_path == *path
+                            && entry.watcher_instance == instance
+                            && entry.target_instance == target_instance)
+                    });
+                    if entries.is_empty() {
+                        empty_targets.push(target_path);
+                    }
+                }
+            }
+            for target_path in empty_targets {
+                self.watchers
+                    .remove_if(&target_path, |_, value| value.is_empty());
+            }
+        }
         let mut roots = self
             .root_senders
             .write()
@@ -861,7 +975,8 @@ impl SystemRef {
         let instance = self
             .instance_at(&path)
             .ok_or_else(|| Error::NotFound { path: path.clone() })?;
-        match self.names.entry(name) {
+        let mut replaced = None;
+        let result = match self.names.entry(name.clone()) {
             dashmap::Entry::Occupied(mut entry) => {
                 let same_path = entry.get().path == path;
                 let same_incarnation =
@@ -869,22 +984,39 @@ impl SystemRef {
                 if same_incarnation {
                     Ok(())
                 } else if same_path {
-                    entry.insert(NameEntry { path, instance });
+                    replaced =
+                        Some((entry.get().path.clone(), entry.get().instance));
+                    entry.insert(NameEntry {
+                        path: path.clone(),
+                        instance,
+                    });
                     Ok(())
                 } else {
-                    Err(Error::Exists { path })
+                    Err(Error::Exists { path: path.clone() })
                 }
             }
             dashmap::Entry::Vacant(entry) => {
-                entry.insert(NameEntry { path, instance });
+                entry.insert(NameEntry {
+                    path: path.clone(),
+                    instance,
+                });
                 Ok(())
             }
+        };
+        if result.is_ok() {
+            if let Some((old_path, old_instance)) = replaced {
+                self.remove_actor_name_index(&old_path, old_instance, &name);
+            }
+            self.add_actor_name_index(&path, instance, &name);
         }
+        result
     }
 
     /// Removes the registry entry `name`. No-op when absent.
     pub fn unregister_name(&self, name: &str) {
-        self.names.remove(name);
+        if let Some((_, entry)) = self.names.remove(name) {
+            self.remove_actor_name_index(&entry.path, entry.instance, name);
+        }
     }
 
     /// Selects the actor registered under `name`.
@@ -911,28 +1043,38 @@ impl SystemRef {
     ) -> Vec<ActorPath> {
         self.actors
             .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|path| pattern.matches(path))
+            .filter_map(|entry| {
+                pattern.matches(entry.key()).then(|| entry.key().clone())
+            })
             .collect()
     }
 
     /// Resolves a registry name to its current path, pruning the entry
     /// when the actor (or that incarnation) is gone.
     pub(crate) fn resolve_name(&self, name: &str) -> Option<ActorPath> {
-        let entry = self.names.get(name).map(|entry| entry.clone())?;
+        let (path, instance) = {
+            let entry = self.names.get(name)?;
+            (entry.path.clone(), entry.instance)
+        };
         let live = self
             .actors
-            .get(&entry.path)
-            .is_some_and(|actor| actor.instance == entry.instance);
+            .get(&path)
+            .is_some_and(|actor| actor.instance == instance);
         if live {
-            Some(entry.path)
+            Some(path)
         } else {
-            Self::pause(&self.name_resolution_pause, name, None);
+            Self::pause_name(&self.name_resolution_pause, name);
             // Compare-and-remove: a concurrent re-registration with a newer
             // incarnation survives this stale cleanup.
-            self.names.remove_if(name, |_, value| {
-                value.path == entry.path && value.instance == entry.instance
-            });
+            if self
+                .names
+                .remove_if(name, |_, value| {
+                    value.path == path && value.instance == instance
+                })
+                .is_some()
+            {
+                self.remove_actor_name_index(&path, instance, name);
+            }
             None
         }
     }
@@ -953,41 +1095,89 @@ impl SystemRef {
         watcher_instance: ActorInstanceId,
         notify: Arc<dyn Fn(ActorPath) + Send + Sync>,
     ) -> Result<(), Error> {
-        let mut entries = self.watchers.entry(target).or_default();
-        if let Some(existing) = entries.iter_mut().find(|entry| {
-            entry.watcher_path == watcher_path
-                && entry.watcher_instance == watcher_instance
-        }) {
-            if existing.target_instance == target_instance {
-                return Ok(());
+        let mut deindex = Vec::new();
+        let mut index_new = false;
+        let outcome = {
+            let mut entries = self.watchers.entry(target.clone()).or_default();
+            if let Some(existing) = entries.iter_mut().find(|entry| {
+                entry.watcher_path == watcher_path
+                    && entry.watcher_instance == watcher_instance
+            }) {
+                if existing.target_instance == target_instance {
+                    Ok(())
+                } else {
+                    let old_target = existing.target_instance;
+                    existing.target_instance = target_instance;
+                    existing.notify = notify;
+                    deindex.push((
+                        target.clone(),
+                        old_target,
+                        watcher_path.clone(),
+                        watcher_instance,
+                    ));
+                    index_new = true;
+                    Ok(())
+                }
+            } else {
+                // Drop stale entries from older incarnations of the same
+                // watcher path watching this target incarnation.
+                let mut stale = Vec::new();
+                entries.retain(|entry| {
+                    let remove = entry.watcher_path == watcher_path
+                        && entry.target_instance == target_instance;
+                    if remove {
+                        stale.push(entry.watcher_instance);
+                    }
+                    !remove
+                });
+                for old_watcher_instance in stale {
+                    deindex.push((
+                        target.clone(),
+                        target_instance,
+                        watcher_path.clone(),
+                        old_watcher_instance,
+                    ));
+                }
+                if entries.len() >= self.config.max_watchers_per_actor {
+                    Err(Error::InvalidConfiguration {
+                        component: "ActorSystemConfig.max_watchers_per_actor"
+                            .to_owned(),
+                        reason: format!(
+                            "target actor already has the maximum allowed {} watchers",
+                            self.config.max_watchers_per_actor
+                        ),
+                    })
+                } else {
+                    entries.push(WatchEntry {
+                        target_instance,
+                        watcher_path: watcher_path.clone(),
+                        watcher_instance,
+                        notify,
+                    });
+                    index_new = true;
+                    Ok(())
+                }
             }
-            existing.target_instance = target_instance;
-            existing.notify = notify;
-            return Ok(());
+        };
+        for (target_path, target_instance, watcher_path, watcher_instance) in
+            deindex
+        {
+            self.deindex_watcher(
+                &target_path,
+                target_instance,
+                &watcher_path,
+                watcher_instance,
+            );
         }
-        // Drop a stale entry from an older incarnation of the same watcher.
-        entries.retain(|entry| {
-            !(entry.watcher_path == watcher_path
-                && entry.target_instance == target_instance)
-        });
-        if entries.len() >= self.config.max_watchers_per_actor {
-            return Err(Error::InvalidConfiguration {
-                component: "ActorSystemConfig.max_watchers_per_actor"
-                    .to_owned(),
-                reason: format!(
-                    "target actor already has the maximum allowed {} watchers",
-                    self.config.max_watchers_per_actor
-                ),
-            });
+        if outcome.is_ok() && index_new {
+            self.index_watcher(
+                &target,
+                target_instance,
+                &watcher_path,
+                watcher_instance,
+            );
         }
-        entries.push(WatchEntry {
-            target_instance,
-            watcher_path,
-            watcher_instance,
-            notify,
-        });
-        drop(entries);
-        Ok(())
+        outcome
     }
 
     /// Removes the watch entry `(target incarnation -> watcher incarnation)`.
@@ -1017,6 +1207,14 @@ impl SystemRef {
                     .remove_if(&target, |_, value| value.is_empty());
             }
         }
+        if removed {
+            self.deindex_watcher(
+                &target,
+                target_instance,
+                &watcher_path,
+                watcher_instance,
+            );
+        }
         removed
     }
 
@@ -1031,10 +1229,15 @@ impl SystemRef {
         instance: ActorInstanceId,
     ) {
         let mut notifications = Vec::new();
+        let mut deindex = Vec::new();
         if let Some(mut entries) = self.watchers.get_mut(target) {
             entries.retain(|entry| {
                 if entry.target_instance == instance {
                     notifications.push(Arc::clone(&entry.notify));
+                    deindex.push((
+                        entry.watcher_path.clone(),
+                        entry.watcher_instance,
+                    ));
                     false
                 } else {
                     true
@@ -1045,6 +1248,14 @@ impl SystemRef {
             if empty {
                 self.watchers.remove_if(target, |_, value| value.is_empty());
             }
+        }
+        for (watcher_path, watcher_instance) in deindex {
+            self.deindex_watcher(
+                target,
+                instance,
+                &watcher_path,
+                watcher_instance,
+            );
         }
         for notify in notifications {
             notify(target.clone());
@@ -1094,6 +1305,26 @@ impl SystemRef {
                 let handle = entry.value().1.clone();
                 handle.sender().request_stop();
                 handles.push(handle);
+            }
+        }
+        handles
+    }
+
+    /// Returns live direct children with their registered stop handles.
+    pub(crate) fn child_stop_handles(
+        &self,
+        path: &ActorPath,
+    ) -> Vec<(ActorPath, StopHandle)> {
+        let Some(children) = self.child_index.get(path) else {
+            return Vec::new();
+        };
+        let mut handles = Vec::with_capacity(children.len());
+        for child in children.iter() {
+            let Some(entry) = self.stop_senders.get(&child.path) else {
+                continue;
+            };
+            if entry.value().0 == child.instance {
+                handles.push((child.path.clone(), entry.value().1.clone()));
             }
         }
         handles

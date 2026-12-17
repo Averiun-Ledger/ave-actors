@@ -5,10 +5,11 @@
 use async_trait::async_trait;
 use ave_actors_actor::{
     Actor, ActorContext, ActorPath, ActorSystem, Error, Handler, Message,
-    NotPersistentActor, OverflowStrategy,
+    NotPersistentActor, OverflowStrategy, Response,
 };
 use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use test_log::test;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -515,5 +516,137 @@ async fn mailbox_detail_metric_is_emitted_when_opted_in() -> Result<(), Error> {
         body.contains("/user/detailed-dropper"),
         "expected dropper path in detail series: {body}"
     );
+    Ok(())
+}
+
+static CRITICAL_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Clone)]
+enum CriticalProbeMsg {
+    Counted,
+    Panicking,
+    Ping,
+}
+
+impl Message for CriticalProbeMsg {
+    fn is_critical(&self) -> bool {
+        match self {
+            Self::Counted => {
+                CRITICAL_PROBES.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+            Self::Panicking => {
+                CRITICAL_PROBES.fetch_add(1, Ordering::SeqCst);
+                panic!("is_critical inspection panic");
+            }
+            Self::Ping => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CriticalProbeResponse;
+
+impl Response for CriticalProbeResponse {}
+
+struct CriticalProbeActor;
+
+impl NotPersistentActor for CriticalProbeActor {}
+
+#[async_trait]
+impl Actor for CriticalProbeActor {
+    type Message = CriticalProbeMsg;
+    type Response = CriticalProbeResponse;
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("CriticalProbeActor", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for CriticalProbeActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: CriticalProbeMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<CriticalProbeResponse, Error> {
+        Ok(CriticalProbeResponse)
+    }
+}
+
+#[test(tokio::test)]
+async fn is_critical_runs_only_when_message_metrics_are_installed()
+-> Result<(), Error> {
+    // Without a registry, `message_metrics` is None: handle_envelope must not
+    // invoke user is_critical code.
+    let (system, mut runner) =
+        ActorSystem::create(CancellationToken::new(), CancellationToken::new());
+    let handle = tokio::spawn(async move { runner.run().await });
+    let actor = system
+        .create_root_actor::<CriticalProbeActor, _>(
+            "critical-off",
+            CriticalProbeActor,
+        )
+        .await?;
+    CRITICAL_PROBES.store(0, Ordering::SeqCst);
+    actor.tell(CriticalProbeMsg::Counted).await?;
+    assert_eq!(
+        actor.ask(CriticalProbeMsg::Ping).await?,
+        CriticalProbeResponse
+    );
+    assert_eq!(
+        CRITICAL_PROBES.load(Ordering::SeqCst),
+        0,
+        "is_critical must not be probed without message metrics"
+    );
+    system.stop_system();
+    join_runner(handle).await?;
+    assert_eq!(CRITICAL_PROBES.load(Ordering::SeqCst), 0);
+
+    // With a registry the probe runs once per message; a panic is contained
+    // and logged without affecting delivery.
+    let mut registry = Registry::default();
+    let (system, mut runner) = ActorSystem::create_with_registry(
+        CancellationToken::new(),
+        CancellationToken::new(),
+        &mut registry,
+    );
+    let handle = tokio::spawn(async move { runner.run().await });
+    let actor = system
+        .create_root_actor::<CriticalProbeActor, _>(
+            "critical-on",
+            CriticalProbeActor,
+        )
+        .await?;
+    CRITICAL_PROBES.store(0, Ordering::SeqCst);
+    actor.tell(CriticalProbeMsg::Counted).await?;
+    assert_eq!(
+        actor.ask(CriticalProbeMsg::Ping).await?,
+        CriticalProbeResponse
+    );
+    assert_eq!(
+        CRITICAL_PROBES.load(Ordering::SeqCst),
+        1,
+        "with metrics installed is_critical runs once"
+    );
+    actor.tell(CriticalProbeMsg::Panicking).await?;
+    assert_eq!(
+        actor.ask(CriticalProbeMsg::Ping).await?,
+        CriticalProbeResponse,
+        "a panicking is_critical must not kill the actor"
+    );
+    assert_eq!(CRITICAL_PROBES.load(Ordering::SeqCst), 2);
+    system.stop_system();
+    join_runner(handle).await?;
+    let body = encode_registry(&registry);
+    assert!(body.contains("ave_actors_actor_messages_processed_total"));
     Ok(())
 }
