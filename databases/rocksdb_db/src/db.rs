@@ -513,7 +513,7 @@ fn apply_tuning(
 
     // ── Memory budget: 5 % of total RAM ───────────────────────────────────────
     // Saturating arithmetic: `Custom { ram_mb: u64::MAX }` must not wrap.
-    let budget = ram_mb.saturating_mul(1024 * 1024).saturating_mul(5) / 100; // bytes
+    let budget = memory_budget_bytes(ram_mb); // bytes
 
     // Block cache: 40 % of budget, floor 4 MB, cap 512 MB
     let cache_bytes =
@@ -528,7 +528,7 @@ fn apply_tuning(
     };
 
     // Write buffer size: 40 % of budget across all buffers, floor 4 MB, cap 256 MB
-    let global_write_buffers = (budget * 40 / 100).max(4 * 1024 * 1024);
+    let global_write_buffers = global_write_buffers_bytes(ram_mb);
     let wb_size = (global_write_buffers / wb_count)
         .clamp(4 * 1024 * 1024, 256 * 1024 * 1024);
 
@@ -543,12 +543,14 @@ fn apply_tuning(
     // flushes, and stalls writers when flushing cannot hold the soft limit.
     // Cloning `Options` for another CF clones this same manager handle.
     let write_buffer_manager = WriteBufferManager::new_write_buffer_manager(
-        global_write_buffers as usize,
+        usize_from_u64_saturating(global_write_buffers),
         true,
     );
     options.set_write_buffer_manager(&write_buffer_manager);
-    options.set_write_buffer_size(wb_size as usize);
-    options.set_db_write_buffer_size(global_write_buffers as usize);
+    options.set_write_buffer_size(usize_from_u64_saturating(wb_size));
+    options.set_db_write_buffer_size(usize_from_u64_saturating(
+        global_write_buffers,
+    ));
     options.set_max_write_buffer_number(wb_count as i32);
     options.set_min_write_buffer_number_to_merge(merge);
     // SST size follows the write buffer but stays portable: unbounded it
@@ -567,9 +569,26 @@ fn apply_tuning(
     bb.set_block_size(16 * 1024);
     bb.set_bloom_filter(10.0, false);
     bb.set_cache_index_and_filter_blocks(true);
-    bb.set_block_cache(&Cache::new_lru_cache(cache_bytes as usize));
+    bb.set_block_cache(&Cache::new_lru_cache(usize_from_u64_saturating(
+        cache_bytes,
+    )));
     options.set_block_based_table_factory(&bb);
     write_buffer_manager
+}
+
+fn memory_budget_bytes(ram_mb: u64) -> u64 {
+    // Saturating arithmetic: `Custom { ram_mb: u64::MAX }` must not wrap.
+    ram_mb.saturating_mul(1024 * 1024).saturating_mul(5) / 100
+}
+
+fn global_write_buffers_bytes(ram_mb: u64) -> u64 {
+    (memory_budget_bytes(ram_mb) * 40 / 100).max(4 * 1024 * 1024)
+}
+
+/// Converts a byte budget to `usize`, saturating on 32-bit targets instead
+/// of truncating high bits of a `u64` budget.
+fn usize_from_u64_saturating(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 fn write_options(sync: bool) -> WriteOptions {
@@ -2082,7 +2101,10 @@ mod tests {
 
 #[cfg(test)]
 mod tuning_tests {
-    use super::{RocksDbManager, max_open_files, sst_target_bytes};
+    use super::{
+        RocksDbManager, global_write_buffers_bytes, max_open_files,
+        sst_target_bytes, usize_from_u64_saturating,
+    };
     use ave_actors_store::{
         config::MachineSpec,
         database::{Collection, DbManager, Durability},
@@ -2104,6 +2126,23 @@ mod tuning_tests {
         assert_eq!(max_open_files(1), 256);
         assert_eq!(max_open_files(4), 512);
         assert_eq!(max_open_files(64), 2048);
+    }
+
+    #[test]
+    fn test_memory_budget_conversion_saturates_on_narrow_usize() {
+        assert_eq!(usize_from_u64_saturating(0), 0);
+        assert_eq!(usize_from_u64_saturating(42), 42);
+        assert_eq!(usize_from_u64_saturating(u64::MAX), usize::MAX);
+
+        let max_ram_budget = global_write_buffers_bytes(1_048_576);
+        assert!(
+            max_ram_budget > u64::from(u32::MAX),
+            "1 TiB host budget exceeds a 32-bit usize"
+        );
+        assert_eq!(
+            usize_from_u64_saturating(max_ram_budget),
+            usize::try_from(max_ram_budget).unwrap_or(usize::MAX)
+        );
     }
 
     #[test]

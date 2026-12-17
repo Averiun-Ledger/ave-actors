@@ -5,9 +5,9 @@ mod helpers;
 
 use async_trait::async_trait;
 use ave_actors_actor::{
-    Actor, ActorContext, ActorPath, ActorRef, ChildAction, Error as ActorError,
-    Event, Handler, Message, NotPersistentActor, Response, SystemRef,
-    TestSystem,
+    Actor, ActorContext, ActorPath, ActorRef, ChildAction, EncryptedKey,
+    Error as ActorError, Event, Handler, Message, NotPersistentActor, Response,
+    SystemRef, TestSystem,
 };
 use ave_actors_rocksdb::{RocksDbManager, RocksDbStore};
 use ave_actors_sqlite::{SqliteCollection, SqliteManager};
@@ -1807,5 +1807,136 @@ async fn sqlite_read_error_preserves_extended_code_through_store_actor() {
         other => panic!("expected StoreOperation error, got {other:?}"),
     }
     store.abort().await;
+    harness.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// A failed store initialization restores the previous fence owner
+// ---------------------------------------------------------------------------
+
+async fn assert_failed_open_restores_fence<C, S, M>(manager: M)
+where
+    M: DbManager<C, S> + Clone + 'static,
+    C: Collection + 'static,
+    S: State + 'static,
+{
+    let harness = TestSystem::start();
+    let prefix = "fence_restore";
+    let live_key = EncryptedKey::new(&[0x11; 32]).expect("live key");
+    let live = store_with_baseline!(
+        RegressionActor,
+        "store",
+        prefix,
+        manager.clone(),
+        Some(live_key),
+        Arc::new(RegressionState { value: 1 }),
+        None,
+    )
+    .expect("live store");
+    let live = root_store(harness.system(), "fence-live", live).await;
+    live.ask(persist_cmd(5, 6, None))
+        .await
+        .expect("initial persist");
+
+    let wrong_key = EncryptedKey::new(&[0x22; 32]).expect("wrong key");
+    let failed = store_with_baseline!(
+        RegressionActor,
+        "store",
+        prefix,
+        manager.clone(),
+        Some(wrong_key),
+        Arc::new(RegressionState { value: 99 }),
+        None,
+    );
+    assert!(failed.is_err(), "wrong-key reopen must fail");
+
+    assert!(
+        matches!(
+            live.ask(persist_cmd(4, 10, None)).await,
+            Ok(StoreResponse::Persisted)
+        ),
+        "failed initialization must restore the live store's fence"
+    );
+    live.ask_stop().await.expect("stop live store");
+
+    let reopened_key = EncryptedKey::new(&[0x11; 32]).expect("reopen key");
+    let reopened = store_with_baseline!(
+        RegressionActor,
+        "store",
+        prefix,
+        manager,
+        Some(reopened_key),
+        Arc::new(RegressionState { value: 0 }),
+        None,
+    )
+    .expect("reopen after failed attempt");
+    let reopened =
+        root_store(harness.system(), "fence-reopened", reopened).await;
+    assert!(
+        matches!(
+            reopened.ask(StoreCommand::Recover).await,
+            Ok(StoreResponse::State(Some(state))) if state.value == 10
+        ),
+        "live store writes after the failed attempt must remain durable"
+    );
+    reopened.ask_stop().await.expect("stop reopened store");
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn failed_initialization_restores_previous_fence_across_backends() {
+    assert_failed_open_restores_fence(MemoryManager::default()).await;
+
+    let sqlite_dir = tempfile::tempdir().expect("sqlite tempdir");
+    let sqlite =
+        SqliteManager::new(sqlite_dir.path(), Durability::Relaxed, None)
+            .expect("sqlite manager");
+    assert_failed_open_restores_fence(sqlite).await;
+
+    let rocksdb_dir = tempfile::tempdir().expect("rocksdb tempdir");
+    let rocksdb =
+        RocksDbManager::new(rocksdb_dir.path(), Durability::Relaxed, None)
+            .expect("rocksdb manager");
+    assert_failed_open_restores_fence(rocksdb).await;
+}
+
+#[test(tokio::test)]
+async fn failed_single_writer_reopen_restores_previous_fence() {
+    let manager = MemoryManager::default();
+    let harness = TestSystem::start();
+    let prefix = "fence_restore_single";
+    let live = Store::<RegressionActor>::new(
+        "store",
+        prefix,
+        manager.clone(),
+        Some(EncryptedKey::new(&[0x33; 32]).expect("live key")),
+        Arc::new(RegressionState { value: 1 }),
+        #[cfg(feature = "prometheus")]
+        ave_actors_store::StoreMetricsConfig::disabled("/test"),
+    )
+    .expect("live single-writer store");
+    let live = root_store(harness.system(), "single-fence-live", live).await;
+    live.ask(persist_cmd(3, 4, None))
+        .await
+        .expect("initial persist");
+
+    let failed = Store::<RegressionActor>::new(
+        "store",
+        prefix,
+        manager,
+        Some(EncryptedKey::new(&[0x44; 32]).expect("wrong key")),
+        Arc::new(RegressionState { value: 9 }),
+        #[cfg(feature = "prometheus")]
+        ave_actors_store::StoreMetricsConfig::disabled("/test"),
+    );
+    assert!(failed.is_err(), "wrong-key single-writer reopen must fail");
+    assert!(
+        matches!(
+            live.ask(persist_cmd(2, 6, None)).await,
+            Ok(StoreResponse::Persisted)
+        ),
+        "failed single-writer initialization must restore the live fence"
+    );
+    live.ask_stop().await.expect("stop live store");
     harness.shutdown().await;
 }

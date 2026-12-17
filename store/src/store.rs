@@ -1202,15 +1202,17 @@ where
         let on_stop: Box<dyn FnOnce() -> Result<(), Error> + Send> =
             Box::new(move || manager.stop_if_last());
 
-        // Fencing: this instance owns the prefix from now on. Any older
-        // live Store on the same handles fails its next fenced write
-        // instead of interleaving events or purging another owner's state.
-        // A missing fence (fresh or pre-fencing database) is adopted
-        // atomically. Fencing is part of the store contract: if adoption
-        // fails, startup fails rather than running without isolation.
+        // Fencing: this instance owns the prefix during initialization so any
+        // older live Store fails its next fenced write instead of
+        // interleaving events or purging another owner's state. A missing
+        // fence (fresh or pre-fencing database) is adopted atomically. If
+        // initialization fails before any baseline write, the previous fence
+        // is restored with CAS; if baseline durability is uncertain the new
+        // fence stays fail-stop. Fencing is part of the store contract.
         let fence_id = fresh_generation();
         let mut fence = fence;
-        Self::adopt_fence(&mut fence, fence_id, require_atomic)?;
+        let previous_fence =
+            Self::adopt_fence(&mut fence, fence_id, require_atomic)?;
 
         let mut store = Self {
             event_counter: 0,
@@ -1245,123 +1247,153 @@ where
             pending_metric_updates: std::sync::atomic::AtomicUsize::new(0),
         };
 
-        let last_event_counter = store
-            .events
-            .last()?
-            .map(|(key, _)| {
-                key.parse::<u64>()
-                    .map_err(|e| store_error(StoreOperation::ParseEventKey, e))
-                    .and_then(|n| {
-                        n.checked_add(1).ok_or_else(|| {
-                            store_error(
-                                StoreOperation::ParseEventKey,
-                                "event key overflow",
-                            )
+        let mut baseline_attempted = false;
+        let init_result = (|| -> Result<(), Error> {
+            let last_event_counter = store
+                .events
+                .last()?
+                .map(|(key, _)| {
+                    key.parse::<u64>()
+                        .map_err(|e| {
+                            store_error(StoreOperation::ParseEventKey, e)
                         })
-                    })
-            })
-            .transpose()?
-            .unwrap_or(0);
+                        .and_then(|n| {
+                            n.checked_add(1).ok_or_else(|| {
+                                store_error(
+                                    StoreOperation::ParseEventKey,
+                                    "event key overflow",
+                                )
+                            })
+                        })
+                })
+                .transpose()?
+                .unwrap_or(0);
 
-        let mut crypto = store.open_crypto()?;
-        let existing_snapshot = store.get_state_with(crypto.as_mut())?;
+            let mut crypto = store.open_crypto()?;
+            let existing_snapshot = store.get_state_with(crypto.as_mut())?;
 
-        if let Some(metadata) = store.get_metadata_with(crypto.as_mut())? {
-            // The high-water mark is authoritative. A last key below it means
-            // the suffix was deleted or never made it to disk; accepting the
-            // shorter log would silently reuse sequence numbers.
-            // Events below `state_counter` may have been pruned by design.
-            // Only the retained window `[state_counter, next_event_index)`
-            // must still be present.
-            if metadata.next_event_index > metadata.state_counter
-                && last_event_counter < metadata.next_event_index
-            {
-                return Err(store_error(
-                    StoreOperation::Recover,
-                    format!(
-                        "event log truncated: metadata high-water mark is \
-                         {}, but the last durable key is {}",
-                        metadata.next_event_index,
-                        last_event_counter.saturating_sub(1)
-                    ),
-                ));
-            }
-            if metadata.state_counter > metadata.next_event_index {
-                return Err(store_error(
-                    StoreOperation::Recover,
-                    format!(
-                        "invalid metadata: state_counter {} exceeds \
-                         next_event_index {}",
-                        metadata.state_counter, metadata.next_event_index
-                    ),
-                ));
-            }
-            store.event_counter =
-                last_event_counter.max(metadata.next_event_index);
-            store.state_counter = metadata.state_counter;
-            store.metadata_purged = metadata.purged;
-        } else if last_event_counter == 0 && existing_snapshot.is_none() {
-            // Fresh store: no events and no baseline yet.
-            store.event_counter = 0;
-            store.state_counter = 0;
-        } else {
-            return Err(store_error(
-                StoreOperation::Recover,
-                "store metadata is missing for an existing log",
-            ));
-        }
-
-        // Metadata claiming snapshot coverage without a snapshot is
-        // corruption: writing a coverage-0 baseline would silently roll the
-        // durable state back.
-        if existing_snapshot.is_none() && store.state_counter > 0 {
-            return Err(store_error(
-                StoreOperation::Recover,
-                format!(
-                    "metadata claims snapshot coverage {} but no snapshot \
-                     exists",
-                    store.state_counter
-                ),
-            ));
-        }
-
-        // New stores persist an immutable coverage-0 baseline. Recovery then
-        // never replays events onto the live state, which would duplicate
-        // non-idempotent effects after a restart. Logs with events but no
-        // snapshot require an explicit baseline from the actor.
-        //
-        // A purge leaves a coverage-0 baseline from the purging instance.
-        // With no events at all, that snapshot only carries the purging
-        // instance's transient initial state, so reopening the prefix must
-        // rebind the baseline to the new actor's initial state instead of
-        // resurrecting the purged instance's seed.
-        let empty_purged_prefix = existing_snapshot.is_some()
-            && store.metadata_purged
-            && last_event_counter == 0
-            && store.event_counter == 0
-            && store.state_counter == 0;
-        let mut wrote_baseline = false;
-        if write_baseline
-            && (existing_snapshot.is_none() || empty_purged_prefix)
-        {
-            let baseline = if last_event_counter == 0 {
-                Some(Arc::clone(&store.initial_state))
-            } else {
-                store.recovery_baseline.clone()
-            };
-            if let Some(baseline) = baseline {
-                if empty_purged_prefix {
-                    store.metadata_purged = false;
+            if let Some(metadata) = store.get_metadata_with(crypto.as_mut())? {
+                // The high-water mark is authoritative. A last key below it
+                // means the suffix was deleted or never made it to disk;
+                // accepting the shorter log would silently reuse sequence
+                // numbers. Events below `state_counter` may have been pruned
+                // by design. Only the retained window
+                // `[state_counter, next_event_index)` must still be present.
+                if metadata.next_event_index > metadata.state_counter
+                    && last_event_counter < metadata.next_event_index
+                {
+                    return Err(store_error(
+                        StoreOperation::Recover,
+                        format!(
+                            "event log truncated: metadata high-water mark is \
+                             {}, but the last durable key is {}",
+                            metadata.next_event_index,
+                            last_event_counter.saturating_sub(1)
+                        ),
+                    ));
                 }
-                // Required, not best-effort: without it, events persisted
-                // before the next snapshot would make the log unrecoverable
-                // after a crash.
-                store.snapshot_with_counter(baseline.as_ref(), 0)?;
-                wrote_baseline = true;
+                if metadata.state_counter > metadata.next_event_index {
+                    return Err(store_error(
+                        StoreOperation::Recover,
+                        format!(
+                            "invalid metadata: state_counter {} exceeds \
+                             next_event_index {}",
+                            metadata.state_counter, metadata.next_event_index
+                        ),
+                    ));
+                }
+                store.event_counter =
+                    last_event_counter.max(metadata.next_event_index);
+                store.state_counter = metadata.state_counter;
+                store.metadata_purged = metadata.purged;
+            } else if last_event_counter == 0 && existing_snapshot.is_none() {
+                // Fresh store: no events and no baseline yet.
+                store.event_counter = 0;
+                store.state_counter = 0;
+            } else {
+                return Err(store_error(
+                    StoreOperation::Recover,
+                    "store metadata is missing for an existing log",
+                ));
             }
-        }
-        if !wrote_baseline && cache_snapshot {
-            store.cached_snapshot = existing_snapshot;
+
+            // Metadata claiming snapshot coverage without a snapshot is
+            // corruption: writing a coverage-0 baseline would silently roll
+            // the durable state back.
+            if existing_snapshot.is_none() && store.state_counter > 0 {
+                return Err(store_error(
+                    StoreOperation::Recover,
+                    format!(
+                        "metadata claims snapshot coverage {} but no snapshot \
+                         exists",
+                        store.state_counter
+                    ),
+                ));
+            }
+
+            // New stores persist an immutable coverage-0 baseline. Recovery
+            // then never replays events onto the live state, which would
+            // duplicate non-idempotent effects after a restart. Logs with
+            // events but no snapshot require an explicit baseline from the
+            // actor.
+            //
+            // A purge leaves a coverage-0 baseline from the purging instance.
+            // With no events at all, that snapshot only carries the purging
+            // instance's transient initial state, so reopening the prefix
+            // must rebind the baseline to the new actor's initial state
+            // instead of resurrecting the purged instance's seed.
+            let empty_purged_prefix = existing_snapshot.is_some()
+                && store.metadata_purged
+                && last_event_counter == 0
+                && store.event_counter == 0
+                && store.state_counter == 0;
+            let mut wrote_baseline = false;
+            if write_baseline
+                && (existing_snapshot.is_none() || empty_purged_prefix)
+            {
+                let baseline = if last_event_counter == 0 {
+                    Some(Arc::clone(&store.initial_state))
+                } else {
+                    store.recovery_baseline.clone()
+                };
+                if let Some(baseline) = baseline {
+                    if empty_purged_prefix {
+                        store.metadata_purged = false;
+                    }
+                    // Required, not best-effort: without it, events persisted
+                    // before the next snapshot would make the log
+                    // unrecoverable after a crash. If this write fails the
+                    // fence stays fail-stop because durable state is unknown.
+                    baseline_attempted = true;
+                    store.snapshot_with_counter(baseline.as_ref(), 0)?;
+                    wrote_baseline = true;
+                }
+            }
+            if !wrote_baseline && cache_snapshot {
+                store.cached_snapshot = existing_snapshot;
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = init_result {
+            if baseline_attempted {
+                warn!(
+                    "Store initialization failed after baseline write; \
+                     keeping the fence fail-stop"
+                );
+            } else if let Err(restore_error) = Self::restore_fence(
+                store.fence.as_mut(),
+                previous_fence.as_deref(),
+                &store.fence_bytes,
+                require_atomic,
+            ) {
+                error!(
+                    error = %restore_error,
+                    "Failed to restore previous fence after initialization \
+                     failure"
+                );
+            }
+            return Err(error);
         }
 
         debug!(
@@ -1589,13 +1621,14 @@ where
     }
 
     /// Overwrites the fencing generation with `id`, adopting ownership of
-    /// the prefix. A missing fence (fresh or pre-fencing database) is
-    /// created; any other backend error fails startup loudly.
+    /// the prefix and returning the previous raw value when one existed.
+    /// A missing fence (fresh or pre-fencing database) is created; any
+    /// other backend error fails startup loudly.
     fn adopt_fence(
         fence: &mut impl State,
         id: u64,
         require_atomic: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Vec<u8>>, Error> {
         let current = match fence.get() {
             Ok(bytes) => Some(bytes),
             Err(Error::EntryNotFound { .. }) => None,
@@ -1605,7 +1638,7 @@ where
         if !require_atomic {
             // Low-level synchronous constructor: single-writer opt-in.
             fence.put(&bytes)?;
-            return Ok(());
+            return Ok(current);
         }
         if !fence.compare_and_swap(current.as_deref(), &bytes)? {
             return Err(store_error(
@@ -1613,6 +1646,35 @@ where
                 "lost the fence adoption race: another live store owns \
                  this prefix",
             ));
+        }
+        Ok(current)
+    }
+
+    /// Restores a pre-existing fence after an initialization failure that
+    /// happened before any baseline/data write.
+    ///
+    /// The compare-and-swap is conditional on our own adopted generation, so
+    /// a concurrent newer owner is never overwritten. A missing previous
+    /// fence (fresh prefix) needs no restore and its adoption marker is
+    /// harmless to later opens.
+    fn restore_fence(
+        fence: &mut dyn State,
+        previous: Option<&[u8]>,
+        adopted: &[u8],
+        require_atomic: bool,
+    ) -> Result<(), Error> {
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+        if !require_atomic {
+            fence.put(previous)?;
+            return Ok(());
+        }
+        if !fence.compare_and_swap(Some(adopted), previous)? {
+            warn!(
+                "Previous fence was superseded by another owner during \
+                 failed store initialization; leaving the new fence in place"
+            );
         }
         Ok(())
     }

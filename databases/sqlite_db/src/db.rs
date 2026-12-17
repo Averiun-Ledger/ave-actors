@@ -200,6 +200,55 @@ fn sqlite_get_error(key: String, error: SqliteError) -> Error {
     }
 }
 
+/// Failure modes while configuring a SQLite connection.
+#[derive(Debug)]
+enum PragmaError {
+    Sqlite(SqliteError),
+    JournalMode(String),
+}
+
+impl std::fmt::Display for PragmaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(error) => write!(f, "{error}"),
+            Self::JournalMode(mode) => write!(
+                f,
+                "SQLite WAL journal mode is required but effective mode is '{mode}'"
+            ),
+        }
+    }
+}
+
+impl PragmaError {
+    fn into_store_error(self) -> Error {
+        match self {
+            Self::Sqlite(error) => {
+                sqlite_store_error(StoreOperation::ExecuteBatch, error)
+            }
+            Self::JournalMode(mode) => Error::Store {
+                source: None,
+                code: None,
+                operation: StoreOperation::ExecuteBatch,
+                reason: format!(
+                    "SQLite WAL journal mode is required but effective mode \
+                     is '{mode}'"
+                ),
+            },
+        }
+    }
+}
+
+fn require_wal_mode(conn: &Connection) -> Result<(), PragmaError> {
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", (), |row| row.get(0))
+        .map_err(PragmaError::Sqlite)?;
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(())
+    } else {
+        Err(PragmaError::JournalMode(mode))
+    }
+}
+
 /// Re-labels a store error without dropping its structured backend code.
 fn with_sqlite_operation(operation: StoreOperation, error: Error) -> Error {
     match error {
@@ -1107,6 +1156,21 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                 reason: format!("{}", e),
             }
         })?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", (), |row| row.get(0))
+            .map_err(|e| {
+                error!(error = %e, "Failed to read SQLite journal mode on stop");
+                sqlite_store_error(StoreOperation::WalCheckpoint, e)
+            })?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            drop(conn);
+            warn!(
+                journal_mode = %journal_mode,
+                "SQLite journal mode is not WAL at shutdown; skipping WAL \
+                 checkpoint"
+            );
+            return Ok(());
+        }
         conn.execute_batch("PRAGMA optimize;").map_err(|e| {
             error!(error = %e, "Failed to optimize on stop");
             sqlite_store_error(StoreOperation::WalCheckpoint, e)
@@ -1146,6 +1210,7 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
 enum PragmaOutcomeForTests {
     DatabaseBusy,
     SucceedAfterDeadline,
+    WalDegraded,
 }
 
 #[cfg(test)]
@@ -1221,25 +1286,28 @@ fn pragma_calls_for_tests() -> usize {
 #[cfg(test)]
 fn pragma_outcome_for_tests(
     deadline: Instant,
-) -> Option<Result<(), SqliteError>> {
+) -> Option<Result<(), PragmaError>> {
     let outcome = PRAGMA_OUTCOME_FOR_TESTS.with(std::cell::Cell::get)?;
     PRAGMA_CALLS_FOR_TESTS.with(|calls| {
         calls.set(calls.get().saturating_add(1));
     });
     match outcome {
         PragmaOutcomeForTests::DatabaseBusy => {
-            Some(Err(SqliteError::SqliteFailure(
+            Some(Err(PragmaError::Sqlite(SqliteError::SqliteFailure(
                 rusqlite::ffi::Error {
                     code: rusqlite::ffi::ErrorCode::DatabaseBusy,
                     extended_code: rusqlite::ffi::SQLITE_BUSY,
                 },
                 Some("injected DatabaseBusy".to_owned()),
-            )))
+            ))))
         }
         PragmaOutcomeForTests::SucceedAfterDeadline => {
             let remaining = deadline.saturating_duration_since(Instant::now());
             std::thread::sleep(remaining + Duration::from_millis(1));
             Some(Ok(()))
+        }
+        PragmaOutcomeForTests::WalDegraded => {
+            Some(Err(PragmaError::JournalMode("delete".to_owned())))
         }
     }
 }
@@ -2244,7 +2312,9 @@ fn open_with_tuning<P: AsRef<Path>>(
                 debug!("SQLite database opened and configured successfully");
                 return Ok(conn);
             }
-            Err(e) if is_transient_lock(&e) && attempt < 10 => {
+            Err(PragmaError::Sqlite(ref e))
+                if is_transient_lock(e) && attempt < 10 =>
+            {
                 let remaining =
                     deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -2269,10 +2339,7 @@ fn open_with_tuning<P: AsRef<Path>>(
             }
             Err(e) => {
                 error!(error = %e, "Failed to execute SQLite PRAGMA statements");
-                return Err(sqlite_store_error(
-                    StoreOperation::ExecuteBatch,
-                    e,
-                ));
+                return Err(e.into_store_error());
             }
         }
     }
@@ -2306,7 +2373,7 @@ fn apply_pragmas(
     tuning: SqliteTuning,
     full_setup: bool,
     _deadline: Instant,
-) -> Result<(), SqliteError> {
+) -> Result<(), PragmaError> {
     #[cfg(test)]
     if let Some(result) = pragma_outcome_for_tests(_deadline) {
         return result;
@@ -2318,11 +2385,23 @@ fn apply_pragmas(
         "NORMAL"
     };
 
-    // WAL mode and `optimize` are database-wide maintenance: run them once on
-    // the administrative connection. Pool connections only apply their local
+    // WAL mode is database-wide and returns the effective mode. Verify it
+    // instead of relying on execute_batch discarding the result row: a
+    // filesystem that rejects WAL silently falls back to another mode.
+    if full_setup {
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=WAL", (), |row| row.get(0))
+            .map_err(PragmaError::Sqlite)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(PragmaError::JournalMode(mode));
+        }
+    }
+
+    // `optimize` is database-wide maintenance: run it once on the
+    // administrative connection. Pool connections only apply their local
     // tuning, avoiding repeated locking/ANALYZE work on every checkout open.
     let global = if full_setup {
-        "PRAGMA journal_mode=WAL;\nPRAGMA optimize=0x10002;\n"
+        "PRAGMA optimize=0x10002;\n"
     } else {
         ""
     };
@@ -2343,7 +2422,12 @@ fn apply_pragmas(
             tuning.mmap_size_bytes,
         )
         .as_str(),
-    )?;
+    )
+    .map_err(PragmaError::Sqlite)?;
+
+    if full_setup {
+        require_wal_mode(conn)?;
+    }
 
     debug!("SQLite PRAGMAs applied successfully");
     Ok(())
@@ -3868,5 +3952,114 @@ mod commit_failure_tests {
         assert_eq!(cache.len(), 2);
         assert!(cache.contains_key("events_a"));
         assert!(cache.contains_key("states_b"));
+    }
+}
+
+#[cfg(test)]
+mod pragma_mode_tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_pragmas_rejects_effective_non_wal_mode() {
+        let conn = Connection::open_in_memory().expect("in-memory connection");
+        let err = apply_pragmas(
+            &conn,
+            Durability::Relaxed,
+            tuning_for_ram(1024),
+            true,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect_err("in-memory databases cannot enter WAL mode");
+        let message = err.to_string();
+        assert!(
+            message.contains("WAL") && message.contains("memory"),
+            "unexpected error: {message}"
+        );
+        match err.into_store_error() {
+            Error::Store {
+                operation,
+                reason,
+                code: None,
+                ..
+            } => {
+                assert_eq!(operation, StoreOperation::ExecuteBatch);
+                assert!(reason.contains("WAL"), "{reason}");
+            }
+            other => panic!("expected Store error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_open_with_tuning_rejects_degraded_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("degraded_wal.db");
+        arm_pragma_outcome_for_tests(PragmaOutcomeForTests::WalDegraded);
+        let result = open_with_tuning(
+            &path,
+            Durability::Relaxed,
+            tuning_for_ram(1024),
+            Instant::now() + Duration::from_secs(5),
+            true,
+        );
+        clear_pragma_outcome_for_tests();
+        match result {
+            Err(Error::Store {
+                operation,
+                reason,
+                code: None,
+                ..
+            }) => {
+                assert_eq!(operation, StoreOperation::ExecuteBatch);
+                assert!(reason.contains("WAL"), "{reason}");
+                assert!(reason.contains("delete"), "{reason}");
+            }
+            other => panic!("expected WAL Store error, got {other:?}"),
+        }
+
+        let conn = open_with_tuning(
+            &path,
+            Durability::Relaxed,
+            tuning_for_ram(1024),
+            Instant::now() + Duration::from_secs(5),
+            true,
+        )
+        .expect("subsequent open without failpoint must succeed");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", (), |row| row.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("wal"), "mode was {mode}");
+    }
+
+    #[test]
+    fn test_manager_new_reports_degraded_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        arm_pragma_outcome_for_tests(PragmaOutcomeForTests::WalDegraded);
+        let result = SqliteManager::new(dir.path(), Durability::Relaxed, None);
+        clear_pragma_outcome_for_tests();
+        match result {
+            Err(Error::CreateStore { reason }) => {
+                assert!(reason.contains("WAL"), "{reason}");
+                assert!(reason.contains("delete"), "{reason}");
+            }
+            Ok(_) => panic!("expected CreateStore WAL error, got Ok"),
+            Err(other) => {
+                panic!("expected CreateStore WAL error, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn test_stop_skips_checkpoint_when_effective_mode_is_not_wal() {
+        let manager = SqliteManager::default();
+        {
+            let conn = manager.admin_conn.lock().unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode=DELETE", (), |row| row.get(0))
+                .expect("switch journal mode");
+            assert!(mode.eq_ignore_ascii_case("delete"), "mode was {mode}");
+        }
+        manager
+            .stop()
+            .expect("stop with non-WAL mode must be best-effort");
     }
 }
