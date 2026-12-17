@@ -57,7 +57,7 @@ tracing = "0.1"
 ## Quick start
 
 ```rust,no_run
-use ave_actors_actor::{Actor, ActorContext, ActorPath, ActorRef, Handler, Message, Response, Event};
+use ave_actors_actor::{Actor, ActorContext, ActorPath, ActorRef, Handler, Message, Response};
 use ave_actors_actor::{ActorSystem, NotPersistentActor};
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
@@ -129,7 +129,7 @@ async fn main() {
 ## Lifecycle
 
 ```text
-pre_start → [message loop] → pre_stop → post_stop
+pre_start → [message loop] → pre_stop → stop children → post_stop
                 ↑ (on failure + Retry strategy)
             pre_restart
 ```
@@ -191,6 +191,11 @@ actor_ref.abort().await;
 process kill; descendants may still run cooperative cleanup. Prefer
 `ask_stop` for graceful termination.
 
+`Handler::handle_message` receives the sending actor's path as `sender`
+(propagated through lifecycle hooks, `ParentRef`, watch notifications and
+timers). External sends not associated with an actor use the empty path `/`
+(`ActorPath::is_empty()`).
+
 ---
 
 ## Routing
@@ -212,7 +217,8 @@ actor restarts.  Sinks are registered externally through [`ActorRef`] and
 processed in parallel.
 
 ```rust,ignore
-use ave_actors_actor::{Sink, SinkEntry, Subscriber};
+use std::time::Duration;
+use ave_actors_actor::{RetryPolicy, SinkEntry};
 
 let mut sink = actor_ref
     .register_sink("analytics", None)
@@ -220,7 +226,7 @@ let mut sink = actor_ref
 sink.add("logger", my_subscriber).expect("subscriber added");
 sink.add_entry(
     SinkEntry::new("filter", my_filtered_subscriber)
-        .filter(|e| e.is_critical())
+        .filter(|event| matches!(event, MyEvent::SomethingHappened))
         .retry(RetryPolicy::AtMost {
             max: 3,
             backoff: Duration::from_millis(100),
@@ -236,8 +242,9 @@ ctx.publish_filtered(|name| name.starts_with("ops"), MyEvent::SomethingHappened)
 ```
 
 `Subscriber<E>` is a trait with a single async `notify(&self, event: Arc<E>) -> Result<(), Error>`
-method.  Returning an `Err` triggers the sink's retry policy (if any) without
-stopping the actor.
+method. Returning an `Err` triggers the sink's retry policy (if any) without
+stopping the actor. Sinks can also be registered from inside actor code with
+`ActorContext::register_sink`.
 
 Repeated diagnostics are aggregated per sink and category/subscriber for one
 second. The first occurrence is logged immediately and a summary is emitted by

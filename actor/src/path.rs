@@ -159,7 +159,7 @@ impl ActorPath {
     }
 
     /// Returns the number of segments in this path (its depth).
-    pub fn level(&self) -> usize {
+    pub const fn level(&self) -> usize {
         self.level
     }
 
@@ -181,7 +181,7 @@ impl ActorPath {
     }
 
     /// Returns `true` if this path has no segments (e.g. parsed from `"/"`).
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.level == 0
     }
 
@@ -208,7 +208,7 @@ impl ActorPath {
     }
 
     /// Returns `true` if this path has exactly one segment, i.e. it is a direct child of the root scope.
-    pub fn is_top_level(&self) -> bool {
+    pub const fn is_top_level(&self) -> bool {
         self.level == 1
     }
 

@@ -218,7 +218,9 @@ New stores write an immutable coverage-0 baseline. Logs with events but no
 snapshot must provide `recovery_baseline()`: replay never starts from the
 live actor state. Metadata records a durable high-water mark and recovery
 rejects truncated suffixes or gaps in the retained range. `purge` rewrites a
-fresh coverage-0 baseline so the reset prefix remains recoverable.
+fresh coverage-0 baseline so the reset prefix remains recoverable. Call
+`snapshot_on_stop(ctx)` from `pre_stop` to snapshot the live state on shutdown;
+the store falls back to replaying pending events if it is not called.
 
 ---
 
@@ -227,9 +229,11 @@ fresh coverage-0 baseline so the reset prefix remains recoverable.
 Every record uses the versioned `AVE\x01` envelope and an AAD binding the
 record kind, store name, prefix, version and event sequence (snapshot
 coverage for snapshots). Records without this envelope are rejected instead
-of being decoded as unversioned payloads. Store prefixes are injective
-(`_` is escaped as `_u`), so there is no prefix fallback and no automatic
-adoption of data written under a different mapping.
+of being decoded as unversioned payloads. Store prefixes are injective:
+path segments are joined with `__`, `_` is escaped as `_u`, non-alphanumeric
+bytes as `_xHH`, and overlong prefixes keep a bounded head plus a 128-bit
+digest. Prefixes are non-empty ASCII `[A-Za-z0-9_-]` and may not contain `.`
+to avoid aliasing in flat keyspaces.
 
 **Compatibility break:** pre-`AVE\x01` records and legacy prefix mappings are
 not migrated or dual-read. Start with a fresh database/prefix, or export and
@@ -277,6 +281,9 @@ writes a unique generation on startup and verifies it on every mutating
 write. A displaced (older) store fails fast with a fencing error instead of
 interleaving events or purging somebody else's log. Restarting an actor
 re-adopts the prefix normally, so rolling restarts keep working.
+`DbManager::purge_scopes` wipes each scope atomically and rotates its fence
+generation in the same operation, so any live store owning that scope loses
+ownership and fails its next fenced write.
 
 Concurrent stores require an atomic `BatchWrite` implementation (including
 `CheckFence`, deletes and range deletes) and an atomic `State::compare_and_swap`.
@@ -323,19 +330,21 @@ All three backends implement `DbManager<C, S>` and can be swapped without changi
 Implement `DbManager`, `Collection`, and `State` from `ave_actors_store::database`:
 
 ```rust,ignore
-use ave_actors_store::database::{DbManager, Collection, State};
+use ave_actors_store::{
+    Error,
+    database::{Collection, DbManager, PurgeScope, State},
+};
 
 struct MyManager { /* ... */ }
 struct MyStore   { /* ... */ }
-
-use ave_actors_store::database::PurgeScope;
 
 impl DbManager<MyStore, MyStore> for MyManager {
     fn create_collection(&self, name: &str, prefix: &str) -> Result<MyStore, Error> { /* ... */ }
     fn create_state(&self, name: &str, prefix: &str)      -> Result<MyStore, Error> { /* ... */ }
     fn purge_scopes(&self, scopes: &[PurgeScope<'_>]) -> Result<(), Error> {
-        // Atomically wipe events, snapshots and metadata for every scope;
-        // the fence row stays so ownership is not silently transferred.
+        // Atomically wipe events, snapshots and metadata for every scope
+        // and rotate any existing fence generation in the same operation so
+        // live stores owning those scopes fail their next fenced write.
         for scope in scopes {
             self.wipe_scope(scope.store, scope.prefix)?;
         }
@@ -347,7 +356,11 @@ impl Collection for MyStore { /* ... */ }
 impl State for MyStore      { /* ... */ }
 ```
 
-Use the `test_store_trait!` macro from `ave_actors_store` to verify your implementation:
+Implement `DbManager::batch_writer` with an atomic `BatchWrite` handle when
+the backend supports concurrent stores; otherwise keep the sequential
+fallback and document that fencing requires the single-writer constructor.
+Use the `test_store_trait!` macro from `ave_actors_store` to verify your
+implementation (the macro expects the manager to implement `Default`):
 
 ```rust,ignore
 ave_actors_store::test_store_trait! {

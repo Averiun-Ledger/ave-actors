@@ -228,22 +228,22 @@ impl ActorMetrics {
     /// Registers all metrics into the supplied Prometheus registry.
     pub fn register_into(&self, registry: &mut Registry) {
         registry.register(
-            "ave_actors_actor_failed_total",
+            "ave_actors_actor_failed",
             "Total number of actor failures",
             self.actor_failed_total.clone(),
         );
         registry.register(
-            "ave_actors_actor_failed_detail_total",
+            "ave_actors_actor_failed_detail",
             "Per-actor failures, recorded only for actors opting in via detailed_metrics",
             self.actor_failed_detail_total.clone(),
         );
         registry.register(
-            "ave_actors_actor_restarted_total",
+            "ave_actors_actor_restarted",
             "Total number of actor restarts",
             self.actor_restarted_total.clone(),
         );
         registry.register(
-            "ave_actors_actor_messages_processed_total",
+            "ave_actors_actor_messages_processed",
             "Total number of messages processed by actors",
             self.actor_messages_processed_total.clone(),
         );
@@ -263,42 +263,42 @@ impl ActorMetrics {
             self.actor_active.clone(),
         );
         registry.register(
-            "ave_actors_actor_mailbox_full_total",
+            "ave_actors_actor_mailbox_full",
             "Total number of mailbox-full events",
             self.actor_mailbox_full_total.clone(),
         );
         registry.register(
-            "ave_actors_actor_mailbox_full_detail_total",
+            "ave_actors_actor_mailbox_full_detail",
             "Per-actor mailbox-full events, opt-in via detailed_metrics",
             self.actor_mailbox_full_detail_total.clone(),
         );
         registry.register(
-            "ave_actors_actor_mailbox_dropped_total",
+            "ave_actors_actor_mailbox_dropped",
             "Total number of messages dropped from mailboxes",
             self.actor_mailbox_dropped_total.clone(),
         );
         registry.register(
-            "ave_actors_actor_mailbox_dropped_detail_total",
+            "ave_actors_actor_mailbox_dropped_detail",
             "Per-actor mailbox drops, opt-in via detailed_metrics",
             self.actor_mailbox_dropped_detail_total.clone(),
         );
         registry.register(
-            "ave_actors_sink_events_dropped_total",
+            "ave_actors_sink_events_dropped",
             "Total number of sink events dropped",
             self.sink_events_dropped_total.clone(),
         );
         registry.register(
-            "ave_actors_sink_events_dropped_detail_total",
+            "ave_actors_sink_events_dropped_detail",
             "Per-actor sink drops, opt-in via detailed_metrics",
             self.sink_events_dropped_detail_total.clone(),
         );
         registry.register(
-            "ave_actors_sink_delivery_failures_total",
+            "ave_actors_sink_delivery_failures",
             "Total number of sink delivery failures",
             self.sink_delivery_failures_total.clone(),
         );
         registry.register(
-            "ave_actors_sink_delivery_failures_detail_total",
+            "ave_actors_sink_delivery_failures_detail",
             "Per-actor delivery failures, opt-in via detailed_metrics",
             self.sink_delivery_failures_detail_total.clone(),
         );

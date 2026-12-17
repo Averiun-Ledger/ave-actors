@@ -592,7 +592,7 @@ struct AbortOnDropJoinHandle {
 }
 
 impl AbortOnDropJoinHandle {
-    fn new(handle: JoinHandle<()>) -> Self {
+    const fn new(handle: JoinHandle<()>) -> Self {
         Self {
             inner: Some(handle),
         }
@@ -700,21 +700,25 @@ impl<E: Event> SubDelivery<E> {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.detached.load(Ordering::Acquire) {
-            return DeliveryAttempt::Detached;
-        }
-        let Some(sender) = state.sender.as_ref() else {
-            return DeliveryAttempt::Closed;
-        };
-        match sender.try_send(event) {
-            Ok(()) => DeliveryAttempt::Sent,
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                DeliveryAttempt::Full
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                DeliveryAttempt::Closed
-            }
-        }
+        let attempt =
+            if self.detached.load(Ordering::Acquire) {
+                DeliveryAttempt::Detached
+            } else {
+                state.sender.as_ref().map_or(
+                    DeliveryAttempt::Closed,
+                    |sender| match sender.try_send(event) {
+                        Ok(()) => DeliveryAttempt::Sent,
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(
+                            _,
+                        )) => DeliveryAttempt::Full,
+                        Err(
+                            tokio::sync::mpsc::error::TrySendError::Closed(_),
+                        ) => DeliveryAttempt::Closed,
+                    },
+                )
+            };
+        drop(state);
+        attempt
     }
 
     /// Marks the subscriber as intentionally removed and releases its sender.
@@ -760,9 +764,9 @@ impl<E: Event> SinkInner<E> {
     fn abort_and_close(&self) {
         self.clean.store(false, Ordering::SeqCst);
         drop(self.sender.lock().unwrap_or_else(|e| e.into_inner()).take());
-        if let Some(worker) =
-            self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
+        let worker =
+            self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(worker) = worker {
             worker.abort();
         }
         let drained: Vec<ActiveSub<E>> = self
@@ -1561,18 +1565,16 @@ impl<E: Event> Sink<E> {
     /// does not mark the sink unclean; in-flight dispatcher snapshots skip
     /// the detached entries and their diagnostic limiter state is discarded.
     pub fn clear(&mut self) {
-        let drained: Vec<ActiveSub<E>> = {
-            let mut entries = self
-                .inner
-                .entries
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let drained: Vec<ActiveSub<E>> = entries.drain(..).collect();
-            for active in &drained {
-                active.delivery.detach();
-            }
-            drained
-        };
+        let drained: Vec<ActiveSub<E>> = self
+            .inner
+            .entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for active in &drained {
+            active.delivery.detach();
+        }
         for active in drained {
             self.inner
                 .limiter

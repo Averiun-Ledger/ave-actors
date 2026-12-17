@@ -31,7 +31,10 @@ use ave_actors_store::{
 };
 
 fn main() -> Result<(), ave_actors_store::Error> {
-    let path = std::env::temp_dir().join("ave-actors-sqlite-docs");
+    let path = std::env::temp_dir().join(format!(
+        "ave-actors-sqlite-docs-{}",
+        std::process::id()
+    ));
     let manager = SqliteManager::new(
         &path,
         Durability::Relaxed,
@@ -49,6 +52,10 @@ fn main() -> Result<(), ave_actors_store::Error> {
     State::put(&mut state, b"snapshot-v1")?;
     assert_eq!(State::get(&state)?, b"snapshot-v1");
 
+    drop(state);
+    drop(events);
+    drop(manager);
+    let _ = std::fs::remove_dir_all(&path);
     Ok(())
 }
 ```
@@ -73,10 +80,10 @@ pub fn new(
 ) -> Result<SqliteManager, Error>
 ```
 
-- Receives a directory path, a durability level, and an optional machine sizing profile.
+- Receives a directory path, a durability level, and an optional machine sizing profile (auto-detected from the host when `None`).
 - Creates the directory if needed and opens `<path>/database.db`.
 - Returns a configured `SqliteManager`.
-- Returns `Error::CreateStore` if the directory or database cannot be created.
+- Returns `Error::CreateStore` if the directory or database cannot be created, or `Error::InvalidConfiguration` if a custom `MachineSpec` is invalid.
 
 ### `DbManager::create_collection`
 
@@ -86,13 +93,15 @@ fn create_collection(&self, identifier: &str, prefix: &str) -> Result<SqliteColl
 
 - Receives the SQLite table name and the logical prefix used to isolate one actor's keys.
 - Returns a `SqliteCollection` implementing `Collection`.
-- Returns `Error::CreateStore` if the table name is invalid or the table cannot be created.
+- Returns `Error::CreateStore` if the table name or prefix is invalid, the manager is shutting down, or the table cannot be created.
 
 SQLite identifiers are validated with this pattern:
 
 ```text
 [A-Za-z_][A-Za-z0-9_]*
 ```
+
+Prefixes must be non-empty and must not contain `.` (flat keyspaces use `.` to join prefix and key).
 
 ### `DbManager::create_state`
 
@@ -102,7 +111,7 @@ fn create_state(&self, identifier: &str, prefix: &str) -> Result<SqliteCollectio
 
 - Receives the SQLite table name and the prefix used to isolate one actor's snapshot.
 - Returns a `SqliteCollection` implementing `State`.
-- Returns `Error::CreateStore` if the table name is invalid or the table cannot be created.
+- Returns `Error::CreateStore` if the table name or prefix is invalid, the manager is shutting down, or the table cannot be created.
 
 ## `Collection` operations
 
@@ -128,15 +137,17 @@ fn create_state(&self, identifier: &str, prefix: &str) -> Result<SqliteCollectio
 
 | Error | Meaning |
 |---|---|
-| `Error::CreateStore` | The manager, directory, or table could not be created |
+| `Error::CreateStore` | The manager, directory, prefix, or table could not be created |
 | `Error::EntryNotFound` | The requested event or snapshot does not exist |
-| `Error::Get` | A read failed for an existing logical key |
-| `Error::Store` | A backend operation failed, such as insert, delete, purge, or WAL maintenance |
+| `Error::Get` | A read failed for an existing logical key; `code` preserves the SQLite extended result code when available |
+| `Error::Store` | A backend operation failed, such as insert, delete, purge, or WAL maintenance; `code` carries the SQLite result code when available |
+| `Error::InvalidConfiguration` | A custom `MachineSpec` is outside the accepted limits |
 
 ## Behavior notes
 
 - Collections are ordered lexicographically by key. Zero-padded sequence numbers are recommended if keys represent event numbers.
 - Chunked iterators take no snapshot: each chunk uses a fresh connection, so concurrent writes mid-scan may duplicate or skip rows. Only iterate quiescent stores (recovery) or tolerate it.
-- Event rows are addressed as (`prefix`, `sn`); the `prefix.key` notation elsewhere means the same pair. (The store's *derived* default prefix itself uses `__` separators, e.g. `user__a__counter`.)
+- Event rows are addressed as (`prefix`, `sn`); the `prefix.key` notation elsewhere means the same pair. (The store's *derived* default prefix itself uses `__` separators, e.g. `user__a__counter`, with `_` escaped as `_u`.)
 - Encryption covers values only; `prefix` and `sn` stay in plaintext (actor namespaces and volumes are observable metadata).
 - All store handles share a bounded connection pool sized from the host (1× vCPU clamped 4–16, then capped so pooled page caches stay within 6% of RAM), plus one administrative connection for maintenance; checkout waits up to 5s and then fails instead of blocking forever, and idle connections above half the pool are closed on return. Multi-write batches run in a single `BEGIN IMMEDIATE…COMMIT` transaction.
+- `SqliteManager::new` verifies that the effective SQLite journal mode is WAL before returning; a degraded mode fails loudly. On manager stop (normally invoked by the store lifecycle when the last owner is dropped), the pool drains and `PRAGMA wal_checkpoint(TRUNCATE)` runs only if the effective mode is still WAL; otherwise a warning is logged and the checkpoint is skipped.

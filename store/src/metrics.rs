@@ -108,7 +108,7 @@ impl StoreMetrics {
     /// Registers all metrics into the supplied Prometheus registry.
     pub fn register_into(&self, registry: &mut Registry) {
         registry.register(
-            "ave_actors_store_errors_total",
+            "ave_actors_store_errors",
             "Total number of store errors",
             self.store_errors_total.clone(),
         );

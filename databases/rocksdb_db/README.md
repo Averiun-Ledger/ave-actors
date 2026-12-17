@@ -31,12 +31,15 @@ use ave_actors_store::{
 };
 
 fn main() -> Result<(), ave_actors_store::Error> {
-    let path = std::env::temp_dir().join("ave-actors-rocksdb-docs");
+    let path = std::env::temp_dir().join(format!(
+        "ave-actors-rocksdb-docs-{}",
+        std::process::id()
+    ));
     let manager = RocksDbManager::new(
         &path,
         Durability::Relaxed,
         Some(MachineSpec::Profile(MachineProfile::Medium)),
-    )?;;
+    )?;
 
     let mut events = manager.create_collection("events", "actor-1")?;
     Collection::put(&mut events, "00000000000000000001", b"event-1")?;
@@ -49,6 +52,10 @@ fn main() -> Result<(), ave_actors_store::Error> {
     State::put(&mut state, b"snapshot-v1")?;
     assert_eq!(State::get(&state)?, b"snapshot-v1");
 
+    drop(state);
+    drop(events);
+    drop(manager);
+    let _ = std::fs::remove_dir_all(&path);
     Ok(())
 }
 ```
@@ -73,10 +80,10 @@ pub fn new(
 ) -> Result<RocksDbManager, Error>
 ```
 
-- Receives a database directory, a durability level, and an optional machine sizing profile.
+- Receives a database directory, a durability level, and an optional machine sizing profile (auto-detected from the host when `None`).
 - Creates the directory if needed and opens all existing column families.
 - Returns a configured `RocksDbManager`.
-- Returns `Error::CreateStore` if the directory or database cannot be created.
+- Returns `Error::CreateStore` if the directory or database cannot be created, or `Error::InvalidConfiguration` if a custom `MachineSpec` is invalid.
 
 ### `DbManager::create_collection`
 
@@ -86,7 +93,7 @@ fn create_collection(&self, name: &str, prefix: &str) -> Result<RocksDbStore, Er
 
 - Receives the column family name and the logical prefix used to isolate one actor's event keys.
 - Returns a `RocksDbStore` implementing `Collection`.
-- Returns `Error::CreateStore` if the column family cannot be created.
+- Returns `Error::CreateStore` if the prefix is invalid (empty or contains `.`) or the column family cannot be created.
 
 ### `DbManager::create_state`
 
@@ -96,7 +103,7 @@ fn create_state(&self, name: &str, prefix: &str) -> Result<RocksDbStore, Error>
 
 - Receives the column family name and the prefix used to isolate one actor's snapshot.
 - Returns a `RocksDbStore` implementing `State`.
-- Returns `Error::CreateStore` if the column family cannot be created.
+- Returns `Error::CreateStore` if the prefix is invalid or the column family cannot be created.
 
 ## `Collection` operations
 
@@ -122,17 +129,19 @@ fn create_state(&self, name: &str, prefix: &str) -> Result<RocksDbStore, Error>
 
 | Error | Meaning |
 |---|---|
-| `Error::CreateStore` | The manager, directory, or column family could not be created |
+| `Error::CreateStore` | The manager, directory, prefix, or column family could not be created |
 | `Error::EntryNotFound` | The requested event or snapshot does not exist |
 | `Error::Get` | A read failed for an existing logical key |
 | `Error::Store` | A backend operation failed, such as column family access, write, delete, purge, or flush |
+| `Error::InvalidConfiguration` | A custom `MachineSpec` is outside the accepted limits |
 
 ## Behavior notes
 
 - Collections are ordered lexicographically by key. Zero-padded sequence numbers are recommended if keys represent event numbers.
-- Collection keys are stored as `prefix.key`; state values use the exact `prefix` as their key. (The store's *derived* default prefix itself uses `__` separators, e.g. `user__a__counter`; the `.` here joins that prefix with the event key.)
-- Do not share one column family between prefixes where one is a prefix of another (`a` vs `a.b`): range operations alias them. The store validates prefixes; direct backend users must enforce this.
+- Collection keys are stored as `prefix.key`; state values use the exact `prefix` as their key. (The store's *derived* default prefix itself uses `__` separators, e.g. `user__a__counter`, with `_` escaped as `_u`; the `.` here joins that prefix with the event key.)
+- Prefixes must be non-empty and cannot contain `.`; `create_collection`/`create_state` reject invalid prefixes. This avoids alias ranges in the flat `prefix.key` keyspace.
 - Iterators are bounded to the collection prefix but do not take an engine snapshot: concurrent writes during iteration may show duplicates, gaps, or phantom keys. Only iterate quiescent stores (recovery) or tolerate it. `get_by_range` uses a snapshot and skips by key identity.
 - `Durability::Sync` enables synchronous writes through RocksDB `WriteOptions::set_sync(true)`.
+- Fence checks and writes for the same store prefix serialize through a per-prefix lock; different prefixes retain RocksDB write concurrency. Fencing is local to the process and directory lock (no `TransactionDB` or distributed fencing).
 - `RocksDbManager::stop()` flushes the WAL and then flushes each column family memtable. The file lock is freed only after every `RocksDbStore` and iterator is dropped: drop all handles before reopening the same path.
 - Encryption covers values only; `prefix` and event keys stay in plaintext (actor namespaces and volumes are observable metadata).

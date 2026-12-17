@@ -576,7 +576,7 @@ fn apply_tuning(
     write_buffer_manager
 }
 
-fn memory_budget_bytes(ram_mb: u64) -> u64 {
+const fn memory_budget_bytes(ram_mb: u64) -> u64 {
     // Saturating arithmetic: `Custom { ram_mb: u64::MAX }` must not wrap.
     ram_mb.saturating_mul(1024 * 1024).saturating_mul(5) / 100
 }
@@ -1222,7 +1222,7 @@ impl Collection for RocksDbStore {
             // range. This lets the backend delete only this actor's entries.
             debug!(cf = %self.name, "Purging collection with range delete");
             self.store
-                .delete_range_cf_opt(&handle, start.clone(), end.clone(), &wopts)
+                .delete_range_cf_opt(&handle, start, end, &wopts)
                 .map_err(|e| {
                     error!(cf = %self.name, error = %e, "Failed to purge collection");
                     Error::Store {
@@ -1412,7 +1412,7 @@ impl Collection for RocksDbStore {
             end_key.push(0x00);
             debug!(cf = %self.name, "Deleting collection range");
             self.store
-                .delete_range_cf_opt(&handle, start_key.clone(), end_key.clone(), &wopts)
+                .delete_range_cf_opt(&handle, start_key, end_key, &wopts)
                 .map_err(|e| {
                     error!(cf = %self.name, error = %e, "Failed to delete collection range");
                     Error::Store {

@@ -81,7 +81,7 @@ impl TimerKey {
 /// A delivery captures one `Arc<TimerShared>` instead of four separately
 /// cloned `Arc` fields and lock tokens. Active keys and cancellation notices
 /// are guarded by one mutex; heap/cancelled bookkeeping lives in the scheduler.
-pub(crate) struct TimerShared {
+pub struct TimerShared {
     running: AtomicBool,
     epoch: AtomicU64,
     active: Mutex<HashSet<TimerKey>>,
@@ -592,6 +592,8 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
                 to_fire.push(entry);
             }
         }
+        drop(active);
+        drop(heaps);
     }
 
     for entry in to_fire {
@@ -631,6 +633,8 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
             if !still_active {
                 active.remove(&entry.key);
             }
+            drop(active);
+            drop(heaps);
             still_active
         };
         if !still_active {

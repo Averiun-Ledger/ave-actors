@@ -36,11 +36,11 @@ tokio::task_local! {
     static CURRENT_SENDER_PATH: ActorPath;
 }
 
-pub(crate) fn current_sender_path() -> Option<ActorPath> {
+pub fn current_sender_path() -> Option<ActorPath> {
     CURRENT_SENDER_PATH.try_with(Clone::clone).ok()
 }
 
-pub(crate) async fn with_sender_path<F>(path: ActorPath, future: F) -> F::Output
+pub async fn with_sender_path<F>(path: ActorPath, future: F) -> F::Output
 where
     F: std::future::Future,
 {
@@ -189,6 +189,7 @@ impl SpawnedTasks {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.aborts.is_empty() {
                 state.closing = false;
+                drop(state);
                 return;
             }
         }
@@ -551,7 +552,7 @@ where
         Ok(ParentRef::new(actor_ref, notifier, self.stop.clone()))
     }
 
-    pub(crate) async fn stop_children(&mut self) {
+    pub(crate) async fn stop_children(&self) {
         // Child registrations live in SystemRef's indexed hierarchy; snapshot
         // them here so no per-child watcher task or queued notification is
         // needed to forget terminated children.

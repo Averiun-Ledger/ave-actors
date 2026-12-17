@@ -1296,7 +1296,10 @@ fn pragma_outcome_for_tests(
             Some(Err(PragmaError::Sqlite(SqliteError::SqliteFailure(
                 rusqlite::ffi::Error {
                     code: rusqlite::ffi::ErrorCode::DatabaseBusy,
-                    extended_code: rusqlite::ffi::SQLITE_BUSY,
+                    extended_code: std::num::NonZero::new(
+                        rusqlite::ffi::SQLITE_BUSY,
+                    )
+                    .expect("SQLITE_BUSY must be non-zero"),
                 },
                 Some("injected DatabaseBusy".to_owned()),
             ))))
@@ -3507,7 +3510,8 @@ mod sqlite_code_tests {
         let busy = SqliteError::SqliteFailure(
             FfiError {
                 code: ErrorCode::DatabaseBusy,
-                extended_code: 5,
+                extended_code: std::num::NonZero::new(5)
+                    .expect("5 must be non-zero"),
             },
             None,
         );
@@ -3536,7 +3540,10 @@ mod sqlite_code_tests {
         let busy = SqliteError::SqliteFailure(
             FfiError {
                 code: ErrorCode::DatabaseBusy,
-                extended_code: rusqlite::ffi::SQLITE_BUSY,
+                extended_code: std::num::NonZero::new(
+                    rusqlite::ffi::SQLITE_BUSY,
+                )
+                .expect("SQLITE_BUSY must be non-zero"),
             },
             None,
         );
@@ -3551,7 +3558,10 @@ mod sqlite_code_tests {
         let corrupt = SqliteError::SqliteFailure(
             FfiError {
                 code: ErrorCode::DatabaseCorrupt,
-                extended_code: rusqlite::ffi::SQLITE_CORRUPT,
+                extended_code: std::num::NonZero::new(
+                    rusqlite::ffi::SQLITE_CORRUPT,
+                )
+                .expect("SQLITE_CORRUPT must be non-zero"),
             },
             None,
         );
@@ -3578,7 +3588,10 @@ mod sqlite_code_tests {
             SqliteError::SqliteFailure(
                 FfiError {
                     code: ErrorCode::DatabaseBusy,
-                    extended_code: rusqlite::ffi::SQLITE_BUSY,
+                    extended_code: std::num::NonZero::new(
+                        rusqlite::ffi::SQLITE_BUSY,
+                    )
+                    .expect("SQLITE_BUSY must be non-zero"),
                 },
                 None,
             ),

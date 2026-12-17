@@ -12,9 +12,9 @@ keywords.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-ave-actors-store = { workspace = true }
+ave-actors-store = { workspace = true, optional = true }
 rocksdb = { version = "0.25.0", features = ["multi-threaded-cf"], optional = true }
-tracing = { workspace = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 ave-actors-rocksdb = { path = ".", features = ["rocksdb"] }
@@ -27,5 +27,5 @@ name = "backend"
 harness = false
 
 [features]
-rocksdb = ["dep:rocksdb"]
+rocksdb = ["dep:rocksdb", "dep:ave-actors-store", "dep:tracing"]
 export-rocksdb = ["rocksdb"]

@@ -145,7 +145,7 @@ impl Write for LimitedVecWriter<'_> {
 struct EventKey([u8; 20]);
 
 impl EventKey {
-    fn new(mut sequence: u64) -> Self {
+    const fn new(mut sequence: u64) -> Self {
         let mut buf = [b'0'; 20];
         let mut index = 20;
         while sequence > 0 {
@@ -600,8 +600,9 @@ where
     ) -> Result<(), ActorError> {
         let new_state = Self::apply(self.state(), &event)?;
 
-        let store = ctx.cached_child::<Store<Self>>("store").await?;
-        let response = store
+        let response = ctx
+            .cached_child::<Store<Self>>("store")
+            .await?
             .ask(StoreCommand::Persist {
                 event: Arc::new(event),
                 state: Arc::clone(&new_state),
@@ -643,8 +644,8 @@ where
         state: Arc<Self::State>,
         ctx: &mut ActorContext<Self>,
     ) -> Result<(), ActorError> {
-        let store = ctx.cached_child::<Store<Self>>("store").await?;
-        store
+        ctx.cached_child::<Store<Self>>("store")
+            .await?
             .ask(StoreCommand::Snapshot(state))
             .await
             .map_err(|e| actor_store_error(StoreOperation::Snapshot, e))?;
@@ -661,8 +662,8 @@ where
         &self,
         ctx: &mut ActorContext<Self>,
     ) -> Result<(), ActorError> {
-        let store = ctx.cached_child::<Store<Self>>("store").await?;
-        store
+        ctx.cached_child::<Store<Self>>("store")
+            .await?
             .ask(StoreCommand::SnapshotIfNeeded(self.state()))
             .await
             .map_err(|e| actor_store_error(StoreOperation::Snapshot, e))?;
@@ -1597,16 +1598,10 @@ where
             crypto,
         )?;
 
-        match borsh::from_slice::<StoreMetadata>(&bytes) {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(new_error) => {
-                match borsh::from_slice::<StoreMetadataV1>(&bytes) {
-                    Ok(legacy) => Ok(Some(StoreMetadata {
-                        next_event_index: legacy.next_event_index,
-                        state_counter: legacy.state_counter,
-                        purged: false,
-                    })),
-                    Err(_) => {
+        borsh::from_slice::<StoreMetadata>(&bytes).map_or_else(
+            |new_error| {
+                borsh::from_slice::<StoreMetadataV1>(&bytes).map_or_else(
+                    |_| {
                         error!(error = %new_error, "Can't decode metadata: incompatible format");
                         Err(store_error(
                             StoreOperation::DecodeMetadata,
@@ -1614,10 +1609,18 @@ where
                                 "Metadata format is incompatible: {new_error}"
                             ),
                         ))
-                    }
-                }
-            }
-        }
+                    },
+                    |legacy| {
+                        Ok(Some(StoreMetadata {
+                            next_event_index: legacy.next_event_index,
+                            state_counter: legacy.state_counter,
+                            purged: false,
+                        }))
+                    },
+                )
+            },
+            |metadata| Ok(Some(metadata)),
+        )
     }
 
     /// Overwrites the fencing generation with `id`, adopting ownership of

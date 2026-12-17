@@ -133,7 +133,7 @@ fn metric_sample(
 fn sink_failure_count(harness: &Harness, sink_name: &str) -> f64 {
     metric_sample(
         &harness.metrics_text(),
-        "ave_actors_sink_delivery_failures_total_total{",
+        "ave_actors_sink_delivery_failures_total{",
         &[
             ("actor_type", std::any::type_name::<SinkOwner>()),
             ("sink_name", sink_name),
@@ -2737,7 +2737,7 @@ async fn send_metric_messages<A>(
 fn processed_count<A>(body: &str) -> f64 {
     metric_sample(
         body,
-        "ave_actors_actor_messages_processed_total_total{",
+        "ave_actors_actor_messages_processed_total{",
         &[
             ("actor_type", std::any::type_name::<A>()),
             ("kind", "ask"),

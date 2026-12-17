@@ -33,13 +33,15 @@ fn worker_error(
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "non-string panic payload".to_owned()
-    }
+    payload.downcast_ref::<&str>().map_or_else(
+        || {
+            payload.downcast_ref::<String>().map_or_else(
+                || "non-string panic payload".to_owned(),
+                Clone::clone,
+            )
+        },
+        |message| (*message).to_owned(),
+    )
 }
 
 enum WorkerCommand<A>
@@ -52,7 +54,7 @@ where
     Shutdown,
 }
 
-fn command_operation<A>(command: &WorkerCommand<A>) -> StoreOperation
+const fn command_operation<A>(command: &WorkerCommand<A>) -> StoreOperation
 where
     A: PersistentActor,
     A::Event: BorshSerialize + BorshDeserialize,
@@ -460,29 +462,37 @@ where
                 return;
             }
 
-            let executed = if let Some(store) = engine.as_mut() {
-                std::panic::catch_unwind(AssertUnwindSafe(
-                    || -> WorkerResult<A> {
-                        match command {
-                            WorkerCommand::Command(command) => {
-                                store.execute(command)
+            let executed = engine.as_mut().map_or_else(
+                || {
+                    Ok(Err(worker_error(
+                        operation,
+                        "store engine is shut down",
+                    )))
+                },
+                |store| {
+                    std::panic::catch_unwind(AssertUnwindSafe(
+                        || -> WorkerResult<A> {
+                            match command {
+                                WorkerCommand::Command(command) => {
+                                    store.execute(command)
+                                }
+                                WorkerCommand::SnapshotIfNeeded => store
+                                    .snapshot_if_needed()
+                                    .map(|_| StoreResponse::None)
+                                    .map_err(|error| {
+                                        super::actor_store_error_from(
+                                            StoreOperation::Snapshot,
+                                            &error,
+                                        )
+                                    }),
+                                WorkerCommand::Shutdown => {
+                                    Ok(StoreResponse::None)
+                                }
                             }
-                            WorkerCommand::SnapshotIfNeeded => store
-                                .snapshot_if_needed()
-                                .map(|_| StoreResponse::None)
-                                .map_err(|error| {
-                                    super::actor_store_error_from(
-                                        StoreOperation::Snapshot,
-                                        &error,
-                                    )
-                                }),
-                            WorkerCommand::Shutdown => Ok(StoreResponse::None),
-                        }
-                    },
-                ))
-            } else {
-                Ok(Err(worker_error(operation, "store engine is shut down")))
-            };
+                        },
+                    ))
+                },
+            );
 
             match executed {
                 Ok(result) => {

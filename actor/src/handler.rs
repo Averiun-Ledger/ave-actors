@@ -36,7 +36,7 @@ impl fmt::Debug for TimerDelivery {
 }
 
 impl TimerDelivery {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         instance: ActorInstanceId,
         epoch: u64,
         key: TimerKey,
@@ -380,17 +380,23 @@ impl<A> HandleHelper<A>
 where
     A: Actor + Handler<A>,
 {
+    #[cfg(not(feature = "prometheus"))]
+    pub(crate) const fn new(
+        sender: MailboxSender<A>,
+        strategy: OverflowStrategy,
+    ) -> Self {
+        Self { sender, strategy }
+    }
+
+    #[cfg(feature = "prometheus")]
     pub(crate) fn new(
         sender: MailboxSender<A>,
         strategy: OverflowStrategy,
-        #[cfg(feature = "prometheus")] path: ActorPath,
-        #[cfg(feature = "prometheus")] scope: Arc<str>,
-        #[cfg(feature = "prometheus")] actor_type: Arc<str>,
-        #[cfg(feature = "prometheus")] metrics: Option<
-            Arc<crate::metrics::ActorMetrics>,
-        >,
+        path: ActorPath,
+        scope: Arc<str>,
+        actor_type: Arc<str>,
+        metrics: Option<Arc<crate::metrics::ActorMetrics>>,
     ) -> Self {
-        #[cfg(feature = "prometheus")]
         let detail =
             metrics
                 .as_ref()
@@ -403,13 +409,9 @@ where
         Self {
             sender,
             strategy,
-            #[cfg(feature = "prometheus")]
             scope,
-            #[cfg(feature = "prometheus")]
             actor_type,
-            #[cfg(feature = "prometheus")]
             metrics,
-            #[cfg(feature = "prometheus")]
             detail,
         }
     }

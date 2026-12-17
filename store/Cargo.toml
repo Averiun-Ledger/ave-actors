@@ -16,7 +16,8 @@ ave-actors-actor = { workspace = true }
 async-trait = { workspace = true }
 borsh = { workspace = true }
 chacha20poly1305 = "0.11.0"
-getrandom = "0.4"
+# random-detached (via pinned memsecurity) pins getrandom =0.4.3.
+getrandom = "0.4.3"
 prometheus-client = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }

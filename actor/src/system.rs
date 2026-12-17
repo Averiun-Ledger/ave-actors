@@ -310,7 +310,7 @@ impl Drop for SystemLifecycle {
 }
 
 /// Shared shutdown completion state owned by [`SystemRunner`].
-pub(crate) struct SystemShutdown {
+pub struct SystemShutdown {
     completion: watch::Receiver<Option<ShutdownReason>>,
     lifecycle: Arc<SystemLifecycle>,
     #[cfg(test)]
@@ -889,11 +889,11 @@ impl SystemRef {
         name: &str,
     ) {
         let key = (path.clone(), instance);
-        let mut remove_entry = false;
-        if let Some(mut names) = self.actor_names.get_mut(&key) {
-            names.retain(|current| current != name);
-            remove_entry = names.is_empty();
-        }
+        let remove_entry =
+            self.actor_names.get_mut(&key).is_some_and(|mut names| {
+                names.retain(|current| current != name);
+                names.is_empty()
+            });
         if remove_entry {
             self.actor_names
                 .remove_if(&key, |_, value| value.is_empty());
@@ -922,11 +922,13 @@ impl SystemRef {
     ) {
         let key = (watcher_path.clone(), watcher_instance);
         let target = (target_path.clone(), target_instance);
-        let mut remove_entry = false;
-        if let Some(mut targets) = self.watcher_targets.get_mut(&key) {
-            targets.remove(&target);
-            remove_entry = targets.is_empty();
-        }
+        let remove_entry =
+            self.watcher_targets
+                .get_mut(&key)
+                .is_some_and(|mut targets| {
+                    targets.remove(&target);
+                    targets.is_empty()
+                });
         if remove_entry {
             self.watcher_targets
                 .remove_if(&key, |_, value| value.is_empty());
@@ -1161,13 +1163,12 @@ impl SystemRef {
         let mut index_new = false;
         let outcome = {
             let mut entries = self.watchers.entry(target.clone()).or_default();
-            if let Some(existing) = entries.iter_mut().find(|entry| {
-                entry.watcher_path == watcher_path
-                    && entry.watcher_instance == watcher_instance
-            }) {
-                if existing.target_instance == target_instance {
-                    Ok(())
-                } else {
+            let outcome = if let Some(existing) =
+                entries.iter_mut().find(|entry| {
+                    entry.watcher_path == watcher_path
+                        && entry.watcher_instance == watcher_instance
+                }) {
+                if existing.target_instance != target_instance {
                     let old_target = existing.target_instance;
                     existing.target_instance = target_instance;
                     existing.notify = notify;
@@ -1178,8 +1179,8 @@ impl SystemRef {
                         watcher_instance,
                     ));
                     index_new = true;
-                    Ok(())
                 }
+                Ok(())
             } else {
                 // Drop stale entries from older incarnations of the same
                 // watcher path watching this target incarnation.
@@ -1219,7 +1220,9 @@ impl SystemRef {
                     index_new = true;
                     Ok(())
                 }
-            }
+            };
+            drop(entries);
+            outcome
         };
         for (target_path, target_instance, watcher_path, watcher_instance) in
             deindex
