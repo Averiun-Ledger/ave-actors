@@ -65,8 +65,9 @@ pub enum BatchOp<'a> {
 /// snapshot and metadata stores named `store`.
 ///
 /// Mirrors what [`Collection`]/[`State`] `purge` deletes for a single
-/// actor, across several at once. Fence rows are left alone, like
-/// `purge` does.
+/// actor, across several at once. The fence row, when present, is rotated
+/// to a fresh generation in the same atomic operation so any live `Store`
+/// owning the scope loses ownership and fails its next fenced write.
 #[derive(Debug, Clone, Copy)]
 pub struct PurgeScope<'a> {
     /// Backend store base name (e.g. `"store"` for
@@ -74,6 +75,27 @@ pub struct PurgeScope<'a> {
     pub store: &'a str,
     /// Key prefix scoping the actor subtree.
     pub prefix: &'a str,
+}
+
+/// Returns a Borsh-encoded fence generation guaranteed to differ from
+/// `current`.
+///
+/// Used by [`DbManager::purge_scopes`] to invalidate live store ownership
+/// atomically. The result is a Borsh-encoded `u64`, matching the fence values
+/// written by the store engine.
+pub fn rotate_fence_generation(current: Option<&[u8]>) -> Vec<u8> {
+    let current_id =
+        current.and_then(|bytes| borsh::from_slice::<u64>(bytes).ok());
+    let mut next = crate::store::fresh_generation();
+    if Some(next) == current_id {
+        next = next.wrapping_add(1);
+    }
+    let bytes = next.to_le_bytes().to_vec();
+    if current.is_some_and(|value| value == bytes.as_slice()) {
+        next.wrapping_add(1).to_le_bytes().to_vec()
+    } else {
+        bytes
+    }
 }
 
 /// Validates a key prefix for backends that namespace keys.
@@ -168,9 +190,11 @@ where
     /// including across crashes).
     ///
     /// Same coverage as per-actor `purge`: event, snapshot and metadata
-    /// rows under each scope, fence rows untouched. Used when several
-    /// actors die together (e.g. governance deletion) so no crash
-    /// window leaves half of them wiped.
+    /// rows under each scope are removed and any existing fence row is
+    /// rotated to a fresh generation in the same atomic operation, so a live
+    /// store owning that scope fails its next fenced write. Used when several
+    /// actors die together (e.g. governance deletion) so no crash window
+    /// leaves half of them wiped.
     fn purge_scopes(&self, scopes: &[PurgeScope<'_>]) -> Result<(), Error>;
 }
 

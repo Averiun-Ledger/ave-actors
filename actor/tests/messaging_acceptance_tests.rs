@@ -1880,6 +1880,207 @@ async fn retry_larger_configured_target_timeout_allows_completion() {
     harness.shutdown().await;
 }
 
+#[derive(Clone)]
+struct GatedRetryTarget {
+    attempts: Arc<AtomicUsize>,
+    open: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<Notify>,
+}
+
+impl GatedRetryTarget {
+    fn new() -> Self {
+        Self {
+            attempts: Arc::new(AtomicUsize::new(0)),
+            open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            release: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl NotPersistentActor for GatedRetryTarget {}
+
+#[async_trait]
+impl Actor for GatedRetryTarget {
+    type Message = RetryTargetMessage;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("GatedRetryTarget", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for GatedRetryTarget {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _message: RetryTargetMessage,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        while !self.open.load(Ordering::SeqCst) {
+            let notified = self.release.notified();
+            if self.open.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+        Ok(())
+    }
+}
+
+#[test(tokio::test)]
+async fn retry_no_interval_full_mailbox_backpressure_does_not_deadlock() {
+    let harness = Harness::new();
+    let target = GatedRetryTarget::new();
+    let attempts = Arc::clone(&target.attempts);
+    let release = Arc::clone(&target.release);
+    let open = Arc::clone(&target.open);
+    let retry = RetryActor::new(
+        target,
+        RetryTargetMessage,
+        Strategy::NoInterval(NoIntervalStrategy::new(2)),
+    );
+    let completion = retry.completion();
+    let retry = harness
+        .system()
+        .create_root_actor("retry-full-backpressure", retry)
+        .await
+        .unwrap();
+    retry.tell(RetryMessage::Retry).await.unwrap();
+    wait_for_atomic(&attempts, 1, "first attempt must start").await;
+
+    // Fill the RetryActor mailbox without yielding on a current-thread
+    // runtime. The actor's handler has already returned; only its runner can
+    // drain these duplicates and make room for the internal continuation.
+    for _ in 0..1024 {
+        retry.tell(RetryMessage::Retry).await.unwrap();
+    }
+    open.store(true, Ordering::SeqCst);
+    release.notify_waiters();
+
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, completion.wait())
+        .await
+        .expect("full mailbox must not deadlock the retry cycle");
+    assert!(matches!(outcome, RetryOutcome::Completed));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    retry.ask_stop().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn retry_end_cancels_in_flight_attempt_before_target_completes() {
+    let harness = Harness::new();
+    let target = GatedRetryTarget::new();
+    let attempts = Arc::clone(&target.attempts);
+    let open = Arc::clone(&target.open);
+    let release = Arc::clone(&target.release);
+    let retry = RetryActor::new(
+        target,
+        RetryTargetMessage,
+        Strategy::NoInterval(NoIntervalStrategy::new(1)),
+    );
+    let completion = retry.completion();
+    let retry = harness
+        .system()
+        .create_root_actor("retry-end-inflight", retry)
+        .await
+        .unwrap();
+    retry.tell(RetryMessage::Retry).await.unwrap();
+    wait_for_atomic(&attempts, 1, "attempt must be in flight").await;
+
+    retry.tell(RetryMessage::End).await.unwrap();
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, completion.wait())
+        .await
+        .expect("End must finish while the target is still blocked");
+    assert!(matches!(outcome, RetryOutcome::Completed));
+
+    open.store(true, Ordering::SeqCst);
+    release.notify_waiters();
+    tokio::time::timeout(TEST_TIMEOUT, retry.closed())
+        .await
+        .expect("RetryActor must stop once the target unblocks");
+    harness.shutdown().await;
+}
+
+#[derive(Clone)]
+struct DelayedRetryTarget {
+    attempts: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+impl NotPersistentActor for DelayedRetryTarget {}
+
+#[async_trait]
+impl Actor for DelayedRetryTarget {
+    type Message = RetryTargetMessage;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("DelayedRetryTarget", id = %id)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for DelayedRetryTarget {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _message: RetryTargetMessage,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Ok(())
+    }
+}
+
+#[test(tokio::test)]
+async fn retry_stop_completes_when_mailbox_is_full_and_target_is_slow() {
+    let harness = Harness::new();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let retry = RetryActor::new(
+        DelayedRetryTarget {
+            attempts: Arc::clone(&attempts),
+            delay: Duration::from_millis(150),
+        },
+        RetryTargetMessage,
+        Strategy::NoInterval(NoIntervalStrategy::new(1)),
+    );
+    let retry = harness
+        .system()
+        .create_root_actor("retry-stop-full-mailbox", retry)
+        .await
+        .unwrap();
+    retry.tell(RetryMessage::Retry).await.unwrap();
+    wait_for_atomic(&attempts, 1, "attempt must start").await;
+    for _ in 0..1024 {
+        retry.tell(RetryMessage::Retry).await.unwrap();
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, retry.ask_stop())
+        .await
+        .expect(
+            "ask_stop must not wait for the target timeout or a full mailbox",
+        )
+        .expect("ask_stop must succeed");
+    harness.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Probe virtual-time expiry preserves partial input
 // ---------------------------------------------------------------------------

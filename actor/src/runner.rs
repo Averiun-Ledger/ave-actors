@@ -688,6 +688,21 @@ where
         &mut self,
         system: SystemRef,
         stop_sender: StopSender,
+        sender: Option<oneshot::Sender<Result<(), Error>>>,
+        span: tracing::Span,
+    ) {
+        let sender_path = self.path.clone();
+        crate::actor::with_sender_path(
+            sender_path,
+            self.init_inner(system, stop_sender, sender, span),
+        )
+        .await;
+    }
+
+    async fn init_inner(
+        &mut self,
+        system: SystemRef,
+        stop_sender: StopSender,
         mut sender: Option<oneshot::Sender<Result<(), Error>>>,
         span: tracing::Span,
     ) {
@@ -848,12 +863,20 @@ where
                     warn!("Actor failed");
                     if let Some(fault) = self.pending_fault.take() {
                         if let Some(parent_info) = self.parent_info.as_ref() {
-                            match parent_info.notifier.notify_fault(fault).await
-                            {
-                                Ok(ChildAction::Stop) => {
+                            let notifier = Arc::clone(&parent_info.notifier);
+                            let decision = tokio::select! {
+                                biased;
+                                _ = self.stop_requested.cancelled() => None,
+                                result = notifier.notify_fault(fault) => Some(result),
+                            };
+                            match decision {
+                                None => {
                                     self.finish_terminal(&mut ctx, true).await;
                                 }
-                                Ok(ChildAction::Restart) => {
+                                Some(Ok(ChildAction::Stop)) => {
+                                    self.finish_terminal(&mut ctx, true).await;
+                                }
+                                Some(Ok(ChildAction::Restart)) => {
                                     debug!(
                                         "Parent requested actor restart \
                                          (forced)"
@@ -861,12 +884,12 @@ where
                                     self.restart_mode = RestartMode::Forced;
                                     self.lifecycle = ActorLifecycle::Restarted;
                                 }
-                                Ok(ChildAction::Delegate) => {
+                                Some(Ok(ChildAction::Delegate)) => {
                                     debug!("Parent delegated restart decision");
                                     self.restart_mode = RestartMode::Normal;
                                     self.lifecycle = ActorLifecycle::Restarted;
                                 }
-                                Err(err) => {
+                                Some(Err(err)) => {
                                     error!(
                                         error = %err,
                                         "Failed to send fail to parent"
@@ -1405,6 +1428,9 @@ where
         ctx: &mut ActorContext<A>,
         retries: &mut usize,
     ) -> SupervisionOutcome {
+        // Join every task from the failed incarnation (including tasks spawned
+        // by pre_stop) before any backoff or pre_restart runs.
+        ctx.abort_and_wait_spawned_tasks().await;
         // A parent's explicit `Restart` bypasses a local `Stop` strategy.
         if self.restart_mode == RestartMode::Forced {
             self.restart_mode = RestartMode::Normal;

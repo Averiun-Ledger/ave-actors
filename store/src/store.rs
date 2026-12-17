@@ -739,7 +739,7 @@ fn validate_store_prefix(prefix: &str) -> Result<(), Error> {
 /// back to time+pid+counter, which still separates instances in practice.
 /// Collisions only matter between two *live* writers, where even the
 /// fallback diverges.
-fn fresh_generation() -> u64 {
+pub(crate) fn fresh_generation() -> u64 {
     let mut bytes = [0u8; 8];
     if fill_random(&mut bytes).is_ok() {
         return u64::from_ne_bytes(bytes);

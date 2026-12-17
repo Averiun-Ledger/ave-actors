@@ -11,7 +11,12 @@ use crate::{
 
 use async_trait::async_trait;
 
-use std::{fmt::Debug, marker::PhantomData, time::Duration};
+use std::{
+    fmt::Debug,
+    marker::PhantomData,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::watch;
 use tracing::{debug, error, info_span};
 
@@ -127,7 +132,8 @@ where
 ///
 /// `RetryMessage::End` is always terminal:
 /// - before the cycle starts, it stops the actor without sending the target message
-/// - while a retry is scheduled, it cancels the pending retry and finishes the cycle
+/// - while an attempt is in flight or a retry is scheduled, it cancels that work
+///   and finishes the cycle without waiting for the target or the backoff
 ///
 /// In both cases the completion notifier fires if one was configured: `End`
 /// acknowledges the waiter even when no retry ever ran, so a parent waiting
@@ -143,11 +149,14 @@ where
     started: bool,
     is_end: bool,
     on_finished: Option<Box<dyn CompletionNotifier<T>>>,
-    /// Timer key for the next scheduled retry attempt.
-    pending_retry: Option<crate::TimerKey>,
     /// Token authenticating the outstanding internal continuation.
     cycle_token: u64,
     pending_cycle: Option<u64>,
+    /// Result published by the in-flight attempt task and consumed by the
+    /// internal continuation message.
+    attempt_result: Arc<Mutex<Option<Result<(), Error>>>>,
+    /// In-flight attempt or backoff task, aborted by `End` or stop.
+    pending_task: Option<tokio::task::JoinHandle<()>>,
     completion_tx: watch::Sender<Option<RetryOutcome>>,
     target_ack_timeout: Duration,
     completion_ack_timeout: Duration,
@@ -172,9 +181,10 @@ where
             started: false,
             is_end: false,
             on_finished: None,
-            pending_retry: None,
             cycle_token: 0,
             pending_cycle: None,
+            attempt_result: Arc::new(Mutex::new(None)),
+            pending_task: None,
             completion_tx,
             target_ack_timeout: DEFAULT_TARGET_ACK_TIMEOUT,
             completion_ack_timeout: DEFAULT_COMPLETION_ACK_TIMEOUT,
@@ -209,9 +219,10 @@ where
                 timeout: DEFAULT_COMPLETION_ACK_TIMEOUT,
                 _phantom: PhantomData,
             })),
-            pending_retry: None,
             cycle_token: 0,
             pending_cycle: None,
+            attempt_result: Arc::new(Mutex::new(None)),
+            pending_task: None,
             completion_tx,
             target_ack_timeout: DEFAULT_TARGET_ACK_TIMEOUT,
             completion_ack_timeout: DEFAULT_COMPLETION_ACK_TIMEOUT,
@@ -259,9 +270,13 @@ where
         }
         self.is_end = true;
         self.pending_cycle = None;
-        if let Some(key) = self.pending_retry.take() {
-            ctx.cancel_timer(key);
+        if let Some(handle) = self.pending_task.take() {
+            handle.abort();
         }
+        *self
+            .attempt_result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 
         if let Some(notifier) = self.on_finished.as_ref()
             && let Err(err) = notifier.notify(ctx).await
@@ -284,25 +299,70 @@ where
         &mut self,
         ctx: &ActorContext<Self>,
     ) -> Result<(), Error> {
-        let message = RetryMessage::ContinueCycle(self.cycle_token);
-        self.pending_cycle = Some(self.cycle_token);
-        let scheduled = match self.retry_strategy.next_backoff() {
-            Some(duration) => match ctx.schedule_once(duration, message) {
-                Ok(key) => {
-                    self.pending_retry = Some(key);
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            },
-            None => match ctx.reference().await {
-                Ok(actor) => actor.tell(message).await,
-                Err(err) => Err(err),
-            },
+        let actor_ref = match ctx.reference().await {
+            Ok(actor_ref) => actor_ref,
+            Err(err) => {
+                self.pending_cycle = None;
+                self.finish_retry_cycle(ctx, RetryOutcome::Failed(err))
+                    .await?;
+                return Ok(());
+            }
         };
-        if let Err(err) = scheduled {
-            self.pending_cycle = None;
-            self.finish_retry_cycle(ctx, RetryOutcome::Failed(err))
-                .await?;
+        let delay =
+            self.retry_strategy.next_backoff().unwrap_or(Duration::ZERO);
+        let token = self.cycle_token;
+        self.pending_cycle = Some(token);
+        if let Some(previous) = self.pending_task.take() {
+            previous.abort();
+        }
+        self.pending_task = Some(ctx.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            // Internal continuations bypass the public overflow policy so
+            // `DropNewest` cannot silently lose the cycle. The handler has
+            // already returned, so waiting for mailbox capacity cannot
+            // deadlock the actor's own runner.
+            let _ = actor_ref
+                .tell_internal(RetryMessage::ContinueCycle(token))
+                .await;
+        }));
+        Ok(())
+    }
+
+    async fn handle_attempt_result(
+        &mut self,
+        ctx: &ActorContext<Self>,
+        result: Result<(), Error>,
+    ) -> Result<(), Error> {
+        match result {
+            Ok(()) => {
+                // Keep the response window after the final attempt too:
+                // delivery to a network target is not the protocol response.
+                self.schedule_continue(ctx).await?;
+            }
+            Err(
+                err @ (Error::ActorStopped
+                | Error::Send { .. }
+                | Error::MailboxFull
+                | Error::Timeout { .. }),
+            ) => {
+                error!(
+                    error = %err,
+                    "Retry target is no longer reachable; ending cycle"
+                );
+                self.finish_retry_cycle(ctx, RetryOutcome::Failed(err))
+                    .await?;
+            }
+            Err(err) => {
+                error!(error = %err, "Retry attempt failed");
+                if self.retries >= self.retry_strategy.max_retries() {
+                    self.finish_retry_cycle(ctx, RetryOutcome::Failed(err))
+                        .await?;
+                } else {
+                    self.schedule_continue(ctx).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -335,38 +395,36 @@ where
             }
         };
 
-        let result = child
-            .ask_timeout(self.message.clone(), self.target_ack_timeout)
-            .await;
-        match result {
-            Ok(_) => {
-                // Keep the response window after the final attempt too:
-                // delivery to a network target is not the protocol response.
-                self.schedule_continue(ctx).await?;
-            }
-            Err(
-                err @ (Error::ActorStopped
-                | Error::Send { .. }
-                | Error::MailboxFull
-                | Error::Timeout { .. }),
-            ) => {
-                error!(
-                    error = %err,
-                    "Retry target is no longer reachable; ending cycle"
-                );
+        let actor_ref = match ctx.reference().await {
+            Ok(actor_ref) => actor_ref,
+            Err(err) => {
+                error!(error = %err, "Retry actor reference is not available");
                 self.finish_retry_cycle(ctx, RetryOutcome::Failed(err))
                     .await?;
+                return Ok(());
             }
-            Err(err) => {
-                error!(error = %err, "Retry attempt failed");
-                if self.retries >= max_retries {
-                    self.finish_retry_cycle(ctx, RetryOutcome::Failed(err))
-                        .await?;
-                } else {
-                    self.schedule_continue(ctx).await?;
-                }
-            }
+        };
+        if let Some(previous) = self.pending_task.take() {
+            previous.abort();
         }
+        let message = self.message.clone();
+        let timeout = self.target_ack_timeout;
+        let token = self.cycle_token;
+        let result_slot = Arc::clone(&self.attempt_result);
+        self.pending_cycle = Some(token);
+        self.pending_task = Some(ctx.spawn(async move {
+            let result = child.ask_timeout(message, timeout).await.map(|_| ());
+            *result_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(result);
+            // Publish the wake-up through the internal lossless path so
+            // `End`/stop can cancel the attempt at any await point and
+            // `DropNewest` cannot discard the continuation.
+            let _ = actor_ref
+                .tell_internal(RetryMessage::ContinueCycle(token))
+                .await;
+        }));
         Ok(())
     }
 }
@@ -418,10 +476,10 @@ where
 
     async fn pre_stop(
         &mut self,
-        ctx: &mut ActorContext<Self>,
+        _ctx: &mut ActorContext<Self>,
     ) -> Result<(), Error> {
-        if let Some(key) = self.pending_retry.take() {
-            ctx.cancel_timer(key);
+        if let Some(handle) = self.pending_task.take() {
+            handle.abort();
         }
         Ok(())
     }
@@ -475,8 +533,17 @@ where
                     && token == self.cycle_token
                 {
                     self.pending_cycle = None;
-                    self.pending_retry = None;
-                    self.handle_retry_attempt(ctx).await?;
+                    self.pending_task = None;
+                    let result = self
+                        .attempt_result
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    if let Some(result) = result {
+                        self.handle_attempt_result(ctx, result).await?;
+                    } else {
+                        self.handle_retry_attempt(ctx).await?;
+                    }
                 } else {
                     debug!(
                         token,

@@ -413,6 +413,35 @@ where
         .await
     }
 
+    /// Enqueues an internal message using backpressure regardless of the
+    /// actor's configured overflow strategy.
+    ///
+    /// Used for framework-controlled continuations that must not be silently
+    /// dropped under `DropNewest` or `Fail`, while still respecting mailbox
+    /// capacity so the runner can make progress.
+    pub(crate) async fn tell_internal(
+        &self,
+        sender: ActorPath,
+        message: A::Message,
+    ) -> Result<(), Error> {
+        let permit = self.sender.reserve().await.map_err(|_| {
+            #[cfg(feature = "prometheus")]
+            if let Some(m) = &self.metrics {
+                m.inc_mailbox_dropped(
+                    Arc::clone(&self.scope),
+                    Arc::clone(&self.actor_type),
+                    "closed",
+                );
+                if A::detailed_metrics() {
+                    m.inc_mailbox_dropped_detailed(&self.path, "closed");
+                }
+            }
+            Error::ActorStopped
+        })?;
+        permit.send(Envelope::tell(message, sender, MessageMetadata::root()));
+        Ok(())
+    }
+
     async fn tell_inner(
         &self,
         sender: ActorPath,
@@ -916,5 +945,99 @@ mod prometheus_tests {
             metrics.mailbox_dropped_count("test", "MetricsTestActor", "closed"),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod internal_delivery_tests {
+    use super::*;
+    use crate::{Actor, Handler, NotPersistentActor};
+    use async_trait::async_trait;
+    use std::time::Duration;
+    use test_log::test;
+    use tracing::info_span;
+
+    #[derive(Debug, Clone)]
+    struct InternalTestActor;
+
+    impl NotPersistentActor for InternalTestActor {}
+
+    #[async_trait]
+    impl Actor for InternalTestActor {
+        type Message = ();
+        type Event = ();
+        type SinkEvent = ();
+        type Response = ();
+        type ChildError = Error;
+        type ChildFault = Error;
+
+        fn get_span(
+            id: &str,
+            _parent_span: Option<tracing::Span>,
+        ) -> tracing::Span {
+            info_span!("InternalTestActor", id = %id)
+        }
+
+        fn mailbox_capacity() -> usize {
+            1
+        }
+
+        fn mailbox_overflow_strategy() -> OverflowStrategy {
+            OverflowStrategy::DropNewest
+        }
+    }
+
+    #[async_trait]
+    impl Handler<Self> for InternalTestActor {
+        async fn handle_message(
+            &mut self,
+            _sender: ActorPath,
+            _msg: (),
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test(tokio::test)]
+    async fn tell_internal_is_not_dropped_when_drop_newest_mailbox_is_full() {
+        let (helper, mut receiver) = {
+            let (sender, receiver) = mailbox::<InternalTestActor>(1);
+            (
+                HandleHelper::new(
+                    sender,
+                    OverflowStrategy::DropNewest,
+                    #[cfg(feature = "prometheus")]
+                    ActorPath::from("/test"),
+                    #[cfg(feature = "prometheus")]
+                    Arc::from("test"),
+                    #[cfg(feature = "prometheus")]
+                    Arc::from("InternalTestActor"),
+                    #[cfg(feature = "prometheus")]
+                    None,
+                ),
+                receiver,
+            )
+        };
+        helper.tell(ActorPath::from("/sender"), ()).await.unwrap();
+
+        // Public deliveries are dropped when full; internal deliveries must
+        // wait for capacity and never disappear silently.
+        let sender = helper.clone();
+        let delivery = tokio::spawn(async move {
+            sender.tell_internal(ActorPath::from("/internal"), ()).await
+        });
+        assert!(receiver.recv().await.is_some());
+        let message =
+            tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .expect("internal delivery must arrive")
+                .expect("mailbox must stay open");
+        assert!(matches!(message, Envelope::Tell { .. }));
+        tokio::time::timeout(Duration::from_secs(2), delivery)
+            .await
+            .expect("internal sender must finish")
+            .expect("internal sender task must not panic")
+            .expect("internal delivery must succeed");
     }
 }

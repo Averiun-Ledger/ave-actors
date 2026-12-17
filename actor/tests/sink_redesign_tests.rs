@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use test_log::test;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tracing::info_span;
 
 mod helpers;
@@ -996,5 +996,107 @@ async fn test_add_remove_during_slow_filter() {
 
     let _ = release_tx.send(());
     actor_ref.ask_stop().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[derive(Clone)]
+struct ShortDrainEmitter;
+
+impl ave_actors_actor::NotPersistentActor for ShortDrainEmitter {}
+
+#[async_trait]
+impl Actor for ShortDrainEmitter {
+    type Message = TestMsg;
+    type Response = TestResponse;
+    type Event = TestEvent;
+    type SinkEvent = Self::Event;
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(
+        id: &str,
+        _parent_span: Option<tracing::Span>,
+    ) -> tracing::Span {
+        info_span!("ShortDrainEmitter", id = %id)
+    }
+
+    fn event_drain_timeout() -> Duration {
+        Duration::from_millis(50)
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for ShortDrainEmitter {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: TestMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<TestResponse, Error> {
+        match msg {
+            TestMsg::Emit(id) => {
+                ctx.publish_all(TestEvent { id });
+                Ok(TestResponse)
+            }
+            TestMsg::Fail => Err(Error::Functional {
+                description: "intentional failure".to_owned(),
+            }),
+        }
+    }
+}
+
+struct ReleaseFilter(Option<std::sync::mpsc::Sender<()>>);
+
+impl Drop for ReleaseFilter {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn test_actor_shutdown_respects_deadline_with_blocking_sink_filter() {
+    let harness = TestSystem::start();
+    let system = harness.system();
+    let actor = system
+        .create_root_actor("short-drain-sink", ShortDrainEmitter)
+        .await
+        .unwrap();
+    let sink = actor
+        .register_sink("blocking-deadline", None)
+        .expect("valid sink");
+    let entered = Arc::new(Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let entered_filter = Arc::clone(&entered);
+    let release_filter = Arc::clone(&release_rx);
+    sink.add_entry(
+        SinkEntry::new("blocker", TestProbe::<TestEvent>::new()).filter(
+            move |_event: &TestEvent| {
+                entered_filter.notify_one();
+                let _ = release_filter.lock().unwrap().recv();
+                true
+            },
+        ),
+    )
+    .expect("valid entry");
+    let release_guard = ReleaseFilter(Some(release_tx));
+
+    actor.tell(TestMsg::Emit(1)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("filter must enter");
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        actor.ask_stop(),
+    )
+    .await
+    .expect("actor shutdown must honor event_drain_timeout despite a blocking filter")
+    .expect("ask_stop must succeed");
+    drop(release_guard);
+    tokio::task::yield_now().await;
+    assert!(actor.is_closed());
     harness.shutdown().await;
 }

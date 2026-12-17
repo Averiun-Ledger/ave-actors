@@ -3,7 +3,7 @@
 use crate::{
     database::{
         BatchOp, BatchWrite, Collection, DbManager, PurgeScope, State,
-        validate_key_prefix,
+        rotate_fence_generation, validate_key_prefix,
     },
     error::{Error, StoreOperation},
 };
@@ -126,6 +126,9 @@ impl DbManager<MemoryStore, MemoryStore> for MemoryManager {
         for scope in scopes {
             validate_key_prefix(scope.prefix)?;
         }
+        if scopes.is_empty() {
+            return Ok(());
+        }
         // Clearing in place keeps existing handles connected (unlike removing
         // the entries, which would split-brain old handles). Keep the manager
         // write lock until every inner map has been cleared so a batch cannot
@@ -134,14 +137,14 @@ impl DbManager<MemoryStore, MemoryStore> for MemoryManager {
             scopes
                 .iter()
                 .flat_map(|scope| {
-                    ["_events", "_states", "_metadata"].into_iter().map(
-                        move |suffix| {
+                    ["_events", "_states", "_metadata", "_fence"]
+                        .into_iter()
+                        .map(move |suffix| {
                             (
                                 format!("{}{}", scope.store, suffix),
                                 scope.prefix.to_owned(),
                             )
-                        },
-                    )
+                        })
                 })
                 .collect(),
         );
@@ -151,9 +154,9 @@ impl DbManager<MemoryStore, MemoryStore> for MemoryManager {
             operation: StoreOperation::LockManagerData,
             reason: e.to_string(),
         })?;
-        let maps: Vec<MemoryMap> = keys
-            .iter()
-            .filter_map(|key| data.get(key).map(Arc::clone))
+        let maps: Vec<((String, String), MemoryMap)> = keys
+            .into_iter()
+            .filter_map(|key| data.get(&key).map(|map| (key, Arc::clone(map))))
             .collect();
 
         #[cfg(test)]
@@ -161,10 +164,10 @@ impl DbManager<MemoryStore, MemoryStore> for MemoryManager {
             gate.pause();
         }
 
-        // Acquire every lock before clearing anything: a lock failure must
+        // Acquire every lock before mutating anything: a lock failure must
         // leave all scopes untouched (the trait promises all-or-nothing).
         let mut guards = Vec::with_capacity(maps.len());
-        for map in &maps {
+        for (_, map) in &maps {
             guards.push(map.write().map_err(|e| Error::Store {
                 source: None,
                 code: None,
@@ -172,8 +175,17 @@ impl DbManager<MemoryStore, MemoryStore> for MemoryManager {
                 reason: e.to_string(),
             })?);
         }
-        for guard in &mut guards {
-            guard.clear();
+        for (((store_name, prefix), _), guard) in
+            maps.iter().zip(guards.iter_mut())
+        {
+            if store_name.ends_with("_fence") {
+                if let Some(current) = guard.get(prefix).cloned() {
+                    let next = rotate_fence_generation(Some(&current));
+                    guard.insert(prefix.clone(), next);
+                }
+            } else {
+                guard.clear();
+            }
         }
         drop(guards);
         drop(data);
@@ -705,7 +717,9 @@ mod tests {
             let fence = manager
                 .create_state(&format!("{store}_fence"), "gov")
                 .unwrap();
-            assert_eq!(State::get(&fence).unwrap(), b"v");
+            let rotated = State::get(&fence).unwrap();
+            assert_ne!(rotated, b"v", "purge must rotate the fence generation");
+            assert!(borsh::from_slice::<u64>(&rotated).is_ok());
         }
         // Unlisted scopes are untouched, including snapshots and metadata.
         for store in ["a", "b"] {
@@ -847,7 +861,16 @@ mod tests {
                     Err(Error::EntryNotFound { .. })
                 ));
             }
-            assert_eq!(State::get(&fence).unwrap(), b"fence");
+            let fence_value = State::get(&fence).unwrap();
+            if present {
+                // The batch committed after the purge and wrote its own
+                // fence bytes last.
+                assert_eq!(fence_value, b"fence");
+            } else {
+                // The purge committed after the batch and rotated the fence.
+                assert_ne!(fence_value, b"fence");
+                assert!(borsh::from_slice::<u64>(&fence_value).is_ok());
+            }
         }
     }
 
@@ -939,7 +962,8 @@ mod tests {
             .unwrap();
 
         // Old and new handles observe the same emptied maps, never a
-        // disconnected snapshot. The fence is deliberately outside a wipe.
+        // disconnected snapshot. The fence is rotated to invalidate live
+        // ownership without disconnecting handles.
         assert!(Collection::last(&events).unwrap().is_none());
         for state in [&states, &metadata] {
             assert!(matches!(
@@ -947,7 +971,9 @@ mod tests {
                 Err(Error::EntryNotFound { .. })
             ));
         }
-        assert_eq!(State::get(&fence).unwrap(), b"fence");
+        let fence_value = State::get(&fence).unwrap();
+        assert_ne!(fence_value, b"fence");
+        assert!(borsh::from_slice::<u64>(&fence_value).is_ok());
 
         batch
             .write_batch(

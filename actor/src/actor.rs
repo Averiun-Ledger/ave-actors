@@ -30,6 +30,23 @@ use std::{
     time::Duration,
 };
 
+tokio::task_local! {
+    /// Path of the actor currently handling a message on this task.
+    /// Actor-to-actor sends use it as the `sender` path of the envelope.
+    static CURRENT_SENDER_PATH: ActorPath;
+}
+
+pub(crate) fn current_sender_path() -> Option<ActorPath> {
+    CURRENT_SENDER_PATH.try_with(Clone::clone).ok()
+}
+
+pub(crate) async fn with_sender_path<F>(path: ActorPath, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CURRENT_SENDER_PATH.scope(path, future).await
+}
+
 /// Tasks whose lifetime is bound to one actor incarnation.
 ///
 /// The set retains join capability while each spawn call still returns its own
@@ -70,7 +87,11 @@ impl SpawnedTasks {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        let handle = self.tracker.spawn_blocking(task);
+        let sender = current_sender_path();
+        let handle = self.tracker.spawn_blocking(move || match sender {
+            Some(path) => CURRENT_SENDER_PATH.sync_scope(path, task),
+            None => task(),
+        });
         let abort = handle.abort_handle();
         let mut aborts = self
             .aborts
@@ -259,15 +280,19 @@ where
                     );
                     return;
                 };
+                let sender_path = terminated.clone();
                 handle.spawn(async move {
-                    let msg = factory(terminated);
-                    if let Err(err) = actor_ref.tell(msg).await {
-                        tracing::debug!(
-                            error = %err,
-                            watcher = %watcher,
-                            "Failed to deliver termination notification to watcher"
-                        );
-                    }
+                    crate::actor::with_sender_path(sender_path, async move {
+                        let msg = factory(terminated);
+                        if let Err(err) = actor_ref.tell(msg).await {
+                            tracing::debug!(
+                                error = %err,
+                                watcher = %watcher,
+                                "Failed to deliver termination notification to watcher"
+                            );
+                        }
+                    })
+                    .await;
                 });
             },
         );
@@ -330,7 +355,13 @@ where
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.spawned_tasks.spawn(future)
+        let sender = current_sender_path();
+        self.spawned_tasks.spawn(async move {
+            match sender {
+                Some(path) => with_sender_path(path, future).await,
+                None => future.await,
+            }
+        })
     }
 
     /// Returns the internal tracking registry used by actor-owned blocking
@@ -1049,6 +1080,18 @@ impl Message for () {}
 pub trait Handler<A: Actor + Handler<A>>: Send + Sync {
     /// Processes `msg` sent by `sender` and returns a response.
     ///
+    /// `sender` identifies the actor that originated the delivery:
+    ///
+    /// - messages sent from actor code (handlers, lifecycle hooks, or tasks
+    ///   spawned with [`ActorContext::spawn`](crate::ActorContext::spawn) or
+    ///   [`ActorContext::pipe_to`](crate::ActorContext::pipe_to)) carry the
+    ///   path of the sending actor;
+    /// - watch notifications carry the path of the terminated actor that
+    ///   triggered the notification;
+    /// - messages sent from outside any actor execution context through an
+    ///   [`ActorRef`] carry an empty `ActorPath` (`"/"`, see
+    ///   [`ActorPath::is_empty`]).
+    ///
     /// `ctx` gives access to the actor's context for spawning children, emitting events,
     /// or reporting errors. Return an error to signal a failure; the error is propagated
     /// back to the caller of [`ActorRef::ask`].
@@ -1103,6 +1146,14 @@ pub trait Handler<A: Actor + Handler<A>>: Send + Sync {
 /// with [`ask_stop`](ActorRef::ask_stop) or
 /// [`tell_stop`](ActorRef::tell_stop).
 /// Cloning an `ActorRef` is cheap — all clones share the same underlying channels.
+///
+/// # Sender identity
+///
+/// When a send is issued from an actor's execution context (a handler,
+/// lifecycle hook, or task spawned through [`ActorContext::spawn`]), the
+/// receiving handler observes that actor's path as `sender`. Calls made
+/// outside an actor context observe an empty `ActorPath` (`"/"`). See
+/// [`Handler::handle_message`] for the full contract.
 pub struct ActorRef<A>
 where
     A: Actor + Handler<A>,
@@ -1209,6 +1260,26 @@ where
         self.enqueue_ask(message).await
     }
 
+    fn sender_path(&self) -> ActorPath {
+        // Outside an actor execution context there is no sender identity:
+        // use the empty root path (`/`) rather than pretending the receiver
+        // sent the message to itself.
+        current_sender_path().unwrap_or_else(|| ActorPath::from("/"))
+    }
+
+    /// Enqueues a framework-internal message without applying the target's
+    /// public overflow policy.
+    ///
+    /// This keeps internal continuations lossless under `DropNewest` while
+    /// still waiting for mailbox capacity instead of deadlocking the sender.
+    pub(crate) async fn tell_internal(
+        &self,
+        message: A::Message,
+    ) -> Result<(), Error> {
+        let sender = self.sender_path();
+        self.sender.tell_internal(sender, message).await
+    }
+
     /// Sends a timer message with cancellation and delivery guards.
     pub(crate) async fn tell_timer(
         &self,
@@ -1217,20 +1288,16 @@ where
         epoch_cancel: tokio_util::sync::CancellationToken,
         key_cancel: tokio_util::sync::CancellationToken,
     ) -> Result<(), Error> {
+        let sender = self.sender_path();
         self.sender
-            .tell_timer(
-                self.path(),
-                message,
-                delivery,
-                epoch_cancel,
-                key_cancel,
-            )
+            .tell_timer(sender, message, delivery, epoch_cancel, key_cancel)
             .await
     }
 
     /// Sends a message to the actor without waiting for a response (fire-and-forget).
     pub async fn tell(&self, message: A::Message) -> Result<(), Error> {
-        self.sender.tell(self.path(), message).await
+        let sender = self.sender_path();
+        self.sender.tell(sender, message).await
     }
 
     /// Like [`tell`](Self::tell), but continues the `correlation_id`
@@ -1241,9 +1308,8 @@ where
         message: A::Message,
         correlation_id: u64,
     ) -> Result<(), Error> {
-        self.sender
-            .tell_with(self.path(), message, correlation_id)
-            .await
+        let sender = self.sender_path();
+        self.sender.tell_with(sender, message, correlation_id).await
     }
 
     /// Sends `message` to the actor and waits for a response.
@@ -1254,7 +1320,8 @@ where
     /// If the handler never replies, this waits indefinitely; prefer
     /// [`ActorRef::ask_timeout`] when the handler may hang.
     pub async fn ask(&self, message: A::Message) -> Result<A::Response, Error> {
-        self.sender.ask(self.path(), message).await
+        let sender = self.sender_path();
+        self.sender.ask(sender, message).await
     }
 
     /// Like [`ask`](Self::ask), but continues the `correlation_id`
@@ -1265,9 +1332,8 @@ where
         message: A::Message,
         correlation_id: u64,
     ) -> Result<A::Response, Error> {
-        self.sender
-            .ask_with(self.path(), message, correlation_id)
-            .await
+        let sender = self.sender_path();
+        self.sender.ask_with(sender, message, correlation_id).await
     }
 
     /// Enqueues an `ask` and returns the response receiver without waiting.
@@ -1278,7 +1344,8 @@ where
         &self,
         message: A::Message,
     ) -> Result<oneshot::Receiver<Result<A::Response, Error>>, Error> {
-        self.sender.enqueue_ask(self.path(), message, None).await
+        let sender = self.sender_path();
+        self.sender.enqueue_ask(sender, message, None).await
     }
 
     /// Sends `message` and waits up to `timeout` for a response, returning
@@ -1292,7 +1359,8 @@ where
         timeout: std::time::Duration,
     ) -> Result<A::Response, Error> {
         validate_timeout("ask_timeout", timeout)?;
-        tokio::time::timeout(timeout, self.sender.ask(self.path(), message))
+        let sender = self.sender_path();
+        tokio::time::timeout(timeout, self.sender.ask(sender, message))
             .await
             .map_err(|_| Error::Timeout { duration: timeout })?
     }

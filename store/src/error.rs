@@ -28,6 +28,7 @@ pub enum StoreOperation {
     ValidateCiphertext,
     DecryptData,
     LastEvent,
+    NextEventNumber,
     Purge,
     Delete,
     LockManagerData,
@@ -47,6 +48,8 @@ pub enum StoreOperation {
     CreateState,
     /// Fencing check failed or could not be applied atomically.
     CheckFence,
+    /// Store worker lifecycle, queue, or engine cleanup operation.
+    Worker,
 }
 
 impl fmt::Display for StoreOperation {
@@ -73,6 +76,7 @@ impl fmt::Display for StoreOperation {
             Self::ValidateCiphertext => "validate_ciphertext",
             Self::DecryptData => "decrypt_data",
             Self::LastEvent => "last_event",
+            Self::NextEventNumber => "next_event_number",
             Self::Purge => "purge",
             Self::Delete => "delete",
             Self::LockManagerData => "lock_manager_data",
@@ -89,6 +93,7 @@ impl fmt::Display for StoreOperation {
             Self::CreateCollection => "create_collection",
             Self::CreateState => "create_state",
             Self::CheckFence => "check_fence",
+            Self::Worker => "worker",
         };
         f.write_str(value)
     }

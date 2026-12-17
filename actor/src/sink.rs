@@ -17,14 +17,17 @@ use prometheus_client::metrics::counter::Counter;
 use async_trait::async_trait;
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 use tracing::{error, warn};
 
@@ -561,6 +564,55 @@ impl PumpContext {
     }
 }
 
+/// Join handle that aborts its task when dropped.
+///
+/// This keeps sink dispatcher/pump tasks from outliving cancellation of a
+/// `shutdown` future or a dropped sink, without blocking drop on synchronous
+/// user code.
+struct AbortOnDropJoinHandle {
+    inner: Option<JoinHandle<()>>,
+}
+
+impl AbortOnDropJoinHandle {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self {
+            inner: Some(handle),
+        }
+    }
+
+    fn abort(&self) {
+        if let Some(handle) = &self.inner {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDropJoinHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.inner.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Future for AbortOnDropJoinHandle {
+    type Output = Result<(), JoinError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(handle) = this.inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        match Pin::new(handle).poll(cx) {
+            Poll::Ready(result) => {
+                this.inner = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 struct SinkInner<E: Event> {
     name: Arc<str>,
     counters: SinkCounters,
@@ -574,7 +626,7 @@ struct SinkInner<E: Event> {
     /// per-subscriber memory overhead is ~`capacity` pointers.
     buffer_capacity: usize,
     sender: Mutex<Option<tokio::sync::mpsc::Sender<Arc<E>>>>,
-    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    worker: Mutex<Option<AbortOnDropJoinHandle>>,
     state: AtomicU8,
     /// Serializes `add` against the Open -> Closing transition.
     lifecycle: Mutex<()>,
@@ -592,14 +644,15 @@ struct SinkInner<E: Event> {
 struct ActiveSub<E: Event> {
     entry: Arc<SinkEntry<E>>,
     sender: tokio::sync::mpsc::Sender<Arc<E>>,
-    handle: JoinHandle<()>,
+    handle: AbortOnDropJoinHandle,
 }
 
 /// Snapshot entry shared by the dispatcher: immutable subscriber data and
 /// the queue its pump owns.
 type SnapshotEntry<E> = (Arc<SinkEntry<E>>, tokio::sync::mpsc::Sender<Arc<E>>);
 
-/// Marks a cancelled/panicked shutdown as closed and wakes waiters.
+/// Performs idempotent cleanup if a shutdown future is cancelled or panics,
+/// then marks the sink closed and wakes waiters.
 struct ShutdownGuard<E: Event> {
     inner: Arc<SinkInner<E>>,
     completed: bool,
@@ -611,6 +664,35 @@ impl<E: Event> Drop for ShutdownGuard<E> {
             return;
         }
         self.inner.clean.store(false, Ordering::SeqCst);
+        drop(
+            self.inner
+                .sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+        if let Some(worker) = self
+            .inner
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            worker.abort();
+        }
+        let drained: Vec<ActiveSub<E>> = self
+            .inner
+            .entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for active in drained {
+            active.handle.abort();
+            drop(active.sender);
+            drop(active.handle);
+        }
+        emit_log_summaries(&self.inner.name, self.inner.limiter.flush());
         self.inner.state.store(SINK_CLOSED, Ordering::SeqCst);
         self.inner.closed.notify_waiters();
     }
@@ -769,7 +851,7 @@ fn spawn_pump<E: Event>(
     inner: &Arc<SinkInner<E>>,
     mut receiver: tokio::sync::mpsc::Receiver<Arc<E>>,
     entry: Arc<SinkEntry<E>>,
-) -> JoinHandle<()> {
+) -> AbortOnDropJoinHandle {
     let ctx = PumpContext {
         name: Arc::clone(&inner.name),
         semaphore: Arc::clone(&inner.semaphore),
@@ -777,13 +859,13 @@ fn spawn_pump<E: Event>(
         clean: Arc::clone(&inner.clean),
         limiter: Arc::clone(&inner.limiter),
     };
-    tokio::spawn(async move {
+    AbortOnDropJoinHandle::new(tokio::spawn(async move {
         while let Some(event) = receiver.recv().await {
             if !deliver(&ctx, entry.as_ref(), event).await {
                 ctx.clean.store(false, Ordering::SeqCst);
             }
         }
-    })
+    }))
 }
 
 /// Named sink that routes events to filtered subscribers.
@@ -1071,7 +1153,7 @@ impl<E: Event> Sink<E> {
             // Dispatcher: filters each event and forwards it to matching
             // subscriber pumps without waiting. A slow pump only fills its
             // own queue; the dispatcher never blocks on delivery.
-            let handle = tokio::spawn(async move {
+            let handle = AbortOnDropJoinHandle::new(tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
                     let (ctx, snapshot) = {
                         let Some(inner) = weak.upgrade() else {
@@ -1170,7 +1252,7 @@ impl<E: Event> Sink<E> {
                         }
                     }
                 }
-            });
+            }));
 
             SinkInner {
                 name: sink_name,
@@ -1441,6 +1523,13 @@ impl<E: Event> Sink<E> {
     /// Returns `true` if everything finished cleanly, `false` if anything
     /// was aborted or a pump panicked.
     ///
+    /// The deadline also bounds the post-abort path: synchronous code that is
+    /// already running cannot be interrupted, so `shutdown` stops waiting for
+    /// the aborted dispatcher/pumps and returns `false` instead of blocking
+    /// past `deadline`. Dropping the shutdown future performs the same
+    /// cleanup synchronously: entries are drained, tasks are aborted, and the
+    /// sink becomes closed with a `false` result for later callers.
+    ///
     /// Pending diagnostic aggregates are flushed exactly once before the
     /// shutdown completes; repeated callers do not duplicate the summary.
     pub async fn shutdown(&self, deadline: Instant) -> bool {
@@ -1507,7 +1596,6 @@ impl<E: Event> Sink<E> {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 handle.abort();
-                let _ = handle.await;
                 clean = false;
             } else {
                 match tokio::time::timeout(remaining, &mut handle).await {
@@ -1522,7 +1610,6 @@ impl<E: Event> Sink<E> {
                     }
                     Err(_) => {
                         handle.abort();
-                        let _ = handle.await;
                         clean = false;
                     }
                 }
@@ -1552,7 +1639,6 @@ impl<E: Event> Sink<E> {
                     deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     handle.abort();
-                    let _ = handle.await;
                     return (entry, false, None);
                 }
                 match tokio::time::timeout(remaining, &mut handle).await {
@@ -1562,7 +1648,6 @@ impl<E: Event> Sink<E> {
                     }
                     Err(_) => {
                         handle.abort();
-                        let _ = handle.await;
                         (entry, false, None)
                     }
                 }
@@ -2560,6 +2645,159 @@ mod tests {
         assert_eq!(deliveries.load(Ordering::SeqCst), 1);
         assert_eq!(weak.strong_count(), 0);
         assert!(weak.upgrade().is_none());
+    }
+
+    struct DropFlag {
+        dropped: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait_dropped(
+        dropped: &Arc<AtomicBool>,
+        notify: &Arc<tokio::sync::Notify>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = notify.notified();
+                if dropped.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("subscriber must be dropped after cancellation");
+    }
+
+    struct BlockingDropSubscriber {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        _flag: DropFlag,
+    }
+
+    #[async_trait]
+    impl Subscriber<()> for BlockingDropSubscriber {
+        async fn notify(&self, _event: Arc<()>) -> Result<(), Error> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_shutdown_cleans_entries_and_aborts_pumps() {
+        let sink =
+            test_sink_new::<()>("cancelled_shutdown", None).expect("sink");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_notify = Arc::new(tokio::sync::Notify::new());
+        sink.add(
+            "blocking",
+            BlockingDropSubscriber {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                _flag: DropFlag {
+                    dropped: Arc::clone(&dropped),
+                    notify: Arc::clone(&dropped_notify),
+                },
+            },
+        )
+        .expect("subscriber");
+        sink.send(Arc::new(()));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("pump must start");
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            sink.shutdown(Instant::now() + Duration::from_secs(5)),
+        )
+        .await;
+        assert!(cancelled.is_err(), "pump should still be blocked");
+
+        assert!(sink.is_empty(), "entries must be drained immediately");
+        assert!(
+            sink.inner.sender.lock().unwrap().is_none(),
+            "dispatcher sender must be released"
+        );
+        assert!(
+            sink.inner.worker.lock().unwrap().is_none(),
+            "dispatcher handle must be taken"
+        );
+        assert_eq!(sink.inner.state.load(Ordering::SeqCst), SINK_CLOSED);
+        wait_dropped(&dropped, &dropped_notify).await;
+
+        let second = tokio::time::timeout(
+            Duration::from_millis(200),
+            sink.shutdown(Instant::now() + Duration::from_millis(20)),
+        )
+        .await
+        .expect("repeated shutdown must be bounded");
+        assert!(!second);
+        release.notify_waiters();
+    }
+
+    struct ReleaseBlockingFilter(Option<std::sync::mpsc::Sender<()>>);
+
+    impl Drop for ReleaseBlockingFilter {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_shutdown_deadline_bounds_synchronous_blocking_filter() {
+        let sink = test_sink_new::<()>("blocking_filter_deadline", None)
+            .expect("sink");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let entered_filter = Arc::clone(&entered);
+        let release_filter = Arc::clone(&release_rx);
+        sink.add_entry(
+            SinkEntry::new(
+                "blocking-filter",
+                CountingSubscriber {
+                    count: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+            .filter(move |_| {
+                entered_filter.notify_one();
+                let _ = release_filter.lock().unwrap().recv();
+                true
+            }),
+        )
+        .expect("entry");
+        let release_guard = ReleaseBlockingFilter(Some(release_tx));
+        sink.send(Arc::new(()));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("filter must block");
+
+        let started = Instant::now();
+        let clean = tokio::time::timeout(
+            Duration::from_millis(500),
+            sink.shutdown(Instant::now() + Duration::from_millis(20)),
+        )
+        .await
+        .expect("shutdown must return at its deadline even if filter blocks");
+        assert!(!clean);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "shutdown exceeded its guarded deadline"
+        );
+        drop(release_guard);
+        tokio::task::yield_now().await;
     }
 
     #[derive(Clone, Default)]

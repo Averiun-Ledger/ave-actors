@@ -3163,3 +3163,514 @@ async fn test_forced_pre_restart_failure_joins_resources_before_retry() {
     harness.shutdown().await;
     assert_final_attempt_cleanup(&hooks);
 }
+
+// ---------------------------------------------------------------------------
+// Fault restart joins tasks from the old incarnation before pre_restart
+// ---------------------------------------------------------------------------
+
+struct TaskJoinHooks {
+    old_started: Notify,
+    old_dropped: AtomicBool,
+    blocking_started: Notify,
+    blocking_finished: AtomicBool,
+    blocking_release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    pre_stop_started: Notify,
+    pre_stop_dropped: AtomicBool,
+    pre_restart_entered: Notify,
+    saw_old_dropped: AtomicBool,
+    saw_pre_stop_dropped: AtomicBool,
+    saw_blocking_finished: AtomicBool,
+    restart_started: Notify,
+    restart_dropped: AtomicBool,
+}
+
+impl TaskJoinHooks {
+    fn new() -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        (
+            Arc::new(Self {
+                old_started: Notify::new(),
+                old_dropped: AtomicBool::new(false),
+                blocking_started: Notify::new(),
+                blocking_finished: AtomicBool::new(false),
+                blocking_release: std::sync::Mutex::new(Some(release_rx)),
+                pre_stop_started: Notify::new(),
+                pre_stop_dropped: AtomicBool::new(false),
+                pre_restart_entered: Notify::new(),
+                saw_old_dropped: AtomicBool::new(false),
+                saw_pre_stop_dropped: AtomicBool::new(false),
+                saw_blocking_finished: AtomicBool::new(false),
+                restart_started: Notify::new(),
+                restart_dropped: AtomicBool::new(false),
+            }),
+            release_tx,
+        )
+    }
+}
+
+struct OldTaskGuard(Arc<TaskJoinHooks>);
+
+impl Drop for OldTaskGuard {
+    fn drop(&mut self) {
+        self.0.old_dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+struct PreStopTaskGuard(Arc<TaskJoinHooks>);
+
+impl Drop for PreStopTaskGuard {
+    fn drop(&mut self) {
+        self.0.pre_stop_dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+struct RestartTaskGuard(Arc<TaskJoinHooks>);
+
+impl Drop for RestartTaskGuard {
+    fn drop(&mut self) {
+        self.0.restart_dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TaskJoinMsg {
+    Fail,
+    Ping,
+}
+
+impl Message for TaskJoinMsg {}
+
+struct TaskJoinParent {
+    hooks: Arc<TaskJoinHooks>,
+}
+
+impl NotPersistentActor for TaskJoinParent {}
+
+#[async_trait]
+impl Actor for TaskJoinParent {
+    type Message = UnitMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(id: &str, _parent: Option<tracing::Span>) -> tracing::Span {
+        info_span!("TaskJoinParent", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        ctx.create_child(
+            "child",
+            TaskJoinActor {
+                hooks: Arc::clone(&self.hooks),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for TaskJoinParent {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: UnitMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn on_child_fault(
+        &mut self,
+        _error: Error,
+        _ctx: &mut ActorContext<Self>,
+    ) -> ChildAction {
+        ChildAction::Restart
+    }
+}
+
+struct TaskJoinActor {
+    hooks: Arc<TaskJoinHooks>,
+}
+
+impl NotPersistentActor for TaskJoinActor {}
+
+#[async_trait]
+impl Actor for TaskJoinActor {
+    type Message = TaskJoinMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(id: &str, _parent: Option<tracing::Span>) -> tracing::Span {
+        info_span!("TaskJoinActor", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        let hooks = Arc::clone(&self.hooks);
+        ctx.spawn(async move {
+            let _guard = OldTaskGuard(Arc::clone(&hooks));
+            hooks.old_started.notify_one();
+            std::future::pending::<()>().await;
+        });
+
+        let hooks = Arc::clone(&self.hooks);
+        let release = hooks
+            .blocking_release
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .expect("blocking release receiver");
+        ctx.spawned_tasks().spawn_blocking(move || {
+            hooks.blocking_started.notify_one();
+            let _ = release.recv();
+            hooks.blocking_finished.store(true, Ordering::SeqCst);
+        });
+        Ok(())
+    }
+
+    async fn pre_restart(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        let hooks = Arc::clone(&self.hooks);
+        hooks
+            .saw_old_dropped
+            .store(hooks.old_dropped.load(Ordering::SeqCst), Ordering::SeqCst);
+        hooks.saw_pre_stop_dropped.store(
+            hooks.pre_stop_dropped.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        hooks.saw_blocking_finished.store(
+            hooks.blocking_finished.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        hooks.pre_restart_entered.notify_one();
+
+        let restart_hooks = Arc::clone(&hooks);
+        ctx.spawn(async move {
+            let _guard = RestartTaskGuard(Arc::clone(&restart_hooks));
+            restart_hooks.restart_started.notify_one();
+            std::future::pending::<()>().await;
+        });
+        Ok(())
+    }
+
+    async fn pre_stop(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        let hooks = Arc::clone(&self.hooks);
+        ctx.spawn(async move {
+            let _guard = PreStopTaskGuard(Arc::clone(&hooks));
+            hooks.pre_stop_started.notify_one();
+            std::future::pending::<()>().await;
+        });
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for TaskJoinActor {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        msg: TaskJoinMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        match msg {
+            TaskJoinMsg::Fail => {
+                ctx.get_parent::<TaskJoinParent>()
+                    .await?
+                    .emit_fail(Error::Functional {
+                        description: "trigger join-before-restart".to_owned(),
+                    })
+                    .await?;
+            }
+            TaskJoinMsg::Ping => {}
+        }
+        Ok(())
+    }
+}
+
+#[test(tokio::test)]
+async fn fault_restart_joins_pre_stop_and_blocking_tasks_before_pre_restart() {
+    let harness = TestSystem::start();
+    let (hooks, release_tx) = TaskJoinHooks::new();
+    let parent = harness
+        .system()
+        .create_root_actor(
+            "task-join-parent",
+            TaskJoinParent {
+                hooks: Arc::clone(&hooks),
+            },
+        )
+        .await
+        .expect("parent");
+    let child: ActorRef<TaskJoinActor> = harness
+        .system()
+        .get_actor(&ActorPath::from("/user/task-join-parent/child"))
+        .await
+        .expect("child");
+
+    tokio::time::timeout(TEST_TIMEOUT, hooks.old_started.notified())
+        .await
+        .expect("old task must start");
+    tokio::time::timeout(TEST_TIMEOUT, hooks.blocking_started.notified())
+        .await
+        .expect("blocking task must start");
+
+    child.tell(TaskJoinMsg::Fail).await.expect("trigger fault");
+    tokio::time::timeout(TEST_TIMEOUT, hooks.pre_stop_started.notified())
+        .await
+        .expect("pre_stop task must start");
+
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            hooks.pre_restart_entered.notified()
+        )
+        .await
+        .is_err(),
+        "pre_restart ran while the old blocking task was still active"
+    );
+
+    release_tx.send(()).expect("release blocking task");
+    tokio::time::timeout(TEST_TIMEOUT, hooks.pre_restart_entered.notified())
+        .await
+        .expect("pre_restart must run after release");
+    assert!(
+        hooks.saw_old_dropped.load(Ordering::SeqCst),
+        "the old async task guard must be dropped before pre_restart"
+    );
+    assert!(
+        hooks.saw_pre_stop_dropped.load(Ordering::SeqCst),
+        "tasks spawned in pre_stop must be joined before pre_restart"
+    );
+    assert!(
+        hooks.saw_blocking_finished.load(Ordering::SeqCst),
+        "spawn_blocking work must finish before pre_restart"
+    );
+
+    tokio::time::timeout(TEST_TIMEOUT, hooks.restart_started.notified())
+        .await
+        .expect("pre_restart task must start");
+    tokio::time::timeout(TEST_TIMEOUT, child.ask(TaskJoinMsg::Ping))
+        .await
+        .expect("restarted actor must answer")
+        .expect("restart ping");
+    assert!(
+        !hooks.restart_dropped.load(Ordering::SeqCst),
+        "tasks created in pre_restart must survive the successful restart"
+    );
+
+    parent.ask_stop().await.expect("stop parent");
+    assert!(
+        hooks.restart_dropped.load(Ordering::SeqCst),
+        "pre_restart task must be cleaned when the actor stops"
+    );
+    harness.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Stopping a child stuck in Failed cancels parent fault notification
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct BlockingFaultParent {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    gate_open: Arc<AtomicBool>,
+    child_pre_stops: Arc<AtomicUsize>,
+}
+
+impl NotPersistentActor for BlockingFaultParent {}
+
+#[async_trait]
+impl Actor for BlockingFaultParent {
+    type Message = UnitMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(id: &str, _parent: Option<tracing::Span>) -> tracing::Span {
+        info_span!("BlockingFaultParent", id = %id)
+    }
+
+    async fn pre_start(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        for index in 0..3 {
+            ctx.create_child(
+                &format!("child-{index}"),
+                BlockingFaultChild {
+                    pre_stops: Arc::clone(&self.child_pre_stops),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for BlockingFaultParent {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: UnitMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn on_child_fault(
+        &mut self,
+        _error: Error,
+        _ctx: &mut ActorContext<Self>,
+    ) -> ChildAction {
+        self.entered.notify_one();
+        while !self.gate_open.load(Ordering::SeqCst) {
+            let notified = self.release.notified();
+            if self.gate_open.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+        ChildAction::Stop
+    }
+}
+
+#[derive(Clone)]
+struct BlockingFaultChild {
+    pre_stops: Arc<AtomicUsize>,
+}
+
+impl NotPersistentActor for BlockingFaultChild {}
+
+#[async_trait]
+impl Actor for BlockingFaultChild {
+    type Message = UnitMsg;
+    type Response = ();
+    type Event = ();
+    type SinkEvent = ();
+    type ChildError = Error;
+    type ChildFault = Error;
+
+    fn get_span(id: &str, _parent: Option<tracing::Span>) -> tracing::Span {
+        info_span!("BlockingFaultChild", id = %id)
+    }
+
+    async fn pre_stop(
+        &mut self,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        self.pre_stops.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<Self> for BlockingFaultChild {
+    async fn handle_message(
+        &mut self,
+        _sender: ActorPath,
+        _msg: UnitMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Error> {
+        ctx.get_parent::<BlockingFaultParent>()
+            .await?
+            .emit_fail(Error::Functional {
+                description: "child stuck awaiting parent decision".to_owned(),
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+#[test(tokio::test)]
+async fn stop_cancels_failed_child_waiting_on_blocked_parent() {
+    let config = ActorSystemConfig {
+        actor_stop_channel_size: 1,
+        ..ActorSystemConfig::default()
+    };
+    let harness = TestSystem::start_with_config(config).unwrap();
+    let system = harness.system();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let gate_open = Arc::new(AtomicBool::new(false));
+    let child_pre_stops = Arc::new(AtomicUsize::new(0));
+    let parent = system
+        .create_root_actor(
+            "blocking-fault-parent",
+            BlockingFaultParent {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                gate_open: Arc::clone(&gate_open),
+                child_pre_stops: Arc::clone(&child_pre_stops),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut children = Vec::new();
+    for index in 0..3 {
+        let child: ActorRef<BlockingFaultChild> = system
+            .get_actor(&ActorPath::from(format!(
+                "/user/blocking-fault-parent/child-{index}"
+            )))
+            .await
+            .unwrap();
+        children.push(child);
+    }
+    for child in &children {
+        child.tell(UnitMsg).await.unwrap();
+    }
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while child_pre_stops.load(Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all children must enter the fault shutdown path");
+    tokio::time::timeout(TEST_TIMEOUT, entered.notified())
+        .await
+        .expect("parent must be blocked in on_child_fault");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let mut stops = Vec::new();
+    for child in children {
+        stops.push(tokio::spawn(async move { child.ask_stop().await }));
+    }
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for stop in stops {
+            stop.await
+                .expect("child stop task")
+                .expect("child must stop while parent is blocked");
+        }
+    })
+    .await
+    .expect(
+        "all failed children must stop without waiting for parent decisions",
+    );
+
+    gate_open.store(true, Ordering::SeqCst);
+    release.notify_waiters();
+    parent.ask_stop().await.expect("stop parent");
+    harness.shutdown().await;
+}

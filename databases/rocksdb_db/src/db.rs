@@ -6,7 +6,7 @@ use ave_actors_store::{
     config::{MachineSpec, resolve_spec},
     database::{
         BatchOp, BatchWrite, Collection, DbManager, Durability, PurgeScope,
-        State, validate_key_prefix,
+        State, rotate_fence_generation, validate_key_prefix,
     },
 };
 
@@ -596,6 +596,13 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
         for scope in scopes {
             validate_key_prefix(scope.prefix)?;
         }
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        let _guard = self
+            .fence_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // One WriteBatch over every scope: all-or-nothing, same key
         // mapping as the handle implementations (events under
         // `{prefix}.{key}`, states under bare `{prefix}`). Missing
@@ -615,6 +622,25 @@ impl DbManager<RocksDbStore, RocksDbStore> for RocksDbManager {
                     batch.delete_range_cf(&handle, start, end);
                 } else {
                     batch.delete_cf(&handle, scope.prefix.as_bytes());
+                }
+            }
+            let fence_name = format!("{}_fence", scope.store);
+            if let Some(handle) = self.db.cf_handle(&fence_name) {
+                let current = self
+                    .db
+                    .get_cf(&handle, scope.prefix.as_bytes())
+                    .map_err(|e| {
+                        error!(cf = %fence_name, error = %e, "Failed to read fence during purge");
+                        Error::Store {
+                            source: None,
+                            code: None,
+                            operation: StoreOperation::CheckFence,
+                            reason: format!("{:?}", e),
+                        }
+                    })?;
+                if let Some(current) = current {
+                    let next = rotate_fence_generation(Some(&current));
+                    batch.put_cf(&handle, scope.prefix.as_bytes(), next);
                 }
             }
         }

@@ -468,7 +468,9 @@ async fn test_handler_context_operations() {
                 ContextMessage::CheckPath => {
                     let my_path = ctx.path();
                     assert_eq!(my_path.to_string(), "/user/context_actor");
-                    assert!(!sender.is_empty()); // Should have a sender path
+                    // This ask originates outside any actor execution
+                    // context, so the sender is the empty root path.
+                    assert!(sender.is_empty());
                     self.path_checked = true;
                     Ok(TestResponse { value: 1 })
                 }

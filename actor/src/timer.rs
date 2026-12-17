@@ -691,15 +691,18 @@ async fn fire_expired_timers<A: Actor + Handler<A>>(
             .await
         {
             Ok(actor_ref) => {
-                let delivered = actor_ref
-                    .tell_timer(
+                let sender = state.path.clone();
+                let delivered = crate::actor::with_sender_path(
+                    sender,
+                    actor_ref.tell_timer(
                         entry.msg.clone(),
                         delivery.clone(),
                         epoch_cancel,
                         key_cancel,
-                    )
-                    .await
-                    .is_ok();
+                    ),
+                )
+                .await
+                .is_ok();
                 if !delivered {
                     delivery.complete();
                     debug!(

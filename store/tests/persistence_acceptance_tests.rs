@@ -171,6 +171,144 @@ where
     harness.shutdown().await;
 }
 
+async fn assert_purge_scopes_fences_live_store<C, S, M>(manager: M)
+where
+    M: DbManager<C, S> + Clone + 'static,
+    C: Collection + 'static,
+    S: State + 'static,
+{
+    let harness = TestSystem::start();
+    // Empty purges must be benign no-ops.
+    manager.purge_scopes(&[]).expect("empty purge scopes");
+
+    let prefix = "purge_live_fence";
+    let old_seed = Arc::new(CounterState { value: 1 });
+    let live = store_with_baseline!(
+        CounterActor,
+        "store",
+        prefix,
+        manager.clone(),
+        None,
+        old_seed,
+        None,
+    )
+    .expect("initial store");
+    let live = root_store(harness.system(), "purge-live-old", live).await;
+    live.ask(persist_command(1, 2, None))
+        .await
+        .expect("initial persist");
+
+    manager
+        .purge_scopes(&[PurgeScope {
+            store: "store",
+            prefix,
+        }])
+        .expect("purge live scope");
+
+    match live.ask(persist_command(2, 3, None)).await {
+        Err(ActorError::StoreOperation {
+            operation, reason, ..
+        }) => {
+            assert_eq!(operation, "persist");
+            assert!(
+                reason.contains("fenced"),
+                "expected fence rejection, got {reason}"
+            );
+        }
+        other => panic!("live store persisted after purge: {other:?}"),
+    }
+    match live
+        .ask(StoreCommand::Snapshot(Arc::new(CounterState { value: 9 })))
+        .await
+    {
+        Err(ActorError::StoreOperation {
+            operation, reason, ..
+        }) => {
+            assert_eq!(operation, "snapshot");
+            assert!(
+                reason.contains("fenced"),
+                "expected fence rejection, got {reason}"
+            );
+        }
+        other => panic!("live store snapshotted after purge: {other:?}"),
+    }
+    live.ask_stop().await.expect("stop old store");
+
+    let new_seed = Arc::new(CounterState { value: 10 });
+    let reopened = store_with_baseline!(
+        CounterActor,
+        "store",
+        prefix,
+        manager.clone(),
+        None,
+        Arc::clone(&new_seed),
+        None,
+    )
+    .expect("reopened store");
+    let reopened =
+        root_store(harness.system(), "purge-live-new", reopened).await;
+    let recovered = reopened
+        .ask(StoreCommand::Recover)
+        .await
+        .expect("recover reopened store");
+    assert!(
+        matches!(
+            recovered,
+            StoreResponse::State(Some(state)) if state.value == 10
+        ),
+        "a purged prefix must recover the new baseline"
+    );
+    reopened
+        .ask(persist_command(5, 15, None))
+        .await
+        .expect("persist after purge rebind");
+    reopened.ask_stop().await.expect("stop reopened store");
+
+    let restarted = store_with_baseline!(
+        CounterActor,
+        "store",
+        prefix,
+        manager,
+        None,
+        new_seed,
+        None,
+    )
+    .expect("restarted store");
+    let restarted =
+        root_store(harness.system(), "purge-live-restarted", restarted).await;
+    let recovered = restarted
+        .ask(StoreCommand::Recover)
+        .await
+        .expect("recover restarted store");
+    assert!(
+        matches!(
+            recovered,
+            StoreResponse::State(Some(state)) if state.value == 15
+        ),
+        "events after the purge rebind must remain recoverable"
+    );
+    restarted.ask_stop().await.expect("stop restarted store");
+    harness.shutdown().await;
+}
+
+#[test(tokio::test)]
+async fn purge_scopes_fences_live_stores_and_allows_rebinding_across_backends()
+{
+    assert_purge_scopes_fences_live_store(MemoryManager::default()).await;
+
+    let sqlite_dir = tempfile::tempdir().expect("sqlite tempdir");
+    let sqlite =
+        SqliteManager::new(sqlite_dir.path(), Durability::Relaxed, None)
+            .expect("sqlite manager");
+    assert_purge_scopes_fences_live_store(sqlite).await;
+
+    let rocksdb_dir = tempfile::tempdir().expect("rocksdb tempdir");
+    let rocksdb =
+        RocksDbManager::new(rocksdb_dir.path(), Durability::Relaxed, None)
+            .expect("rocksdb manager");
+    assert_purge_scopes_fences_live_store(rocksdb).await;
+}
+
 #[test(tokio::test)]
 async fn purged_store_rebinds_new_initial_state_across_backends() {
     assert_purged_store_rebinds_baseline(MemoryManager::default()).await;

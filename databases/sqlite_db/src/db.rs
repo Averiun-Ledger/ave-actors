@@ -8,7 +8,7 @@ use ave_actors_store::{
     config::{MachineSpec, resolve_spec},
     database::{
         BatchOp, BatchWrite, Collection, DbManager, Durability, PurgeScope,
-        State, validate_key_prefix,
+        State, rotate_fence_generation, validate_key_prefix,
     },
 };
 
@@ -766,6 +766,9 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
             Self::validate_identifier(scope.store)?;
             validate_key_prefix(scope.prefix)?;
         }
+        if scopes.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.pool.checkout().map_err(|e| {
             error!(error = %e, "Failed to check out connection for purge");
             Error::Store {
@@ -821,6 +824,48 @@ impl DbManager<SqliteCollection, SqliteCollection> for SqliteManager {
                     )
                     .map_err(|e| {
                         error!(table = %table, error = %e, "Failed to purge scope");
+                        sqlite_store_error(StoreOperation::Purge, e)
+                    })?;
+                }
+                let fence_table = format!("{}_fence", scope.store);
+                conn.execute(
+                    &format!(
+                        "CREATE TABLE IF NOT EXISTS {} (prefix TEXT NOT \
+                         NULL, value BLOB NOT NULL, PRIMARY KEY (prefix))",
+                        fence_table
+                    ),
+                    (),
+                )
+                .map_err(|e| {
+                    error!(table = %fence_table, error = %e, "Failed to ensure purge fence table");
+                    sqlite_store_error(StoreOperation::Purge, e)
+                })?;
+                let current: Option<Vec<u8>> = conn
+                    .query_row(
+                        &format!(
+                            "SELECT value FROM {} WHERE prefix = ?1",
+                            fence_table
+                        ),
+                        params![scope.prefix],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| {
+                        error!(table = %fence_table, error = %e, "Failed to read fence during purge");
+                        sqlite_store_error(StoreOperation::Purge, e)
+                    })?;
+                if let Some(current) = current {
+                    let next = rotate_fence_generation(Some(&current));
+                    conn.execute(
+                        &format!(
+                            "INSERT OR REPLACE INTO {} (prefix, value) \
+                             VALUES (?1, ?2)",
+                            fence_table
+                        ),
+                        params![scope.prefix, next],
+                    )
+                    .map_err(|e| {
+                        error!(table = %fence_table, error = %e, "Failed to rotate fence during purge");
                         sqlite_store_error(StoreOperation::Purge, e)
                     })?;
                 }
