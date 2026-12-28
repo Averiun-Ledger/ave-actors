@@ -104,3 +104,5 @@ tracing = { version = "0.1.45" }
 tracing-subscriber = { version = "0.3.24", features = ["fmt"] }
 # random-detached (via pinned memsecurity) pins zeroize =1.9.1 and getrandom =0.4.3.
 zeroize = "1.9.1"
+
+[lints]
